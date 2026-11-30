@@ -217,14 +217,15 @@ export async function recorderReadinessCases({ browser, url, mode, save }) {
         mode === "baseline" ||
         (specification.expectedReady ?? !specification.repeat);
       assert.equal(probe.snapshot.probePassed, expectedReady);
-      // A passed check is no recording consent; only the explicit switch arms.
-      assert.equal(probe.snapshot.armed, false);
+      // Paul 30.11.: a passed check makes the person ready to record; there is
+      // no separate consent switch any more (opting out stays possible).
+      assert.equal(probe.snapshot.armed, expectedReady);
       assert.equal(
         probe.snapshot.readinessReason ===
-          "Geräte geprüft. Zum Aufnehmen „Aufnahme freigeben“ einschalten.",
+          "Bereit zur Aufnahme – Geräte und Aufnahmeordner geprüft.",
         expectedReady,
       );
-      assert.notEqual(probe.snapshot.startBlocked, "");
+      assert.equal(probe.snapshot.startBlocked === "", expectedReady);
       assert(probe.snapshot.endOfWindow);
       assert.equal(probe.snapshot.workers.length, 2);
       assert(probe.snapshot.workers.every((w) => w.ended));

@@ -15,7 +15,6 @@ import type { Quality } from "../capture/manager.js";
 import { Button } from "@/ui/components/button";
 import { Input } from "@/ui/components/input";
 import { Label } from "@/ui/components/label";
-import { Switch } from "@/ui/components/switch";
 import OptionSelect from "@/ui/patterns/OptionSelect.vue";
 import MissingSource from "./MissingSource.vue";
 import SourceRow from "./SourceRow.vue";
@@ -90,8 +89,6 @@ const notes = () => {
   if (!s.store) list.push("Ohne Aufnahmeordner kannst du nicht aufnehmen.");
   else if (!s.sources.length)
     list.push("Ohne Kamera und Mikrofon wirst du nicht aufgenommen.");
-  else if (!s.armed)
-    list.push("Aufnahme noch nicht freigegeben – im Raum nachholbar.");
   return list;
 };
 const enter = () =>
@@ -272,29 +269,25 @@ const enter = () =>
               Aufnahmequalität {{ qualityText(q) }}
             </option>
           </OptionSelect>
-          <!-- Consent: recording only after the automatic check and this switch. -->
-          <Label
-            class="justify-between rounded-lg border px-3 py-2 font-normal"
-          >
-            <span class="flex flex-col gap-0.5">
-              <span class="text-sm">Aufnahme freigeben</span>
-              <span
-                class="text-xs"
-                :class="
-                  studio.readinessError
-                    ? 'text-destructive'
-                    : 'text-muted-foreground'
-                "
-                role="status"
-                >{{ studio.readinessReason }}</span
-              >
-            </span>
-            <Switch
-              :model-value="studio.armed"
-              :disabled="!studio.probePassed"
-              @update:model-value="act(() => studio.arm($event))"
-            />
-          </Label>
+          <!-- Paul 30.11.: no separate consent switch; joining with checked
+               devices is it. Opting out stays in the settings. -->
+          <div class="flex flex-col gap-0.5 rounded-lg border px-3 py-2">
+            <span class="text-sm">{{
+              studio.optedOut
+                ? "Du wirst nicht aufgenommen."
+                : "Du wirst aufgenommen, sobald der Host startet."
+            }}</span>
+            <span
+              class="text-xs"
+              :class="
+                studio.readinessError
+                  ? 'text-destructive'
+                  : 'text-muted-foreground'
+              "
+              role="status"
+              >{{ studio.readinessReason }}</span
+            >
+          </div>
         </div>
 
         <ul

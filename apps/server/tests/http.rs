@@ -280,3 +280,46 @@ async fn static_files_stream_ranges_head_and_spa_fallback_without_exposing_api_p
     assert_eq!(head.headers()["content-length"], "10");
     assert!(to_bytes(head.into_body(), 100).await.unwrap().is_empty());
 }
+
+/// 30.11.: behind the reverse proxy every user arrived from the proxy's
+/// address and shared one bucket; static files then failed with 429.
+#[tokio::test]
+async fn static_files_are_not_limited_and_proxy_clients_have_their_own_buckets() {
+    let app = fixture(None);
+    for _ in 0..300 {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/assets/pcm-worklet.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    let create = |client: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/rooms")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", client)
+                    // As seen from the container: the proxy on the private network.
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [172, 18, 0, 5],
+                        40000,
+                    ))))
+                    .body(Body::from(json!({"name": "Host"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    for _ in 0..20 {
+        assert_eq!(create("203.0.113.7").await, StatusCode::OK);
+    }
+    assert_eq!(create("203.0.113.7").await, StatusCode::TOO_MANY_REQUESTS);
+    // Another client behind the same proxy keeps its own budget.
+    assert_eq!(create("198.51.100.4").await, StatusCode::OK);
+}

@@ -145,6 +145,10 @@ export class StudioRuntime extends EventTarget {
   roomName = "";
   ownerId = localStorage.getItem("localtake-owner") || crypto.randomUUID();
   armed = false;
+  // Paul 30.11.: no separate consent step. A passed device/folder check makes
+  // the person ready to record; only an explicit opt-out in the settings
+  // keeps them out of a take.
+  optedOut = false;
   probePassed = false;
   probing = false;
   readinessError = "";
@@ -678,7 +682,9 @@ export class StudioRuntime extends EventTarget {
       return "Automatische Prüfung wird vorbereitet.";
     }
     if (!this.armed)
-      return "Geräte geprüft. Zum Aufnehmen „Aufnahme freigeben“ einschalten.";
+      return this.optedOut
+        ? "Du wirst nicht aufgenommen („Mich aufnehmen“ ist aus)."
+        : "Geräte geprüft.";
     return "Bereit zur Aufnahme – Geräte und Aufnahmeordner geprüft.";
   }
   get startBlocked() {
@@ -1363,8 +1369,8 @@ export class StudioRuntime extends EventTarget {
         )
           source.encoderPreference = preference;
       }
-      // A passed check is no consent: recording stays off until the person
-      // turns on "Aufnahme freigeben" (also after an auto-accepted invitation).
+      // Ready to record unless the person opted out (Paul 30.11.).
+      this.armed = !this.optedOut;
       this.readinessError = "";
       this.lastProbeAt = Date.now();
       this.nextCheckAt = Date.now() + RECHECK_MS;
@@ -1436,8 +1442,8 @@ export class StudioRuntime extends EventTarget {
     await this.probeOperation?.catch(() => undefined);
   }
   arm(value: boolean) {
-    if (value && !this.probePassed) throw new Error(this.readinessReason);
-    this.armed = value;
+    this.optedOut = !value;
+    this.armed = value && this.probePassed;
     this.publishPresence();
     this.changed();
   }
@@ -2118,7 +2124,8 @@ export class StudioRuntime extends EventTarget {
       this.diagnostics.record("recorder", "finished", session.status);
       this.lastRecording = session;
       this.recording = null;
-      this.armed = this.probePassed && session.status.state === "saved";
+      this.armed =
+        this.probePassed && !this.optedOut && session.status.state === "saved";
       if (session.status.state !== "saved") this.probePassed = false;
       await this.wakeLock?.release().catch(() => undefined);
       this.wakeLock = null;

@@ -214,11 +214,12 @@ const addSynthetic = () =>
         >
           {{ studio.readinessReason }}
         </p>
+        <!-- Opt-out only: on by default after a passed check (Paul 30.11.). -->
         <Label class="justify-between py-1 font-normal">
-          Aufnahme freigeben
+          Mich aufnehmen
           <Switch
-            :model-value="studio.armed"
-            :disabled="!studio.probePassed || locked"
+            :model-value="!studio.optedOut"
+            :disabled="locked"
             @update:model-value="act(() => studio.arm($event))"
           />
         </Label>

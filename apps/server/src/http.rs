@@ -75,6 +75,12 @@ async fn guard(State(state): State<Arc<HttpState>>, request: Request, next: Next
             .get("connection")
             .is_none_or(|h| h.as_bytes() != b"close");
     let path = request.uri().path();
+    // Static files and the health check are not limited: a page load fetches
+    // several assets, and behind the reverse proxy all of them used to share
+    // one bucket, so the audio worklet failed with 429 (30.11.).
+    let limited = !(matches!(*request.method(), Method::GET | Method::HEAD)
+        && path != "/ws"
+        && !path.starts_with("/api/"));
     let (bucket, max) = if request.method() == Method::POST && path == "/api/rooms" {
         (1, 20)
     } else if request.method() == Method::POST && path == "/api/telemetry" {
@@ -82,14 +88,13 @@ async fn guard(State(state): State<Arc<HttpState>>, request: Request, next: Next
     } else {
         (0, 120)
     };
-    // Deliberately use the socket address, as trustProxy was false. Forwarded
-    // headers must not let callers choose an unlimited supply of rate buckets.
-    let ip = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|i| i.0.ip())
-        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    let ip = client_ip(&request);
     let now = now_ms();
+    if !limited {
+        let mut reply = next.run(request).await;
+        security_headers(reply.headers_mut(), keep_alive);
+        return reply;
+    }
     let (count, remaining_ms) = {
         let mut rates = state.rates.lock().unwrap();
         let rates = &mut rates[bucket];
@@ -122,9 +127,7 @@ async fn guard(State(state): State<Arc<HttpState>>, request: Request, next: Next
     };
     let upgraded = reply.status() == StatusCode::SWITCHING_PROTOCOLS;
     let headers = reply.headers_mut();
-    if keep_alive && !upgraded {
-        headers.insert("connection", HeaderValue::from_static("keep-alive"));
-    }
+    security_headers(headers, keep_alive && !upgraded);
     headers.insert(
         "x-ratelimit-limit",
         HeaderValue::from_str(&max.to_string()).unwrap(),
@@ -143,6 +146,42 @@ async fn guard(State(state): State<Arc<HttpState>>, request: Request, next: Next
             HeaderValue::from_str(&remaining_ms.div_ceil(1000).to_string()).unwrap(),
         );
     }
+    reply
+}
+
+/// The caller's address for rate buckets. Only a request that arrives from
+/// a private network peer (the reverse proxy on the container network; the
+/// container publishes no port of its own) may name the client via the
+/// proxy's X-Forwarded-For entry (the last one, set by that proxy). Public
+/// and loopback peers can never pick their own bucket. Without this, every
+/// user behind the proxy shared one bucket of 120 requests per minute
+/// (30.11.).
+fn client_ip(request: &Request) -> IpAddr {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|i| i.0.ip())
+        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    let proxy = match peer {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    if !proxy {
+        return peer;
+    }
+    request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
+}
+
+fn security_headers(headers: &mut HeaderMap, keep_alive: bool) {
+    if keep_alive {
+        headers.insert("connection", HeaderValue::from_static("keep-alive"));
+    }
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
@@ -157,7 +196,6 @@ async fn guard(State(state): State<Arc<HttpState>>, request: Request, next: Next
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
-    reply
 }
 
 async fn json_body(

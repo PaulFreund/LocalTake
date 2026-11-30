@@ -488,13 +488,11 @@ const pill =
           ? "Aufnahme wird vorbereitet …"
           : "Gemeinsamer Start …"
       }}</span>
-      <!-- Own consent first: a guest would otherwise only read "Der Host startet". -->
-      <template v-else-if="studio.probePassed && !studio.armed">
-        <span class="text-muted-foreground"
-          >Deine Aufnahme ist nicht freigegeben.</span
-        >
+      <!-- Only after an explicit opt-out (settings); no consent step otherwise. -->
+      <template v-else-if="studio.optedOut">
+        <span class="text-muted-foreground">Du wirst nicht aufgenommen.</span>
         <Button size="sm" variant="outline" @click="act(() => studio.arm(true))"
-          >Aufnahme freigeben</Button
+          >Doch aufnehmen</Button
         >
       </template>
       <span v-else-if="blocked" class="text-muted-foreground">{{
