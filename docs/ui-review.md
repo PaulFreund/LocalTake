@@ -1088,6 +1088,80 @@ Builds und Rollout (27.11., ein gemeinsamer Rollout):
   der Window-Server zeigt „LocalTake · Native“ auf dem Bildschirm.
 - **APK B44** (Debug-signiert) nur im ENVY-Emulator; nicht verteilt.
 
+## Echte Kamera, App-Links, Deploy und Commit (B45, m20, 30.11.)
+
+Pauls Antworten 30.11. auf die Liste offener Punkte: immer deployen dürfen,
+App-Links umsetzen, alles committen und pushen, jetzt mit echter Kamera testen,
+Mac-Lauf nachholen.
+
+**Echte Kamera (Brio an ENVY).** Der Paartest kann jetzt ausdrücklich eine
+echte Kamera über den normalen Studioweg wählen
+(`LOCALTAKE_PAIR_REAL_CAMERA`, Mikrofon bleibt synthetisch) und als Host eine
+gemeinsame Aufnahme führen (`LOCALTAKE_PAIR_RECORD_SECONDS`). Windows-Host mit
+Brio, Edge als Gast mit Diagnosespeicher, 15 s Aufnahme:
+- **Fehler gefunden:** Die Kameraspur war jedes Mal unvollständig
+  („Spur oder Aufnahmezeitraum nicht vollständig verifiziert“): Ton ab dem
+  gemeinsamen Start, erstes Kamerabild 1,0 s später. Media Foundation startet
+  das Gerät erst mit dem ersten `ReadSample`, und das kam erst zur Startzeit;
+  die Brio braucht ≈1 s bis zum ersten Bild. Mit synthetischen Quellen nie
+  sichtbar. **Behoben:** Kamera (Media Foundation und DirectShow für
+  Capture-Karten) läuft ab „vorbereitet“, Bilder vor dem Start werden verworfen
+  (nie aufgenommen). Danach: Video 14,00 s / Ton 14,06 s, beide vollständig,
+  erstes Kamerabild 1,2 ms nach dem Ton; Original 1920×1080, 30 Bilder/s,
+  20 Mbit/s.
+- Live an Edge: Brio-Bild bis 1920×1080, 15 Bilder/s, auch nach der Aufnahme.
+  **Offen:** Beim Start und Ende einer Aufnahme steht das Livebild ≈2 s, weil
+  die Kamera zwischen Live-Quelle (720p) und Aufnahmequelle (1080p) übergeben
+  wird und die Brio neu anläuft. Die Aufnahme ist davon nicht betroffen; zum
+  Beheben müsste eine Kameraquelle Live und Aufnahme gemeinsam bedienen.
+  Bilder vor dem Start gehen jetzt bereits an Live und eigene Vorschau.
+
+**Mac erstellt den Raum, Web tritt bei** (pair10 = m19-Quelle): Mac empfängt
+559 Bilder in 20 s (≈30/s), Farbe 53, keine Dekoderfehler, eigene Kamera und Ton
+aktiv; Edge empfängt das Mac-Bild; Raum sauber geschlossen.
+
+**Einladungslink öffnet die Android-App.** Einladungen lauten jetzt
+`https://record.lvl3.org/join#room=…&invite=…` (Web und nativ; der Server
+liefert unter `/join` den Web-Client, alte `/#…`-Links gelten weiter). Die App
+beansprucht nur `/join` als verifizierten App Link (`autoVerify`), der Server
+liefert `/.well-known/assetlinks.json` (Paket `org.localtake.studio`,
+Debug-Schlüssel `B2:B8:8E:…:A7:D2`). Der Link füllt nur das Beitrittsformular
+(„Mit Einladung“); Beitreten bleibt ein Tippen. Im Emulator geprüft: Kaltstart
+und ein zweiter Link bei laufender App (`onNewIntent`) füllen das Formular.
+Eine mit einem anderen Schlüssel signierte APK würde nicht verifiziert.
+
+**Web-Tests:** die drei seit dem 12./16.11. fehlschlagenden Fälle in
+`tests/session.test.ts` (Testattrappe ohne `observeClock`) behoben; Vitest
+414/414.
+
+**Commit und Push:** `ba5b7c4` auf `main` (1224 Dateien, alle bisherigen
+Änderungen einschließlich der fremden aus TASK-0155; keine `.env`, Schlüssel,
+Aufnahmen oder `work/`). Der verwaiste Git-Indexlock vom 14.11. wurde entfernt.
+
+**Deploy (30.11., 11:23 UTC):** record.lvl3.org läuft inzwischen auf HEAD
+(`/srv/head/localtake`, Abbild per ID gepinnt; `dock.lvl3.org` existiert nicht
+mehr). Abbild `task0218-localtake/web:ba5b7c4a2517` (`2ba8ed5f…`) aus genau dem
+gepushten Stand, auf HEAD gedrosselt gebaut (2 CPU, 3 GB). Vorher Probelauf in
+einem Wegwerf-Container (`/healthz`, `/join`, `assetlinks.json`), keine
+offenen Raumverbindungen, dann nur die gepinnte Web-Abbild-ID in
+`compose.yaml` getauscht (Sicherung daneben) und nur `web` neu erstellt;
+Umgebung, Schlüssel, Volumes, TURN und Caddy unverändert. Öffentlich:
+`/healthz` 200, `/join` liefert den Web-Client, `assetlinks.json` als
+`application/json`, neue Web-Oberfläche im ausgelieferten Bundle. Android
+(Emulator) meldet danach `record.lvl3.org: verified`; ein `/join`-Link ohne
+Paketangabe öffnet LocalTake, `https://record.lvl3.org/` weiter Chrome.
+Windows ↔ Web gegen den neuen Server: 549 Bilder in 20 s, Farbe 54, Ton
+vollständig, Einladung bereits mit `/join`.
+
+**Rollout:** Windows **B45** `0b83aeaf…d1b7` (39.727.104 Byte) auf AMBOSS
+(`releases\2026-11-30-b45-standalone`, B44 per `WM_CLOSE` beendet, kein
+offener Raum, Startmenü umgestellt, Fenster sichtbar). macOS **m20**
+(m19 + 12 Dateien, Binärdatei `3d2998b5…dc1a3`) auf PRIDE, vorheriges Bundle
+behalten; Bildschirm gesperrt, Fenster laut Window-Server sichtbar.
+
+Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
+17/17, Web-Typprüfung und Vitest 414/414.
+
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
