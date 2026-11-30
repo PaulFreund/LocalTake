@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.localtake.studio" android:versionCode="1" android:versionName="0.1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <!-- Camera/microphone access is requested only by an explicit in-app action.
+         Neither permission selects or opens a source. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <application android:label="LocalTake"
+        android:debuggable="true" android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:extractNativeLibs="false" android:usesCleartextTraffic="false"
+        android:theme="@style/LocalTakeTheme">
+        <service android:name="org.localtake.studio.ScreenProjectionService"
+            android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <!-- The native profile has one Activity owner. System app selection
+             must return to it instead of starting a competing native instance. -->
+        <activity android:name="org.localtake.studio.LocalTakeActivity" android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|uiMode|density">
+            <meta-data android:name="android.app.lib_name" android:value="localtake_native" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Invitation links (https://record.lvl3.org/join#room=…&invite=…)
+                 open the app; verified via /.well-known/assetlinks.json. Only
+                 /join is claimed, the Web client stays reachable at /. The
+                 link only fills the join form; joining stays a user action. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="record.lvl3.org" android:path="/join" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { reconnectedRecordingStatus } from "../apps/client/src/room/recovery.js";
+import {
+  lostCoordinatedTake,
+  reconnectedRecordingStatus,
+} from "../apps/client/src/room/recovery.js";
 import type { RecordingStatus } from "../packages/protocol/src/index.js";
 
 const active: RecordingStatus = {
@@ -19,6 +22,24 @@ const active: RecordingStatus = {
   ],
 };
 describe("recording status after reconnect", () => {
+  it("finalizes an orphaned room take after coordinator state loss, without affecting solo capture or an ordinary reconnect", () => {
+    const roomId = crypto.randomUUID(),
+      recordingId = crypto.randomUUID();
+    const local = { roomId, recordingId };
+    const room = { roomId, take: null };
+    expect(lostCoordinatedTake(local, room)).toBe(true);
+    expect(lostCoordinatedTake(undefined, room)).toBe(false);
+    expect(lostCoordinatedTake({ recordingId }, room)).toBe(false);
+    expect(
+      lostCoordinatedTake({ ...local, roomId: crypto.randomUUID() }, room),
+    ).toBe(false);
+    expect(
+      lostCoordinatedTake(local, {
+        roomId,
+        take: { id: recordingId } as never,
+      }),
+    ).toBe(false);
+  });
   it("preserves a running local recorder through a signaling outage", () => {
     expect(
       reconnectedRecordingStatus(active, { ...active, state: "partial" }),

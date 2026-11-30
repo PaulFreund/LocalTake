@@ -2,6 +2,65 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
 
+it.each(["stop", "dispose"])(
+  "ends processor lifetime after %s without reviving on late messages",
+  (terminal) => {
+    let Processor: any;
+    const messages: any[] = [];
+    let closed = 0;
+    const scope = {
+      sampleRate: 48000,
+      currentFrame: 0,
+      AudioWorkletProcessor: class {
+        port: any = {};
+      },
+      registerProcessor: (_: string, constructor: any) => {
+        Processor = constructor;
+      },
+    };
+    runInNewContext(
+      readFileSync("apps/client/src/recorder/pcm-worklet.js", "utf8"),
+      scope,
+    );
+    const processor = new Processor({ processorOptions: { channels: 1 } });
+    processor.port.onmessage({
+      data: {
+        type: "connect",
+        port: {
+          start() {},
+          close() {
+            closed++;
+          },
+          postMessage(message: any) {
+            messages.push(message);
+          },
+        },
+      },
+    });
+    const input = [[new Float32Array(128).fill(0.25)]];
+    processor.process(input);
+    processor.port.onmessage({ data: { type: terminal } });
+    if (terminal === "stop") {
+      expect(messages.map((message) => message.type)).toEqual(["pcm", "end"]);
+      expect(messages[0].frames).toBe(128);
+      expect(Array.from(new Float32Array(messages[0].buffer, 0, 128))).toEqual(
+        Array(128).fill(0.25),
+      );
+    } else expect(messages).toEqual([]);
+    const count = messages.length;
+    processor.port.onmessage({ data: { type: "start" } });
+    for (let repeat = 0; repeat < 100; repeat++) {
+      scope.currentFrame += 128;
+      expect(processor.process(input)).toBe(false);
+    }
+    expect(messages).toHaveLength(count);
+    processor.port.onmessage({ data: { type: "dispose" } });
+    expect(closed).toBe(1);
+    expect(processor.pool).toHaveLength(0);
+    expect(processor.buffer).toBeNull();
+  },
+);
+
 it("keeps a prepared microphone silent until the explicit start signal", () => {
   let Processor: any;
   const messages: any[] = [];

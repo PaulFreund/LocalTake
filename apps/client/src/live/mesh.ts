@@ -32,13 +32,39 @@ export type Remote = {
   channelTimer?: ReturnType<typeof setTimeout>;
   connectionIssue?: string;
 };
+// Live ladder per link quality (0 = good … 3 = poor, from the browser's own
+// congestion estimate, see stats()). The top rung reaches the source, like
+// the native client's size steps; the browser's GCC adapts within each cap.
+const CAMERA_RATES = [5_000_000, 2_500_000, 1_200_000, 500_000];
+// Long and short side of the camera picture, either orientation.
+const CAMERA_BOX = [
+  [1920, 1080],
+  [1280, 720],
+  [960, 540],
+  [640, 360],
+];
+const SCREEN_RATES = [8_000_000, 3_000_000, 1_000_000, 300_000];
+const SCREEN_BOX = [
+  [3840, 2160],
+  [1920, 1080],
+  [1280, 720],
+  [1280, 720],
+];
+// What native receivers decode (H.264 Constrained Baseline level 5.1).
+const NATIVE_MAX = [3840, 2160];
 export class LiveMesh extends EventTarget {
   remotes = new Map<string, Remote>();
   paused = false;
+  economyVideo = false;
+  // The screen attaches only after its live envelope is set, so no first
+  // picture can exceed what native receivers decode. On by default since
+  // native receives up to 3840x2160; kept switchable for probes.
+  compatibleScreen = true;
   private iceServers: IceServer[] = [];
   private iceTransportPolicy: RTCIceTransportPolicy = "all";
   private localConnectionId?: string;
   private updating = Promise.resolve();
+  private parameterUpdates = new WeakMap<Remote, Promise<void>>();
   private signaling = Promise.resolve();
   private retiredLinks = new Set<string>();
   private timer: ReturnType<typeof setInterval>;
@@ -213,8 +239,10 @@ export class LiveMesh extends EventTarget {
           }
           await this.update(remote);
           await pc.setLocalDescription();
+          // Answerer encodings can appear only after the answer is installed.
+          await this.parameters(remote, ["screen"]);
           this.signal(remote);
-        }
+        } else await this.parameters(remote, ["screen"]);
       } else if (message.candidate) {
         try {
           if (pc.remoteDescription) await pc.addIceCandidate(message.candidate);
@@ -260,11 +288,11 @@ export class LiveMesh extends EventTarget {
       }).sender;
       senders.video = pc.addTransceiver("video", {
         direction: "sendrecv",
-        sendEncodings: [{ maxBitrate: 2_500_000, maxFramerate: 30 }],
+        sendEncodings: [{ maxBitrate: CAMERA_RATES[0], maxFramerate: 30 }],
       }).sender;
       senders.screen = pc.addTransceiver("video", {
         direction: "sendrecv",
-        sendEncodings: [{ maxBitrate: 1_500_000, maxFramerate: 15 }],
+        sendEncodings: [{ maxBitrate: SCREEN_RATES[0], maxFramerate: 15 }],
       }).sender;
     }
     const remote: Remote = {
@@ -426,9 +454,6 @@ export class LiveMesh extends EventTarget {
     await remote.senders.video?.replaceTrack(
       this.paused ? null : this.capture.cameraTrack,
     );
-    await remote.senders.screen?.replaceTrack(
-      this.paused ? null : this.capture.screenTrack,
-    );
     await this.parameters(remote);
   }
   async refresh() {
@@ -439,6 +464,20 @@ export class LiveMesh extends EventTarget {
   async pause(paused: boolean) {
     this.paused = paused;
     await this.refresh();
+  }
+  async setEconomyVideo(enabled: boolean) {
+    this.economyVideo = enabled;
+    for (const remote of this.remotes.values())
+      if (remote.pc.signalingState !== "closed")
+        await this.parameters(remote, ["video"]);
+    this.changed();
+  }
+  async setCompatibleScreen(enabled: boolean) {
+    this.compatibleScreen = enabled;
+    for (const remote of this.remotes.values())
+      if (remote.pc.signalingState !== "closed")
+        await this.parameters(remote, ["screen"]);
+    this.changed();
   }
   private watchConnection(remote: Remote) {
     clearTimeout(remote.connectTimer);
@@ -481,32 +520,103 @@ export class LiveMesh extends EventTarget {
       }
     this.changed();
   }
-  private async parameters(remote: Remote) {
+  private parameters(
+    remote: Remote,
+    kinds: readonly ("audio" | "video" | "screen")[] = [
+      "audio",
+      "video",
+      "screen",
+    ],
+  ) {
+    const operation = (
+      this.parameterUpdates.get(remote) ?? Promise.resolve()
+    ).then(() => this.applyParameters(remote, kinds));
+    this.parameterUpdates.set(
+      remote,
+      operation.catch(() => undefined),
+    );
+    return operation;
+  }
+  private current(remote: Remote) {
+    return (
+      this.remotes.get(remote.id) === remote &&
+      remote.pc.signalingState !== "closed"
+    );
+  }
+  private async applyParameters(
+    remote: Remote,
+    kinds: readonly ("audio" | "video" | "screen")[],
+  ) {
+    if (!this.current(remote)) return;
     const quality = remote.stats.quality;
-    for (const kind of ["audio", "video", "screen"] as const) {
+    for (const kind of kinds) {
       const sender = remote.senders[kind];
-      if (!sender?.track) continue;
+      if (!sender) continue;
+      const compatible = kind === "screen" && this.compatibleScreen;
+      const track =
+        kind === "screen"
+          ? this.paused
+            ? null
+            : this.capture.screenTrack
+          : sender.track;
+      if (kind === "screen") {
+        // Set the compatible envelope while detached, including after source
+        // replacement. Capture tracks also feed originals; never constrain them.
+        await sender.replaceTrack(compatible ? null : track);
+      }
+      if (!track) continue;
       const p = sender.getParameters();
+      // A compatible source stays detached until negotiation supplies encodings.
       if (!p.encodings.length) continue;
       if (kind === "audio")
         p.encodings[0].maxBitrate = quality >= 2 ? 48_000 : 96_000;
       else {
+        const settings = track.getSettings();
+        const [w, h] = [settings.width || 1280, settings.height || 720];
         p.encodings[0].maxBitrate =
-          kind === "video"
-            ? [2_500_000, 1_500_000, 800_000, 400_000][quality]
-            : [1_500_000, 700_000, 350_000, 200_000][quality];
+          kind === "video" ? CAMERA_RATES[quality] : SCREEN_RATES[quality];
         p.encodings[0].maxFramerate =
           kind === "video" ? (quality === 3 ? 20 : 30) : [15, 8, 4, 2][quality];
+        // Up to the source on a good link (Paul, 25.11.), never above the
+        // native receive bound of 3840x2160 (H.264 level 5.1).
+        const [boxW, boxH] =
+          kind === "video" ? CAMERA_BOX[quality] : SCREEN_BOX[quality];
         p.encodings[0].scaleResolutionDownBy = Math.max(
           1,
-          (sender.track.getSettings().width || 1280) /
-            (kind === "video" ? [1280, 960, 640, 480][quality] : 1920),
+          kind === "video" ? Math.max(w, h) / boxW : w / boxW,
+          kind === "video" ? Math.min(w, h) / boxH : h / boxH,
+          w / NATIVE_MAX[0],
+          h / NATIVE_MAX[1],
         );
+        // This explicit local choice affects only the sent live camera. Never
+        // apply constraints to capture tracks: the original recorder shares them.
+        if (kind === "video" && this.economyVideo) {
+          p.encodings[0].maxBitrate = Math.min(
+            p.encodings[0].maxBitrate!,
+            800_000,
+          );
+          p.encodings[0].maxFramerate = Math.min(
+            p.encodings[0].maxFramerate!,
+            15,
+          );
+          p.encodings[0].scaleResolutionDownBy = Math.max(
+            p.encodings[0].scaleResolutionDownBy!,
+            Math.max(w, h) / 640,
+          );
+        }
         p.degradationPreference =
           kind === "video" ? "maintain-framerate" : "maintain-resolution";
       }
       try {
         await sender.setParameters(p);
+        if (
+          compatible &&
+          this.compatibleScreen &&
+          !this.paused &&
+          this.capture.screenTrack === track &&
+          this.current(remote)
+        )
+          await sender.replaceTrack(track);
       } catch (error) {
         this.error(
           `Liveprofil: ${error instanceof Error ? error.message : error}`,

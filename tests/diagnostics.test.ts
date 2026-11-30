@@ -137,6 +137,12 @@ function fixture() {
     error: "",
     recording: null,
     lastRecording: null,
+    preparationStatus: () => ({
+      probePassed: false,
+      reason: "Geräteprüfung wartet auf den Archivexport.",
+      pendingOriginals: true,
+      maintenance: { stage: "Archivexport abschließen", elapsedMs: 5000 },
+    }),
     folderSupported: true,
     browserStorageSupported: true,
     storageKind: "folder",
@@ -237,6 +243,11 @@ it("collects failed connections and their history without sending probes or expo
   expect(report.events[0].event).toBe("ice.candidate_error");
   expect(report.room.role).toBe("host");
   expect(report.iceTransportPolicy).toBe("relay");
+  expect(report.recording.preparation).toMatchObject({
+    probePassed: false,
+    pendingOriginals: true,
+    maintenance: { stage: "Archivexport abschließen", elapsedMs: 5000 },
+  });
   for (const secret of [
     "DO_NOT_EXPORT_ACCESS_TOKEN",
     "DO_NOT_EXPORT_INVITATION",

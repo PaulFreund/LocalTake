@@ -1,0 +1,11 @@
+import { CheckBox } from "std-widgets.slint";
+
+// The native choice owner may clear consent after a source replacement. User
+// toggles must retain that binding; the callback remains the admission boundary.
+export component AndroidScreenLiveConsent inherits CheckBox {
+    in-out property <bool> requested;
+    checked <=> root.requested;
+    text: "Screen live im Raum erlauben";
+    callback choose(bool);
+    toggled => { root.choose(self.checked); }
+}

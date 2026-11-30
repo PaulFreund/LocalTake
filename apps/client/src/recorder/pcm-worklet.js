@@ -21,6 +21,7 @@ class LocalTakePcm extends AudioWorkletProcessor {
     this.position = 0;
     this.startFrame = 0;
     this.active = false;
+    this.stopped = false;
     this.target = null;
     this.nextFrame = null;
     this.clockCorrections = 0;
@@ -29,10 +30,25 @@ class LocalTakePcm extends AudioWorkletProcessor {
     this.firstClockCorrectionFrame = null;
     this.lastClockCorrectionFrame = null;
     this.port.onmessage = ({ data }) => {
+      if (data.type === "dispose") {
+        this.stopped = true;
+        this.active = false;
+        this.buffer = null;
+        this.position = 0;
+        this.pool.length = 0;
+        this.target?.close?.();
+        this.target = null;
+        return;
+      }
+      if (this.stopped) {
+        if (data.type === "connect") data.port.close?.();
+        return;
+      }
       if (data.type === "connect") {
         this.target = data.port;
         this.target.onmessage = ({ data: reply }) => {
-          if (reply.type === "recycle") this.pool.push(reply.buffer);
+          if (reply.type === "recycle" && !this.stopped)
+            this.pool.push(reply.buffer);
         };
         this.target.start();
         this.active = !data.deferredStart;
@@ -43,6 +59,7 @@ class LocalTakePcm extends AudioWorkletProcessor {
       }
       if (data.type === "stop") {
         this.active = false;
+        this.stopped = true;
         this.flush();
         this.target?.postMessage({
           type: "end",
@@ -72,6 +89,7 @@ class LocalTakePcm extends AudioWorkletProcessor {
     this.position = 0;
   }
   process(inputs, outputs) {
+    if (this.stopped) return false;
     if (this.warmup) {
       const count = outputs[0]?.[0]?.length || 128;
       if (this.nextFrame !== null && currentFrame !== this.nextFrame)
@@ -80,6 +98,7 @@ class LocalTakePcm extends AudioWorkletProcessor {
       this.stableFrames += count;
       if (this.stableFrames >= sampleRate / 10) {
         this.port.postMessage({ type: "ready" });
+        this.stopped = true;
         return false;
       }
       return true;
@@ -102,7 +121,8 @@ class LocalTakePcm extends AudioWorkletProcessor {
         message:
           "Audiozeitbasis liegt mehr als eine Sekunde zurück. Gesicherte Segmente bleiben erhalten.",
       });
-      return true;
+      this.stopped = true;
+      return false;
     }
     this.clockLagFrames = lag;
     if (lag) {
@@ -123,7 +143,8 @@ class LocalTakePcm extends AudioWorkletProcessor {
             type: "error",
             message: "Audio-Schreibpuffer erschöpft. Spur angehalten.",
           });
-          return true;
+          this.stopped = true;
+          return false;
         }
         this.buffer = new Float32Array(bytes);
         this.startFrame = frame + i;

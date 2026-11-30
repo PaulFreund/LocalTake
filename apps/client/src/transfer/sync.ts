@@ -2,7 +2,12 @@ import type {
   Inventory,
   UploadStatus,
 } from "../../../../packages/protocol/src/index.js";
-import { inventoryFingerprint, type LocalStore } from "../storage/store.js";
+import {
+  holdOriginals,
+  inventoryFingerprint,
+  type LocalStore,
+} from "../storage/store.js";
+import { backgroundStorage } from "../storage/activity.js";
 import type { Transfer, TransferManager } from "./manager.js";
 
 type Context = {
@@ -72,33 +77,46 @@ export class AutomaticSync extends EventTarget {
       this.changed();
       return;
     }
-    const items: SyncItem[] = [];
-    for (const inventory of context.library) {
-      if (
-        inventory.recording.roomId !== context.roomId ||
-        inventory.recording.purpose === "check" ||
-        inventory.recording.participantId !== context.selfId ||
-        !inventory.segments.length
-      )
-        continue;
-      const fingerprint = await inventoryFingerprint(inventory);
-      const previous = this.items.find((i) => i.fingerprint === fingerprint);
-      const saved = await context.store.transferReceipt(
-        inventory,
-        context.destinationId,
-        fingerprint,
-      );
-      items.push(
-        saved
-          ? { inventory, fingerprint, state: "done", retryAt: 0 }
-          : (previous ?? {
-              inventory,
-              fingerprint,
-              state: "waiting",
-              retryAt: 0,
-            }),
-      );
-    }
+    const selected = context.store;
+    const destinationId = context.destinationId;
+    const items = await backgroundStorage(
+      [selected.root],
+      "Übernahmebelege prüfen",
+      async (activity) => {
+        const store = selected.withActivity(activity);
+        const items: SyncItem[] = [];
+        for (const inventory of context.library) {
+          if (
+            inventory.recording.roomId !== context.roomId ||
+            inventory.recording.purpose === "check" ||
+            inventory.recording.participantId !== context.selfId ||
+            !inventory.segments.length
+          )
+            continue;
+          const fingerprint = await inventoryFingerprint(inventory);
+          const previous = this.items.find(
+            (i) => i.fingerprint === fingerprint,
+          );
+          const saved = await store.transferReceipt(
+            inventory,
+            destinationId,
+            fingerprint,
+          );
+          items.push(
+            saved
+              ? { inventory, fingerprint, state: "done", retryAt: 0 }
+              : (previous ?? {
+                  inventory,
+                  fingerprint,
+                  state: "waiting",
+                  retryAt: 0,
+                }),
+          );
+        }
+        activity.check();
+        return items;
+      },
+    );
     if (this.contextKey !== key || this.context().store !== context.store)
       return;
     this.items = items;
@@ -219,17 +237,35 @@ export class AutomaticSync extends EventTarget {
     try {
       const context = this.context();
       if (!context.store || transfer.peerId !== context.destinationId) return;
-      await context.store.transferReceipt(
-        item.inventory,
-        transfer.peerId,
-        item.fingerprint,
-        true,
+      const selected = context.store;
+      await backgroundStorage(
+        [selected.root],
+        "Empfangsbestätigung sichern",
+        async (activity) => {
+          const store = selected.withActivity(activity);
+          const release = activity.hold(
+            await holdOriginals(item.inventory.recording, activity.signal),
+          );
+          await store.transferReceipt(
+            item.inventory,
+            transfer.peerId,
+            item.fingerprint,
+            true,
+          );
+          await store.retireTransferred(
+            item.inventory,
+            transfer.peerId,
+            item.fingerprint,
+            release,
+          );
+          activity.check();
+        },
       );
-      await context.store.retireTransferred(
-        item.inventory,
-        transfer.peerId,
-        item.fingerprint,
-      );
+      if (
+        this.context().store !== selected ||
+        this.context().destinationId !== transfer.peerId
+      )
+        return;
       if (item.inventory.complete)
         this.dispatchEvent(
           new CustomEvent("retired", {

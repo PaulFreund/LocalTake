@@ -28,6 +28,8 @@ import type { Quality } from "../capture/manager.js";
 import { BROWSER_STORAGE_ENABLED } from "../storage/selection.js";
 import MissingSource from "./MissingSource.vue";
 import SourceRow from "./SourceRow.vue";
+import ThemeMenu from "./ThemeMenu.vue";
+import DiagnosticsPanel from "./DiagnosticsPanel.vue";
 import { act, bytes, studio } from "./state";
 
 const props = defineProps<{ locked: boolean }>();
@@ -37,6 +39,11 @@ const has = (kind: "video" | "audio") =>
   !studio.value.store ||
   studio.value.capture.sources.some((s) => s.kind === kind);
 const sourceKinds = ["video", "audio", "screen"] as const;
+const deviceGroups = [
+  { kind: "audio", label: "Audio", extra: "Weiteres Mikrofon" },
+  { kind: "video", label: "Video", extra: "Weitere Kamera" },
+  { kind: "screen", label: "Bildschirm", extra: "" },
+] as const;
 const sourceLocked = computed(
   () => props.locked || studio.value.sourcesChanging,
 );
@@ -116,7 +123,7 @@ const addSynthetic = () =>
             v-if="studio.invite"
             class="w-full"
             @click="act(() => studio.joinRoom())"
-            ><Users aria-hidden="true" />Einladung annehmen</Button
+            ><Users aria-hidden="true" />Studio betreten</Button
           >
           <Button
             v-else
@@ -132,13 +139,51 @@ const addSynthetic = () =>
           size="sm"
           class="w-full text-muted-foreground"
           @click="act(() => studio.leave())"
-          ><LogOut aria-hidden="true" />Raum verlassen</Button
+          ><LogOut aria-hidden="true" />Verlassen</Button
         >
       </SidebarGroupContent>
     </SidebarGroup>
 
+    <!-- Same sections as the native settings: Audio, Video, Bildschirm, Aufnahme. -->
+    <SidebarGroup v-for="group in deviceGroups" :key="group.kind">
+      <SidebarGroupLabel>{{ group.label }}</SidebarGroupLabel>
+      <SidebarGroupContent class="flex flex-col gap-2 px-2">
+        <MissingSource
+          v-if="group.kind !== 'screen' && !has(group.kind)"
+          :kind="group.kind"
+          :locked="sourceLocked"
+        />
+        <SourceRow
+          v-for="source in sourcesOf(group.kind)"
+          :key="source.slotId || source.id"
+          :source="source"
+          :level="levels[source.id] || 0"
+          :locked="sourceLocked"
+        />
+        <Button
+          v-if="group.kind !== 'screen' && has(group.kind)"
+          variant="outline"
+          size="sm"
+          :disabled="sourceLocked"
+          @click="act(() => studio.addExtra(group.kind as 'audio' | 'video'))"
+          ><Plus aria-hidden="true" />{{ group.extra }}</Button
+        >
+        <Label
+          v-if="group.kind === 'screen'"
+          class="justify-between py-1 font-normal"
+        >
+          Bildschirm mit aufnehmen
+          <Switch
+            :model-value="studio.recordScreen"
+            :disabled="locked"
+            @update:model-value="setRecordScreen"
+          />
+        </Label>
+      </SidebarGroupContent>
+    </SidebarGroup>
+
     <SidebarGroup>
-      <SidebarGroupLabel>Quellen</SidebarGroupLabel>
+      <SidebarGroupLabel>Aufnahme</SidebarGroupLabel>
       <SidebarGroupContent class="flex flex-col gap-2 px-2">
         <OptionSelect
           v-if="!studio.room.state || studio.isHost"
@@ -160,53 +205,47 @@ const addSynthetic = () =>
           Aufnahmequalität {{ qualityText(studio.quality) }}, festgelegt von
           {{ hostName() }}.
         </p>
-        <template v-for="kind in sourceKinds" :key="kind">
-          <MissingSource
-            v-if="kind !== 'screen' && !has(kind)"
-            :kind="kind"
-            :locked="sourceLocked"
-          />
-          <SourceRow
-            v-for="source in sourcesOf(kind)"
-            :key="source.slotId || source.id"
-            :source="source"
-            :level="levels[source.id] || 0"
-            :locked="sourceLocked"
-          />
-        </template>
-        <div v-if="has('video') || has('audio')" class="flex gap-2">
-          <Button
-            v-if="has('video')"
-            variant="outline"
-            size="sm"
-            class="flex-1"
-            :disabled="sourceLocked"
-            @click="act(() => studio.addExtra('video'))"
-            ><Plus aria-hidden="true" />Kamera</Button
-          >
-          <Button
-            v-if="has('audio')"
-            variant="outline"
-            size="sm"
-            class="flex-1"
-            :disabled="sourceLocked"
-            @click="act(() => studio.addExtra('audio'))"
-            ><Plus aria-hidden="true" />Mikrofon</Button
-          >
-        </div>
+        <p
+          class="text-xs"
+          :class="
+            studio.readinessError ? 'text-destructive' : 'text-muted-foreground'
+          "
+          role="status"
+        >
+          {{ studio.readinessReason }}
+        </p>
         <Label class="justify-between py-1 font-normal">
-          Bildschirm mit aufnehmen
+          Aufnahme freigeben
           <Switch
-            :model-value="studio.recordScreen"
-            :disabled="locked"
-            @update:model-value="setRecordScreen"
+            :model-value="studio.armed"
+            :disabled="!studio.probePassed || locked"
+            @update:model-value="act(() => studio.arm($event))"
           />
         </Label>
+        <Button
+          v-if="studio.store"
+          variant="outline"
+          size="sm"
+          :disabled="locked || !studio.canRetryProbe"
+          @click="act(() => studio.retryProbe())"
+        >
+          <RotateCw
+            :class="studio.probing ? 'animate-spin' : ''"
+            aria-hidden="true"
+          />
+          {{ studio.probing ? "Prüfung läuft …" : "Erneut prüfen" }}
+        </Button>
+        <p v-if="studio.room.state" class="text-xs text-muted-foreground">
+          {{
+            studio.isDestination
+              ? "Nach jeder Aufnahme senden die Gäste ihre Originale automatisch an diesen PC."
+              : `Deine Originale werden nach jeder Aufnahme automatisch an ${hostName()} gesendet.`
+          }}
+        </p>
       </SidebarGroupContent>
     </SidebarGroup>
-
     <SidebarGroup>
-      <SidebarGroupLabel>Speicher</SidebarGroupLabel>
+      <SidebarGroupLabel>Aufnahmeordner</SidebarGroupLabel>
       <SidebarGroupContent class="flex flex-col gap-2 px-2">
         <Button
           variant="outline"
@@ -276,7 +315,7 @@ const addSynthetic = () =>
         <p v-if="studio.testStorage" class="text-xs text-destructive">
           Diagnoseablage – nur für Tests
         </p>
-        <p v-if="studio.store" class="text-xs text-muted-foreground">
+        <Disclosure v-if="studio.store" title="Erweitert: Dateien im Ordner" class="text-xs text-muted-foreground">
           Prüfdateien: temp · ausstehende Originale: local · fertige Spuren:
           Raum/Aufnahme.
           <template v-if="studio.store.cleanupPaused">
@@ -284,56 +323,25 @@ const addSynthetic = () =>
             erhalten.
           </template>
           <template v-else>
-            LocalTake entfernt lokale Originale nach 7 Tagen, solange die Seite
-            geöffnet und der Ordner freigegeben ist.
+            Ausstehende und unvollständige Originale bleiben bis zur gesicherten
+            Übernahme erhalten. Vollständige Originale werden erst nach
+            bestätigter Übertragung oder geprüftem Export aufgeräumt.
           </template>
-        </p>
+        </Disclosure>
       </SidebarGroupContent>
     </SidebarGroup>
 
-    <SidebarGroup>
-      <SidebarGroupLabel>Aufnahme</SidebarGroupLabel>
-      <SidebarGroupContent class="flex flex-col gap-2 px-2">
-        <p
-          class="text-xs"
-          :class="
-            studio.readinessError ? 'text-destructive' : 'text-muted-foreground'
-          "
-          role="status"
-        >
-          {{ studio.readinessReason }}
-        </p>
-        <Label class="justify-between py-1 font-normal">
-          Aufnahme freigeben
-          <Switch
-            :model-value="studio.armed"
-            :disabled="!studio.probePassed || locked"
-            @update:model-value="act(() => studio.arm($event))"
-          />
-        </Label>
-        <Button
-          v-if="studio.store"
-          variant="outline"
-          size="sm"
-          :disabled="locked || !studio.canRetryProbe"
-          @click="act(() => studio.retryProbe())"
-        >
-          <RotateCw
-            :class="studio.probing ? 'animate-spin' : ''"
-            aria-hidden="true"
-          />
-          {{ studio.probing ? "Prüfung läuft …" : "Erneut prüfen" }}
-        </Button>
-        <p v-if="studio.room.state" class="text-xs text-muted-foreground">
-          {{
-            studio.isDestination
-              ? "Nach jeder Aufnahme senden die Gäste ihre Originale automatisch an diesen PC."
-              : `Deine Originale werden nach jeder Aufnahme automatisch an ${hostName()} gesendet.`
-          }}
-        </p>
-      </SidebarGroupContent>
-    </SidebarGroup>
   </SidebarContent>
+  <SidebarFooter class="border-t">
+    <div class="flex items-center justify-between gap-2 px-2">
+      <span class="text-xs text-muted-foreground"
+        >Darstellung und Diagnose</span
+      >
+      <div class="flex items-center gap-1">
+        <ThemeMenu /><DiagnosticsPanel />
+      </div>
+    </div>
+  </SidebarFooter>
   <SidebarFooter v-if="dev" class="border-t">
     <Disclosure title="Diagnose" class="px-2 py-1">
       <div class="flex flex-col gap-1">

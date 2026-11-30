@@ -5,6 +5,10 @@ import {
   type StorageCheckProgress,
 } from "../apps/client/src/storage/store.js";
 import { MemoryDirectory, MemoryFile } from "./helpers/memory-files.js";
+import {
+  backgroundStorage,
+  storageBusy,
+} from "../apps/client/src/storage/activity.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -21,6 +25,69 @@ async function until(check: () => boolean) {
 }
 
 describe("bounded native folder check", () => {
+  it("retains the activity gate after the inner close deadline until the native close settles", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+    const store = new LocalStore(root);
+    let release!: () => void,
+      entered = false;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const create = MemoryFile.prototype.createWritable;
+    vi.spyOn(MemoryFile.prototype, "createWritable").mockImplementationOnce(
+      async function (this: MemoryFile) {
+        const writable = await create.call(this),
+          close = writable.close.bind(writable);
+        writable.close = async () => {
+          entered = true;
+          await gate;
+          await close();
+        };
+        return writable;
+      },
+    );
+    const remove = vi.spyOn(MemoryDirectory.prototype, "removeEntry");
+    const result = backgroundStorage([root], "Probe", (activity) =>
+      store.withActivity(activity).preflight(),
+    ).catch((error) => error);
+    try {
+      await until(() => entered);
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(await result).toBeInstanceOf(Error);
+      expect(storageBusy(root)).toBe(true);
+      expect(store.pendingError).toBeTruthy();
+      expect(remove).not.toHaveBeenCalled();
+      await expect(
+        backgroundStorage([root], "Retry", (activity) =>
+          store.withActivity(activity).preflight(),
+        ),
+      ).rejects.toBe(store.pendingError);
+    } finally {
+      release();
+    }
+    await until(() => !storageBusy(root));
+  });
+  it("keeps optional probe cleanup outside the gate after the folder's writes and readbacks verify", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+    const store = new LocalStore(root);
+    const remove = vi
+      .spyOn(MemoryDirectory.prototype, "removeEntry")
+      .mockImplementation(() => new Promise<void>(() => {}));
+    const result = backgroundStorage([root], "Probe", (activity) =>
+      store.withActivity(activity).preflight(),
+    );
+    await until(() => remove.mock.calls.length > 0);
+    await vi.advanceTimersByTimeAsync(15_001);
+    await result;
+    expect(store.cleanupPaused).toBe(true);
+    expect(store.pendingError).toBeUndefined();
+    expect(storageBusy(root)).toBe(false);
+    const count = remove.mock.calls.length;
+    await store.housekeeping();
+    expect(remove).toHaveBeenCalledTimes(count);
+  });
   it("allows a responsive close after earlier folder work consumed the old total budget", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const root = new MemoryDirectory();

@@ -1,8 +1,11 @@
 import {
+  clockMappingSchema,
+  clockObservationSchema,
   completionSchema,
   idSchema,
   inventorySchema,
   recordingMetaSchema,
+  recordingEventSchema,
   segmentSchema,
   sessionManifestSchema,
   trackMetaSchema,
@@ -17,9 +20,25 @@ import {
 import {
   coverageIssue,
   inventoryCoverage,
+  takeCoverage,
 } from "../../../../packages/protocol/src/coverage.js";
-import { LOCAL_RETENTION_MS, takePath } from "./layout.js";
+import { takePath } from "./layout.js";
+import {
+  inventoryFingerprintJson,
+  canonicalFingerprintBytes,
+  type InventoryFingerprintProfile,
+} from "./inventory-fingerprint.js";
+export {
+  canonicalInventoryProfile,
+  type InventoryFingerprintProfile,
+} from "./inventory-fingerprint.js";
 import { storageDeadline } from "./deadline.js";
+import {
+  storageActivity,
+  storageStall,
+  nativeHandle,
+  type StorageActivity,
+} from "./activity.js";
 
 export type StoredInventory = Inventory & {
   archive?: Catalog;
@@ -31,6 +50,7 @@ export type Catalog = {
   path: [string, string];
   inventory: Inventory;
   fingerprint: string;
+  fingerprintProfile?: InventoryFingerprintProfile;
   files: ExportFile[];
   originals: { path: string; bytes: number; hash: string }[];
   metadataFiles?: { path: string; file: string; bytes: number; hash: string }[];
@@ -88,16 +108,23 @@ function recordingLock(
 }
 export async function holdOriginals(
   recording: RecordingMeta,
-): Promise<() => void> {
-  if (typeof navigator === "undefined" || !navigator.locks) return () => {};
+  signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+  if (typeof navigator === "undefined" || !navigator.locks)
+    return async () => {};
   return new Promise((resolve, reject) => {
-    void navigator.locks
-      .request(
-        recordingLock(recording),
-        { mode: "shared" },
-        () => new Promise<void>((release) => resolve(release)),
-      )
-      .catch(reject);
+    const held = navigator.locks.request(
+      recordingLock(recording),
+      { mode: "shared", signal },
+      () =>
+        new Promise<void>((release) =>
+          resolve(async () => {
+            release();
+            await held;
+          }),
+        ),
+    );
+    void held.catch(reject);
   });
 }
 async function whenUnused(
@@ -120,6 +147,13 @@ async function whenUnused(
 }
 
 export const MAX_SEGMENT_BYTES = 256 * 1024 * 1024;
+export const auxiliaryPath = /^(clocks|events)\/[a-f0-9-]{36}\.json$/;
+type AuxiliaryFile = {
+  path: string;
+  file: File;
+  data?: unknown;
+  issue?: string;
+};
 export type StorageCheckProgress = {
   status: "started" | "finished" | "failed";
   stepMs: number;
@@ -169,10 +203,14 @@ export async function retrying<T>(
 // File objects are snapshots. Native folders can briefly expose stale snapshots
 // after close (notably on external disks). Retry reads with a fresh handle/File;
 // never treat a failed read as permission to replace an existing original.
-export function readStableFile(dir: FileSystemDirectoryHandle, name: string) {
+export function readStableFile(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  maxBytes = MAX_SEGMENT_BYTES,
+) {
   return retrying(async () => {
     const file = await (await dir.getFileHandle(name)).getFile();
-    if (file.size > MAX_SEGMENT_BYTES)
+    if (file.size > maxBytes)
       throw new Error("Datei überschreitet das Segmentbudget.");
     const bytes = await file.arrayBuffer();
     return { file, bytes };
@@ -249,6 +287,48 @@ type LocalStoreOptions = {
   onWriteProgress?: StorageWriteProgress;
 };
 
+// Separate from the immutable-file lock: a scan must never publish a receipt
+// while a recorder is still inside the journal/media/receipt transaction.
+async function segmentTransaction<T>(
+  dir: FileSystemDirectoryHandle,
+  fileName: string,
+  action: () => Promise<T>,
+  ifAvailable = false,
+): Promise<T | undefined> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (typeof isSecureContext !== "undefined" && !locks)
+    throw new Error("Sicherer Dateizugriff benötigt die Web Locks API.");
+  return locks
+    ? locks.request(
+        `localtake-segment-${dir.name}-${fileName}`,
+        ifAvailable
+          ? { ifAvailable: true }
+          : { signal: storageActivity(dir)?.signal },
+        (lock) => (lock ? action() : undefined),
+      )
+    : action();
+}
+
+function checkSegmentContext(
+  segment: Segment,
+  recording: RecordingMeta,
+  track: TrackMeta,
+) {
+  const [sequence, start] = segment.fileName.split("_");
+  if (
+    segment.recordingId !== recording.recordingId ||
+    segment.participantId !== recording.participantId ||
+    !recording.trackIds.includes(track.trackId) ||
+    segment.trackId !== track.trackId ||
+    segment.epochId !== track.epochId ||
+    segment.clockMappingId !== track.clock.id ||
+    Number(sequence) !== segment.sequence ||
+    Number(start?.split("us.")[0]) !== segment.mediaStartUs ||
+    !segment.fileName.endsWith(track.kind === "audio" ? ".wav" : ".mp4")
+  )
+    throw new Error("Segmentidentität stimmt nicht.");
+}
+
 export async function directory(
   root: FileSystemDirectoryHandle,
   parts: string[],
@@ -274,7 +354,7 @@ async function readJson(
   name: string,
   maxBytes = 16 * 1024 * 1024,
 ): Promise<unknown> {
-  const { file, bytes } = await readStableFile(dir, name);
+  const { file, bytes } = await readStableFile(dir, name, maxBytes);
   if (file.size > maxBytes) throw new Error("Metadaten zu groß.");
   return JSON.parse(new TextDecoder().decode(bytes));
 }
@@ -294,10 +374,11 @@ export async function writeImmutable(
   name: string,
   bytes: ArrayBuffer,
   progress?: StorageWriteProgress,
+  allowEmptyEvidence = false,
 ): Promise<string> {
   if (!/^[a-zA-Z0-9_.-]+$/.test(name) || name === "." || name === "..")
     throw new Error("Ungültiger Dateiname.");
-  if (!bytes.byteLength)
+  if (!bytes.byteLength && !allowEmptyEvidence)
     throw new Error("Leere Dateien sind kein gültiger Aufnahmebestand.");
   const stage = (value?: string) => {
     try {
@@ -315,7 +396,11 @@ export async function writeImmutable(
     throw new Error("Sicherer Dateizugriff benötigt die Web Locks API.");
   try {
     return await (locks
-      ? locks.request(`localtake-file-${dir.name}-${name}`, write)
+      ? locks.request(
+          `localtake-file-${dir.name}-${name}`,
+          { signal: storageActivity(dir)?.signal },
+          write,
+        )
       : write());
   } finally {
     stage();
@@ -333,7 +418,9 @@ async function writeLocked(
     stage("Vorhandene Datei prüfen");
     const existing = await existingFile(dir, name);
     // getFileHandle(create:true) may leave an empty placeholder after a crash or a
-    // failed close. No valid LocalTake file is empty. Non-empty originals remain immutable.
+    // failed close. Only a recovered auxiliary placeholder may be copied empty;
+    // it remains evidence of missing metadata, never a valid media file.
+    // Non-empty originals remain immutable.
     if (existing && existing.size > 0) {
       if (
         existing.size === bytes.byteLength &&
@@ -378,7 +465,7 @@ export async function writeJson(
     progress,
   );
 }
-// Only regenerable metadata/preferences use replacement. Media and receipts
+// Only regenerable metadata/preferences use replacement. Media and segment receipts
 // always go through writeImmutable, including during transfer resumption.
 export async function replaceJson(
   dir: FileSystemDirectoryHandle,
@@ -400,31 +487,32 @@ export async function replaceJson(
     }
   }, `Speichern von ${name}`);
 }
-export async function inventoryFingerprint(inventory: Inventory) {
-  return sha256(
-    encoder.encode(
-      JSON.stringify({
-        recording: inventory.recording,
-        tracks: inventory.tracks
-          .slice()
-          .sort((a, b) => a.epochId.localeCompare(b.epochId)),
-        segments: inventory.segments
-          .slice()
-          .sort((a, b) =>
-            `${a.trackId}/${a.epochId}/${a.sequence}`.localeCompare(
-              `${b.trackId}/${b.epochId}/${b.sequence}`,
-            ),
-          ),
-        complete: inventory.complete,
-        issues: inventory.issues,
-        warnings: inventory.warnings ?? [],
-      }),
-    ).buffer,
-  );
+export async function inventoryFingerprint(
+  inventory: Inventory,
+  profile?: InventoryFingerprintProfile,
+) {
+  const bytes = encoder.encode(inventoryFingerprintJson(inventory, profile));
+  if (profile && bytes.byteLength > canonicalFingerprintBytes)
+    throw new Error("Inventarfingerprint überschreitet das Prüfbudget.");
+  return sha256(bytes.buffer);
 }
 export class LocalStore {
   private readonly writerDirectories?: WriterDirectories;
   private readonly cleanupState: { error: string; manual: boolean };
+  get pendingError() {
+    return storageStall(this.root);
+  }
+  private available() {
+    if (this.pendingError) throw this.pendingError;
+  }
+  withActivity(activity: StorageActivity): this {
+    // Share receipts, diagnostics and test/fault overrides, but never reuse
+    // cached unguarded directory handles from a recorder's writer cache.
+    return Object.defineProperties(Object.create(this), {
+      root: { value: activity.directory(this.root) },
+      writerDirectories: { value: undefined },
+    });
+  }
   get cleanupError() {
     return this.cleanupState.error;
   }
@@ -473,6 +561,7 @@ export class LocalStore {
   async preflight(
     onProgress?: (stage: string, progress: StorageCheckProgress) => void,
   ): Promise<void> {
+    this.available();
     // Chrome and Edge on Windows are limited to 260 characters per path. Write
     // at the full depth and name length of a real segment receipt; the probe
     // folder has a UUID's length but not its form, so archive scans skip it.
@@ -697,7 +786,10 @@ export class LocalStore {
                 await retrying(async () => {
                   signal.throwIfAborted();
                   try {
-                    await parent.removeEntry(name);
+                    // This optional deletion targets only our known probe and
+                    // has its own deadline/cleanup pause. It must not block a
+                    // successfully verified folder behind the activity gate.
+                    await nativeHandle(parent).removeEntry(name);
                   } catch (error) {
                     if ((error as DOMException).name !== "NotFoundError")
                       throw error;
@@ -725,6 +817,7 @@ export class LocalStore {
   // Device checks are recorded like real takes (same path length) and removed
   // afterwards. Only folders whose every participant is marked as a check go.
   async removeCheck(recordingId: string, verify = true, signal?: AbortSignal) {
+    this.available();
     signal?.throwIfAborted();
     idSchema.parse(recordingId);
     const base = await directory(this.root, [this.area]);
@@ -764,6 +857,7 @@ export class LocalStore {
     participantId: string,
     create = false,
   ) {
+    this.available();
     idSchema.parse(recordingId);
     idSchema.parse(participantId);
     return directory(
@@ -831,6 +925,7 @@ export class LocalStore {
     await this.startTrack(recording, track);
   }
   async clock(recording: RecordingMeta, mapping: ClockMapping) {
+    clockMappingSchema.parse(mapping);
     const base = await this.participant(
       recording.recordingId,
       recording.participantId,
@@ -842,10 +937,82 @@ export class LocalStore {
       this.options.onWriteProgress,
     );
   }
+  async observeClock(
+    recording: RecordingMeta,
+    tracks: readonly TrackMeta[],
+    mapping: ClockMapping,
+    localMs: number,
+  ): Promise<number> {
+    mapping = clockMappingSchema.parse(mapping);
+    if (
+      !Number.isFinite(localMs) ||
+      mapping.localMs < 0 ||
+      localMs < mapping.localMs ||
+      localMs - mapping.localMs > 15_000 ||
+      mapping.samples < 3 ||
+      mapping.uncertaintyMs > 50 ||
+      mapping.drift < 0.999 ||
+      mapping.drift > 1.001 ||
+      !mapping.epoch.trim() ||
+      mapping.epoch === "offline" ||
+      /\p{Cc}/u.test(mapping.epoch)
+    )
+      return 0;
+    if (tracks.length > 16) throw new Error("Zu viele Clock-Spurbindungen.");
+    const base = await this.participant(
+      recording.recordingId,
+      recording.participantId,
+    );
+    const observations = [];
+    for (const track of tracks) {
+      trackMetaSchema.parse(track);
+      if (!recording.trackIds.includes(track.trackId))
+        throw new Error("Clock-Spur gehört nicht zur Aufnahme.");
+      if (
+        track.clock.epoch !== mapping.epoch ||
+        mapping.localMs < track.clock.localMs
+      )
+        continue;
+      const persisted = trackMetaSchema.parse(
+        await readJson(
+          await directory(base, ["tracks", track.trackId, track.epochId]),
+          "epoch.json",
+        ),
+      );
+      if (
+        persisted.trackId !== track.trackId ||
+        persisted.epochId !== track.epochId ||
+        JSON.stringify(persisted.clock) !==
+          JSON.stringify(clockMappingSchema.parse(track.clock))
+      )
+        throw new Error(
+          "Clock-Spurbindung stimmt nicht mit dem Original überein.",
+        );
+      observations.push(
+        clockObservationSchema.parse({
+          type: "clock-observation",
+          formatVersion: 1,
+          localMs,
+          recordingId: recording.recordingId,
+          participantId: recording.participantId,
+          trackId: track.trackId,
+          epochId: track.epochId,
+          anchorClockId: track.clock.id,
+          mappingId: mapping.id,
+        }),
+      );
+    }
+    if (!observations.length) return 0;
+    await this.clock(recording, mapping);
+    for (const observation of observations)
+      await this.event(recording, observation);
+    return observations.length;
+  }
   async event(
     recording: RecordingMeta,
     event: { type: string; localMs: number; [key: string]: unknown },
   ) {
+    recordingEventSchema.parse(event);
     const base = await this.participant(
       recording.recordingId,
       recording.participantId,
@@ -897,18 +1064,30 @@ export class LocalStore {
       byteLength: bytes.byteLength,
       clockMappingId: track.clock.id,
     });
-    await writeImmutable(
-      dir,
-      receipt.fileName,
-      bytes,
-      this.options.onWriteProgress,
-    );
-    await writeJson(
-      dir,
-      receipt.fileName.replace(/\.(mp4|wav)$/, ".segment.json"),
-      receipt,
-      this.options.onWriteProgress,
-    );
+    checkSegmentContext(receipt, recording, track);
+    await segmentTransaction(dir, receipt.fileName, async () => {
+      // Persist all identity/timing/hash evidence before opening the media file.
+      // Keep this small immutable journal even after success: recovery requires
+      // no deletion, and a failed cleanup cannot turn a committed segment red.
+      await writeJson(
+        dir,
+        receipt.fileName.replace(/\.(mp4|wav)$/, ".pending.json"),
+        receipt,
+        this.options.onWriteProgress,
+      );
+      await writeImmutable(
+        dir,
+        receipt.fileName,
+        bytes,
+        this.options.onWriteProgress,
+      );
+      await writeJson(
+        dir,
+        receipt.fileName.replace(/\.(mp4|wav)$/, ".segment.json"),
+        receipt,
+        this.options.onWriteProgress,
+      );
+    });
     return receipt;
   }
   async finish(recording: RecordingMeta, completion: Completion) {
@@ -960,12 +1139,23 @@ export class LocalStore {
     idSchema.parse(destinationId);
     if (!/^[a-f0-9]{64}$/.test(fingerprint))
       throw new Error("Ungültiger Übertragungsbeleg.");
+    if (
+      write &&
+      (await this.transferReceipt(inventory, destinationId, fingerprint))
+    )
+      return true;
     if (!write) {
-      const catalog = await this.catalogFor(inventory.recording, false);
       if (
-        catalog?.type === "transfer" &&
-        catalog.destinationId === destinationId &&
-        catalog.fingerprint === fingerprint
+        (await this.catalogs(false)).some(
+          (catalog) =>
+            catalog.type === "transfer" &&
+            catalog.inventory.recording.recordingId ===
+              inventory.recording.recordingId &&
+            catalog.inventory.recording.participantId ===
+              inventory.recording.participantId &&
+            catalog.destinationId === destinationId &&
+            catalog.fingerprint === fingerprint,
+        )
       )
         return true;
     }
@@ -977,11 +1167,23 @@ export class LocalStore {
     try {
       const dir = await directory(base, ["metadata", "transfers"], write);
       if (write) {
-        await writeJson(dir, name, {
+        // write=true follows a fresh verified host ACK. Matching receipts return
+        // above unchanged; an interrupted/malformed receipt is regenerable.
+        await replaceJson(dir, name, {
           destinationId,
           fingerprint,
-          at: new Date().toISOString(),
         });
+        const saved = (await readJson(dir, name)) as {
+          destinationId?: string;
+          fingerprint?: string;
+        };
+        if (
+          saved?.destinationId !== destinationId ||
+          saved?.fingerprint !== fingerprint
+        )
+          throw new Error(
+            "Empfangsbestätigung konnte nicht dauerhaft geprüft werden.",
+          );
         return true;
       }
       const receipt = (await readJson(dir, name)) as {
@@ -989,11 +1191,15 @@ export class LocalStore {
         fingerprint?: string;
       };
       return (
-        receipt.destinationId === destinationId &&
-        receipt.fingerprint === fingerprint
+        receipt?.destinationId === destinationId &&
+        receipt?.fingerprint === fingerprint
       );
     } catch (error) {
-      if (!write && (error as DOMException).name === "NotFoundError")
+      if (
+        !write &&
+        ((error as DOMException).name === "NotFoundError" ||
+          error instanceof SyntaxError)
+      )
         return false;
       throw error;
     }
@@ -1031,12 +1237,10 @@ export class LocalStore {
       parts,
       true,
     );
-    await writeImmutable(dir, name, bytes);
+    await writeImmutable(dir, name, bytes, undefined, auxiliaryPath.test(path));
   }
-  async auxiliary(
-    recording: RecordingMeta,
-  ): Promise<{ path: string; file: File }[]> {
-    const result: { path: string; file: File }[] = [];
+  async auxiliary(recording: RecordingMeta): Promise<AuxiliaryFile[]> {
+    const result: AuxiliaryFile[] = [];
     const base = await this.participant(
       recording.recordingId,
       recording.participantId,
@@ -1049,21 +1253,52 @@ export class LocalStore {
         if ((error as DOMException).name === "NotFoundError") continue;
         throw error;
       }
-      for await (const item of dir.values())
-        if (item.kind === "file" && /^[a-f0-9-]{36}\.json$/.test(item.name))
-          result.push({
-            path: `${name}/${item.name}`,
-            file: await retrying(
-              async () => (await dir.getFileHandle(item.name)).getFile(),
-              `Zusatzmetadaten ${item.name}`,
-            ),
-          });
+      for await (const item of dir.values()) {
+        if (item.kind !== "file" || !/^[a-f0-9-]{36}\.json$/.test(item.name))
+          continue;
+        const path = `${name}/${item.name}`;
+        const loaded = await retrying(async () => {
+          const file = await (await dir.getFileHandle(item.name)).getFile();
+          // Read errors still require the user's storage to become accessible;
+          // only malformed contents are recoverable auxiliary failures.
+          return {
+            file,
+            bytes: file.size <= 1_000_000 ? await file.arrayBuffer() : null,
+          };
+        }, `Zusatzmetadaten ${item.name}`);
+        const entry: AuxiliaryFile = { path, file: loaded.file };
+        try {
+          if (!loaded.bytes) throw new Error("Zusatzmetadaten zu groß.");
+          let data: unknown;
+          try {
+            data = JSON.parse(new TextDecoder().decode(loaded.bytes));
+          } catch {
+            throw new Error(
+              "Kein gültiges JSON; unvollständige Zusatzmetadaten.",
+            );
+          }
+          if (name === "clocks") {
+            const mapping = clockMappingSchema.safeParse(data);
+            if (!mapping.success || `${mapping.data.id}.json` !== item.name)
+              throw new Error(
+                "Keine gültige Clock-Abbildung mit passender Identität.",
+              );
+          } else if (!recordingEventSchema.safeParse(data).success) {
+            throw new Error("Kein gültiges Aufnahmeereignis.");
+          }
+          entry.data = data;
+        } catch (error) {
+          entry.issue = `${path}: ${(error as Error).message}`;
+        }
+        result.push(entry);
+      }
     }
-    return result;
+    return result.sort((a, b) => a.path.localeCompare(b.path));
   }
   // The session manifest is regenerable bookkeeping next to the participant
   // folders; it never replaces the per-participant originals and receipts.
   async writeSession(manifest: SessionManifest) {
+    this.available();
     sessionManifestSchema.parse(manifest);
     const archived = (await this.catalogs(false)).find(
       (c) =>
@@ -1083,6 +1318,7 @@ export class LocalStore {
     );
   }
   async sessions(): Promise<SessionManifest[]> {
+    this.available();
     const result: SessionManifest[] = [];
     for (const catalog of await this.catalogs(false)) {
       if (
@@ -1131,16 +1367,29 @@ export class LocalStore {
     return result;
   }
   async list(verifyArchives = true): Promise<StoredInventory[]> {
+    this.available();
     this.scanIssues.length = 0;
     this.leftoverChecks.length = 0;
     const result: StoredInventory[] = [];
+    const raw: Inventory[] = [];
+    const proven = new Map<string, StoredInventory>();
     for (const catalog of await this.catalogs(verifyArchives)) {
-      result.push({
-        ...catalog.inventory,
-        ...(catalog.type === "archive"
-          ? { archive: catalog }
-          : { transferredTo: catalog.destinationId }),
-      });
+      const recording = catalog.inventory.recording;
+      // Profiles authenticate the same inventory with different byte preimages.
+      // Compare the parsed inventory through the existing common projection so
+      // one local archive plus its legacy transfer proof stays one library row.
+      const identity = catalog.fingerprintProfile
+        ? await inventoryFingerprint(catalog.inventory)
+        : catalog.fingerprint;
+      const key = `${recording.recordingId}/${recording.participantId}/${identity}`;
+      let inventory = proven.get(key);
+      if (!inventory) {
+        inventory = { ...catalog.inventory };
+        proven.set(key, inventory);
+        result.push(inventory);
+      }
+      if (catalog.type === "archive") inventory.archive = catalog;
+      else inventory.transferredTo = catalog.destinationId;
     }
     let root: FileSystemDirectoryHandle;
     try {
@@ -1176,22 +1425,42 @@ export class LocalStore {
             continue;
           }
           const inventory = await this.scan(entry.name, participant.name);
-          const old = result.findIndex(
-            (i) =>
-              i.recording.recordingId === entry.name &&
-              i.recording.participantId === participant.name,
-          );
-          if (old < 0) result.push(inventory);
-          else if (
-            (await inventoryFingerprint(result[old])) !==
-            (await inventoryFingerprint(inventory))
-          )
-            result[old] = inventory;
+          raw.push(inventory);
         } catch (error) {
           this.addScanIssue(
             `${entry.name}/${participant.name}: ${String(error)}. Dateien bleiben unverändert erhalten.`,
           );
         }
+      }
+    }
+    // Export inventories already contain take-wide coverage diagnostics. Apply
+    // the same context to current raw files *before* comparing fingerprints;
+    // otherwise retained partial originals discard their verified archive on
+    // every reopen. Compare all media/IDs/issues as before, never ignore them.
+    const key = (i: Inventory) =>
+      `${i.recording.recordingId}/${i.recording.participantId}`;
+    const rawKeys = new Set(raw.map(key));
+    const current = [...result.filter((i) => !rawKeys.has(key(i))), ...raw];
+    const manifests = await this.sessions();
+    const takes = new Map<string, Inventory[]>();
+    for (const inventory of current) {
+      const id = inventory.recording.recordingId;
+      if (!takes.has(id)) takes.set(id, []);
+      takes.get(id)!.push(inventory);
+    }
+    for (const [id, items] of takes) {
+      for (const inventory of takeCoverage(
+        items,
+        manifests.find((m) => m.recordingId === id)?.durationMs,
+      )) {
+        if (!rawKeys.has(key(inventory))) continue;
+        const old = result.findIndex((i) => key(i) === key(inventory));
+        if (old < 0) result.push(inventory);
+        else if (
+          (await inventoryFingerprint(result[old])) !==
+          (await inventoryFingerprint(inventory))
+        )
+          result[old] = inventory;
       }
     }
     return result.sort((a, b) =>
@@ -1236,17 +1505,69 @@ export class LocalStore {
           for await (const entry of epochDir.values()) {
             if (entry.kind !== "file") continue;
             names.add(entry.name);
-            if (!entry.name.endsWith(".segment.json")) continue;
+          }
+          // A journal is only intent. Publish the ordinary receipt after a fresh
+          // byte/hash check, under the same transaction lock as the recorder.
+          // Missing/empty media, old files without journals and conflicts stay
+          // untouched. Existing non-empty receipts remain authoritative.
+          for (const name of names) {
+            if (!/^\d+_\d+us\.pending\.json$/.test(name)) continue;
+            const receiptName = name.replace(
+              /\.pending\.json$/,
+              ".segment.json",
+            );
+            try {
+              const existing = await existingFile(epochDir, receiptName);
+              if (existing?.size) continue;
+              const candidate = segmentSchema.parse(
+                await readJson(epochDir, name, 64 * 1024),
+              );
+              checkSegmentContext(candidate, recording, track);
+              if (
+                name !==
+                candidate.fileName.replace(/\.(mp4|wav)$/, ".pending.json")
+              )
+                throw new Error(
+                  "Wiederherstellungsbeleg passt nicht zum Namen.",
+                );
+              await segmentTransaction(
+                epochDir,
+                candidate.fileName,
+                async () => {
+                  const { file, bytes } = await readStableFile(
+                    epochDir,
+                    candidate.fileName,
+                  );
+                  if (
+                    file.size !== candidate.byteLength ||
+                    (await sha256(bytes)) !== candidate.sha256
+                  )
+                    throw new Error(
+                      "Wiederherstellung: Prüfsumme oder Dateigröße stimmt nicht.",
+                    );
+                  await writeJson(epochDir, receiptName, candidate);
+                  names.add(receiptName);
+                },
+                true,
+              );
+            } catch (error) {
+              result.issues.push(
+                `${track.label}/${name}: ${String(error)}. Dateien bleiben erhalten.`,
+              );
+            }
+          }
+          for (const name of names) {
+            if (!name.endsWith(".segment.json")) continue;
             try {
               const segment = segmentSchema.parse(
-                await readJson(epochDir, entry.name),
+                await readJson(epochDir, name),
               );
               if (
                 segment.recordingId !== recordingId ||
                 segment.participantId !== participantId ||
                 segment.trackId !== trackId ||
                 segment.epochId !== track.epochId ||
-                entry.name !==
+                name !==
                   segment.fileName.replace(/\.(mp4|wav)$/, ".segment.json")
               )
                 throw new Error("Segmentidentität stimmt nicht.");
@@ -1258,9 +1579,7 @@ export class LocalStore {
                 throw new Error("Prüfsumme oder Dateigröße stimmt nicht.");
               receipts.push(segment);
             } catch (error) {
-              result.issues.push(
-                `${track.label}/${entry.name}: ${String(error)}`,
-              );
+              result.issues.push(`${track.label}/${name}: ${String(error)}`);
             }
           }
           receipts.sort((a, b) => a.sequence - b.sequence);
@@ -1300,6 +1619,8 @@ export class LocalStore {
         result.issues.push(`Spur ${trackId}: ${String(error)}`);
       }
     }
+    for (const file of await this.auxiliary(recording))
+      if (file.issue) result.issues.push(file.issue);
     try {
       const completion = completionSchema.parse(
         await readJson(base, "completion.json"),
@@ -1345,6 +1666,7 @@ export class LocalStore {
   // Versioned catalogs live with the cutter's files, so removing staging data
   // does not erase the library or invite another upload after a reconnect.
   async catalogs(verify = true): Promise<Catalog[]> {
+    this.available();
     if (this.area === "temp") return [];
     const result: Catalog[] = [];
     for await (const room of this.root.values()) {
@@ -1423,7 +1745,10 @@ export class LocalStore {
                 `${recording.participantId}.${catalog.type}.json` ||
               !samePath ||
               catalog.fingerprint !==
-                (await inventoryFingerprint(catalog.inventory)) ||
+                (await inventoryFingerprint(
+                  catalog.inventory,
+                  catalog.fingerprintProfile,
+                )) ||
               !Array.isArray(catalog.files) ||
               !Array.isArray(catalog.originals) ||
               (catalog.type === "transfer" &&
@@ -1466,11 +1791,12 @@ export class LocalStore {
     return result;
   }
   async catalogFor(recording: RecordingMeta, verify = true) {
-    return (await this.catalogs(verify)).find(
+    const matches = (await this.catalogs(verify)).filter(
       (c) =>
         c.inventory.recording.recordingId === recording.recordingId &&
         c.inventory.recording.participantId === recording.participantId,
     );
+    return matches.find((catalog) => catalog.type === "archive") ?? matches[0];
   }
   async originalFiles(recording: RecordingMeta) {
     const result: Catalog["originals"] = [];
@@ -1497,11 +1823,17 @@ export class LocalStore {
     return result;
   }
   async saveCatalog(catalog: Catalog) {
+    this.available();
     catalog = {
       ...catalog,
       inventory: inventorySchema.parse(catalog.inventory),
     };
-    if ((await inventoryFingerprint(catalog.inventory)) !== catalog.fingerprint)
+    if (
+      (await inventoryFingerprint(
+        catalog.inventory,
+        catalog.fingerprintProfile,
+      )) !== catalog.fingerprint
+    )
       throw new Error("Bestand hat sich vor der Ablage geändert.");
     const metadata = await directory(
       this.root,
@@ -1515,7 +1847,7 @@ export class LocalStore {
       name,
       MAX_SEGMENT_BYTES,
     )) as Catalog;
-    if (saved.fingerprint !== catalog.fingerprint)
+    if (JSON.stringify(saved) !== JSON.stringify(catalog))
       throw new Error("Ablagebeleg konnte nicht bestätigt werden.");
   }
   async copyMetadata(
@@ -1573,8 +1905,9 @@ export class LocalStore {
     inventory: Inventory,
     destinationId: string,
     fingerprint: string,
+    releaseOriginals?: () => void | Promise<void>,
   ) {
-    if (!inventory.complete) return; // Partial recovery data expires only under the explicit seven-day rule.
+    if (!inventory.complete) return; // Keep recoverable partial originals, even after a receipt.
     idSchema.parse(destinationId);
     if (!(await this.transferReceipt(inventory, destinationId, fingerprint)))
       throw new Error("Empfangsbestätigung fehlt.");
@@ -1588,13 +1921,17 @@ export class LocalStore {
       files: [],
       originals: [],
     });
+    await releaseOriginals?.();
     await this.removeOriginals(inventory);
   }
 
-  async housekeeping(now = Date.now()) {
+  async housekeeping() {
+    this.available();
     if (this.area !== "local" || this.cleanupPaused) return false;
     let changed = await this.migrateLegacy();
-    for (const area of ["temp", "local"] as const) {
+    // Age proves neither transfer nor export. Pending originals have no expiry;
+    // only their verified transfer/export workflow may retire them.
+    for (const area of ["temp"] as const) {
       let base: FileSystemDirectoryHandle;
       try {
         base = await directory(this.root, [area]);
@@ -1606,9 +1943,18 @@ export class LocalStore {
       for (const take of await entriesOf(base)) {
         if (take.kind !== "directory" || !idSchema.safeParse(take.name).success)
           continue;
-        for (const participant of await entriesOf(
-          take as FileSystemDirectoryHandle,
-        )) {
+        let participants: FileSystemHandle[];
+        try {
+          participants = await entriesOf(
+            await base.getDirectoryHandle(take.name),
+          );
+        } catch (error) {
+          // A finished device check can retire this temporary directory between
+          // enumeration and opening it. Permission/I/O failures still surface.
+          if ((error as DOMException).name === "NotFoundError") continue;
+          throw error;
+        }
+        for (const participant of participants) {
           if (
             participant.kind !== "directory" ||
             !idSchema.safeParse(participant.name).success
@@ -1630,18 +1976,19 @@ export class LocalStore {
             recording.participantId !== participant.name
           )
             continue;
-          if (
-            area === "temp"
-              ? recording.purpose !== "check"
-              : now - Date.parse(recording.createdAt) < LOCAL_RETENTION_MS
-          )
-            continue;
-          if (
-            await whenUnused(recording, () =>
-              scoped.removeParticipant(recording),
+          if (recording.purpose !== "check") continue;
+          try {
+            if (
+              await whenUnused(recording, () =>
+                scoped.removeParticipant(recording),
+              )
             )
-          )
-            changed = true;
+              changed = true;
+          } catch (error) {
+            // The check's own cleanup may have won the same race. This branch
+            // is restricted to validated purpose=check metadata under temp.
+            if ((error as DOMException).name !== "NotFoundError") throw error;
+          }
         }
       }
     }

@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { storageBusy } from "../apps/client/src/storage/activity.js";
 import {
   TransferManager,
   fileEntrySchema,
 } from "../apps/client/src/transfer/manager.js";
-import { LocalStore } from "../apps/client/src/storage/store.js";
+import {
+  inventoryFingerprint,
+  LocalStore,
+  sha256,
+} from "../apps/client/src/storage/store.js";
 import { MemoryDirectory } from "./helpers/memory-files.js";
 import { encodeWav } from "../apps/client/src/recorder/wav.js";
 import { AutomaticSync } from "../apps/client/src/transfer/sync.js";
@@ -17,6 +22,10 @@ import type {
 // Crypto and disk acknowledgements can take longer on a busy development host.
 const waitFor = (check: () => unknown) =>
   vi.waitFor(check, { timeout: 10_000 });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 class Channel extends EventTarget {
   readyState = "open";
@@ -39,7 +48,7 @@ class Channel extends EventTarget {
 class Mesh extends EventTarget {
   remotes = new Map<string, Remote>();
 }
-async function fixture() {
+async function fixture(ageDays = 0) {
   const senderId = crypto.randomUUID(),
     receiverId = crypto.randomUUID();
   const a = new Mesh(),
@@ -89,7 +98,7 @@ async function fixture() {
     recordingId: crypto.randomUUID(),
     participantId: senderId,
     participantName: "Source",
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(Date.now() - ageDays * 24 * 60 * 60_000).toISOString(),
     appVersion: "test",
     trackIds: [trackId],
     roomId: crypto.randomUUID(),
@@ -117,6 +126,7 @@ async function fixture() {
   };
   await source.initialize(recording);
   await source.initializeTrack(recording, track);
+  await source.event(recording, { type: "mute", localMs: 42, muted: true });
   const audio = encodeWav(new Float32Array(96_000).fill(0.125), 48_000, 1);
   await source.commit(
     recording,
@@ -168,12 +178,556 @@ async function fixture() {
     af,
     senderId,
     receiverId,
+    replaceChannels: () => {
+      const old = [ac, bc, af, bf];
+      const nextAC = new Channel("localtake-control"),
+        nextBC = new Channel("localtake-control"),
+        nextAF = new Channel("localtake-files"),
+        nextBF = new Channel("localtake-files");
+      nextAC.peer = nextBC;
+      nextBC.peer = nextAC;
+      nextAF.peer = nextBF;
+      nextBF.peer = nextAF;
+      const nextAR = {
+          ...ar,
+          control: nextAC,
+          files: nextAF,
+        } as unknown as Remote,
+        nextBR = { ...br, control: nextBC, files: nextBF } as unknown as Remote;
+      a.remotes.set(receiverId, nextAR);
+      b.remotes.set(senderId, nextBR);
+      for (const [mesh, remote, channels] of [
+        [a, nextAR, [nextAC, nextAF]],
+        [b, nextBR, [nextBC, nextBF]],
+      ] as const)
+        for (const channel of channels)
+          mesh.dispatchEvent(
+            new CustomEvent("channel", { detail: { remote, channel } }),
+          );
+      return { old, files: nextAF };
+    },
     pause: () => {
       allowed = false;
     },
   };
 }
 describe("P2P file protocol", () => {
+  it.each(["", "{unfinished", "null"])(
+    "re-proves an interrupted transfer receipt %j without sending media again",
+    async (contents) => {
+      const f = await fixture(),
+        id = await f.offer();
+      await f.receiver.accept(id, f.target);
+      await waitFor(() =>
+        expect(f.sender.transfers.get(id)?.state).toBe("done"),
+      );
+      const fingerprint = await inventoryFingerprint(f.inventory);
+      const base = await f.source.participant(
+        f.inventory.recording.recordingId,
+        f.senderId,
+      );
+      const metadata = await base.getDirectoryHandle("metadata", {
+        create: true,
+      });
+      const receipts = await metadata.getDirectoryHandle("transfers", {
+        create: true,
+      });
+      const writable = await (
+        await receipts.getFileHandle(`${f.receiverId}-${fingerprint}.json`, {
+          create: true,
+        })
+      ).createWritable();
+      await writable.write(new TextEncoder().encode(contents));
+      await writable.close();
+      const reopened = new LocalStore(f.source.root);
+      const context = {
+        roomId: f.inventory.recording.roomId,
+        selfId: f.senderId,
+        destinationId: f.receiverId,
+        store: reopened,
+        library: [f.inventory],
+        canWork: true,
+        destinationReady: true,
+      };
+      const sender = new AutomaticSync(f.sender, () => context);
+      await sender.refresh();
+      expect(sender.status.pending).toBe(1);
+      const packets = f.af.sent;
+      await sender.tick();
+      const retry = [...f.sender.transfers.keys()].at(-1)!;
+      await waitFor(() =>
+        expect(f.receiver.transfers.get(retry)?.state).toBe("offered"),
+      );
+      await f.receiver.accept(retry, f.target);
+      await waitFor(() =>
+        expect(sender.status).toMatchObject({ pending: 0, state: "done" }),
+      );
+      expect(f.af.sent).toBe(packets);
+      expect((await reopened.list())[0].transferredTo).toBe(f.receiverId);
+    },
+  );
+  it("bounds a stalled receipt close and keeps originals until a fresh verified retry", async () => {
+    const f = await fixture();
+    const fingerprint = await inventoryFingerprint(f.inventory);
+    const base = await f.source.participant(
+      f.inventory.recording.recordingId,
+      f.senderId,
+    );
+    const metadata = await base.getDirectoryHandle("metadata", {
+      create: true,
+    });
+    const receipts = await metadata.getDirectoryHandle("transfers", {
+      create: true,
+    });
+    const get = receipts.getFileHandle.bind(receipts);
+    let release!: () => void,
+      entered = false;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const wrapped = new WeakSet();
+    receipts.getFileHandle = async (name, options) => {
+      const file = await get(name, options);
+      if (!wrapped.has(file)) {
+        wrapped.add(file);
+        const create = file.createWritable.bind(file);
+        file.createWritable = async () => {
+          const writable = await create(),
+            close = writable.close.bind(writable);
+          writable.close = async () => {
+            entered = true;
+            await pending;
+            await close();
+          };
+          return writable;
+        };
+      }
+      return file;
+    };
+    const context = {
+      roomId: f.inventory.recording.roomId,
+      selfId: f.senderId,
+      destinationId: f.receiverId,
+      store: f.source,
+      library: [f.inventory],
+      canWork: true,
+      destinationReady: true,
+    };
+    const sender = new AutomaticSync(f.sender, () => context);
+    await sender.refresh();
+    await sender.tick();
+    const id = [...f.sender.transfers.keys()].at(-1)!;
+    await waitFor(() =>
+      expect(f.receiver.transfers.get(id)?.state).toBe("offered"),
+    );
+    vi.useFakeTimers();
+    try {
+      await f.receiver.accept(id, f.target);
+      await waitFor(() => expect(entered).toBe(true));
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(sender.items[0].state).toBe("error");
+      expect(f.source.pendingError?.name).toBe("StorageTimeoutError");
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
+    await waitFor(() => expect(storageBusy(f.source.root)).toBe(false));
+    expect(
+      (await f.source.scan(f.inventory.recording.recordingId, f.senderId))
+        .segments,
+    ).toEqual(f.inventory.segments);
+    expect(sender.items[0].state).toBe("error");
+    // Late close may leave a valid receipt, but the cancelled operation cannot
+    // retire originals. A new guarded finish re-reads that proof first.
+    await sender.tick();
+    await waitFor(() => expect(sender.items[0].state).toBe("done"));
+    expect(
+      await f.source.transferReceipt(f.inventory, f.receiverId, fingerprint),
+    ).toBe(true);
+    expect((await f.source.list())[0].transferredTo).toBe(f.receiverId);
+  });
+  it.each(["send", "receive"])(
+    "bounds a stalled %s operation without late ACKs or retry accumulation",
+    async (direction) => {
+      const held = new Map<string, number>();
+      vi.stubGlobal("navigator", {
+        locks: {
+          request: (
+            name: string,
+            options: unknown,
+            callback?: (lock: unknown) => Promise<unknown>,
+          ) => {
+            const call =
+              typeof options === "function"
+                ? (options as (lock: unknown) => Promise<unknown>)
+                : callback!;
+            if (
+              (options as { ifAvailable?: boolean })?.ifAvailable &&
+              held.has(name)
+            )
+              return Promise.resolve(call(null));
+            held.set(name, (held.get(name) ?? 0) + 1);
+            return Promise.resolve()
+              .then(() => call({ name }))
+              .finally(() => {
+                const count = held.get(name)! - 1;
+                if (count) held.set(name, count);
+                else held.delete(name);
+              });
+          },
+        },
+      });
+      const f = await fixture(),
+        id = await f.offer();
+      const store = direction === "send" ? f.source : f.target;
+      let release!: () => void,
+        entered = false;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const read = store.fileBytes.bind(store),
+        receive = store.receive.bind(store);
+      const fault =
+        direction === "send"
+          ? vi
+              .spyOn(store, "fileBytes")
+              .mockImplementationOnce(async (...args) => {
+                entered = true;
+                await pending;
+                return read(...args);
+              })
+          : vi
+              .spyOn(store, "receive")
+              .mockImplementationOnce(async (...args) => {
+                entered = true;
+                await pending;
+                return receive(...args);
+              });
+      try {
+        vi.useFakeTimers();
+        await f.receiver.accept(id, f.target);
+        await waitFor(() => expect(entered).toBe(true));
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect(f.sender.transfers.get(id)?.state).toBe("error");
+        expect(f.receiver.transfers.get(id)?.state).toBe("error");
+        expect(f.sender.transfers.get(id)?.bytes).toBe(0);
+        expect(store.pendingError?.name).toBe("StorageTimeoutError");
+        vi.useRealTimers();
+        if (direction === "send") {
+          await expect(
+            f.sender.offer(f.receiverId, f.inventory, f.source),
+          ).rejects.toMatchObject({ name: "StorageTimeoutError" });
+          // The transfer's ordinary lease has ended. Its still-running read keeps
+          // a separate lease, so cleanup must not touch the original participant.
+          expect(
+            held.get(
+              `localtake-original-${f.inventory.recording.recordingId}-${f.senderId}`,
+            ),
+          ).toBeGreaterThan(0);
+          await f.source.removeOriginals(f.inventory);
+        } else {
+          const retry = await f.offer();
+          await expect(
+            f.receiver.accept(retry, f.target),
+          ).rejects.toMatchObject({ name: "StorageTimeoutError" });
+        }
+        expect(fault).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        vi.useRealTimers();
+      }
+      await waitFor(() => expect(storageBusy(store.root)).toBe(false));
+      expect(f.sender.transfers.get(id)?.state).toBe("error");
+      expect(f.sender.transfers.get(id)?.bytes).toBe(0);
+      fault.mockRestore();
+      const retry = await f.offer();
+      await f.receiver.accept(retry, f.target);
+      await waitFor(() =>
+        expect(f.sender.transfers.get(retry)?.state).toBe("done"),
+      );
+      expect((await f.target.list())[0].segments).toEqual(f.inventory.segments);
+    },
+  );
+  it("keeps accepting serial retries after a hundred completed transfers without losing active offers", async () => {
+    const f = await fixture();
+    const pending = await f.offer();
+    let blocks: number | undefined;
+    for (let attempt = 0; attempt < 105; attempt++) {
+      const id = await f.offer();
+      await f.receiver.accept(id, f.target);
+      await waitFor(() =>
+        expect(f.sender.transfers.get(id)?.state).toBe("done"),
+      );
+      blocks ??= f.af.sent;
+      expect(f.af.sent).toBe(blocks);
+      expect(f.receiver.transfers.get(pending)?.state).toBe("offered");
+      expect(f.sender.transfers.get(pending)?.state).toBe("offered");
+      expect(f.receiver.transfers.size).toBeLessThanOrEqual(100);
+      expect(f.sender.transfers.size).toBeLessThanOrEqual(100);
+    }
+    f.sender.cancel(pending);
+    await waitFor(() =>
+      expect(f.receiver.transfers.get(pending)?.state).toBe("error"),
+    );
+    expect((await new LocalStore(f.target.root).list())[0].complete).toBe(true);
+  }, 30_000);
+  it.each([
+    ["clocks", ""],
+    ["clocks", "{unfinished"],
+    ["clocks", "{}"],
+    ["events", ""],
+    ["events", "{unfinished"],
+    ["events", "null"],
+  ])(
+    "recovers media with interrupted %s metadata %j while preserving its evidence",
+    async (area, contents) => {
+      const f = await fixture();
+      const participant = await f.source.participant(
+        f.inventory.recording.recordingId,
+        f.senderId,
+      );
+      const folder = await participant.getDirectoryHandle(area, {
+        create: true,
+      });
+      const name = `${crypto.randomUUID()}.json`;
+      const path = `${area}/${name}`;
+      const writer = await (
+        await folder.getFileHandle(name, { create: true })
+      ).createWritable();
+      await writer.write(new TextEncoder().encode(contents));
+      await writer.close();
+      const source = new LocalStore(f.source.root);
+      const [partial] = await source.list();
+      expect(partial.complete).toBe(false);
+      expect(partial.issues).toContainEqual(expect.stringContaining(path));
+      const offer = await f.sender.offer(f.receiverId, partial, source);
+      await waitFor(() =>
+        expect(f.receiver.transfers.get(offer.id)?.state).toBe("offered"),
+      );
+      expect(offer.files).toContainEqual(
+        expect.objectContaining({ path, bytes: contents.length }),
+      );
+      await f.receiver.accept(offer.id, f.target);
+      await waitFor(() => expect(offer.state).toBe("done"));
+      const [received] = await new LocalStore(f.target.root).list();
+      expect(received.complete).toBe(false);
+      expect(received.issues).toEqual(partial.issues);
+      expect(received.segments).toEqual(f.inventory.segments);
+      for (const store of [source, f.target]) {
+        const [inventory] = await store.list();
+        const exported = await exportSession(
+          store,
+          [inventory],
+          store.root,
+          () => {},
+          true,
+        );
+        const metadata = await exported.getDirectoryHandle("metadata");
+        const timeline = JSON.parse(
+          await (
+            await (
+              await metadata.getFileHandle(`${f.senderId}.timeline.json`)
+            ).getFile()
+          ).text(),
+        );
+        expect(timeline.complete).toBe(false);
+        expect(timeline.auxiliaryIssues).toContainEqual(
+          expect.objectContaining({
+            path,
+            issue: expect.stringContaining(path),
+          }),
+        );
+        expect(timeline.outputs).toHaveLength(1);
+        await exportSession(store, [inventory], store.root, () => {}, true);
+        expect(
+          new TextDecoder().decode(
+            await store.fileBytes(inventory.recording, path),
+          ),
+        ).toBe(contents);
+        expect(
+          (await store.scan(inventory.recording.recordingId, f.senderId))
+            .segments,
+        ).toEqual(f.inventory.segments);
+      }
+      const packets = f.af.sent;
+      const retry = await f.sender.offer(f.receiverId, partial, source);
+      await waitFor(() =>
+        expect(f.receiver.transfers.get(retry.id)?.state).toBe("offered"),
+      );
+      await f.receiver.accept(retry.id, f.target);
+      await waitFor(() => expect(retry.state).toBe("done"));
+      expect(f.af.sent).toBe(packets);
+    },
+  );
+  it("refuses a complete inventory after its auxiliary metadata changed until rescanned", async () => {
+    const f = await fixture();
+    const participant = await f.source.participant(
+      f.inventory.recording.recordingId,
+      f.senderId,
+    );
+    const clocks = await participant.getDirectoryHandle("clocks");
+    const writer = await (
+      await clocks.getFileHandle(`${f.inventory.tracks[0].clock.id}.json`)
+    ).createWritable();
+    await writer.write(new TextEncoder().encode("{}"));
+    await writer.close();
+    await expect(
+      f.sender.offer(f.receiverId, f.inventory, f.source),
+    ).rejects.toThrow("Bestand erneut prüfen");
+    expect(f.sender.transfers.size).toBe(0);
+    await expect(
+      exportSession(f.source, [f.inventory], f.source.root, () => {}, true),
+    ).rejects.toThrow("Bestand erneut prüfen");
+    expect((await f.source.list())[0].segments).toEqual(f.inventory.segments);
+  });
+  it.each(["", "{unfinished"])(
+    "recovers verified segments when an interrupted completion write left %j",
+    async (contents) => {
+      const f = await fixture();
+      const folder = await f.source.participant(
+        f.inventory.recording.recordingId,
+        f.senderId,
+      );
+      const writer = await (
+        await folder.getFileHandle("completion.json")
+      ).createWritable();
+      await writer.write(new TextEncoder().encode(contents));
+      await writer.close();
+      const source = new LocalStore(f.source.root);
+      const [partial] = await source.list();
+      expect(partial.complete).toBe(false);
+      const offer = await f.sender.offer(f.receiverId, partial, source);
+      await waitFor(() =>
+        expect(f.receiver.transfers.get(offer.id)?.state).toBe("offered"),
+      );
+      expect(offer.files.some((file) => file.path === "completion.json")).toBe(
+        false,
+      );
+      await f.receiver.accept(offer.id, f.target);
+      await waitFor(() => expect(offer.state).toBe("done"));
+      expect((await f.target.list())[0].segments).toEqual(f.inventory.segments);
+      expect((await f.target.list())[0].complete).toBe(false);
+      expect(
+        (await source.scan(partial.recording.recordingId, f.senderId)).segments,
+      ).toEqual(f.inventory.segments);
+    },
+  );
+  it("transfers a guest's locally exported originals after reopen and keeps one inventory with both proofs", async () => {
+    const f = await fixture();
+    await exportSession(
+      f.source,
+      [f.inventory],
+      f.source.root,
+      () => {},
+      false,
+    );
+    const reopened = new LocalStore(f.source.root);
+    const [local] = await reopened.list();
+    expect(local.archive).toBeTruthy();
+    expect(
+      (await reopened.scan(local.recording.recordingId, f.senderId)).segments,
+    ).toEqual(f.inventory.segments);
+    const transfer = await f.sender.offer(f.receiverId, local, reopened);
+    await waitFor(() =>
+      expect(f.receiver.transfers.get(transfer.id)?.state).toBe("offered"),
+    );
+    await f.receiver.accept(transfer.id, f.target);
+    await waitFor(() => expect(transfer.state).toBe("done"));
+    const fingerprint = await inventoryFingerprint(local);
+    await reopened.transferReceipt(local, f.receiverId, fingerprint, true);
+    await reopened.retireTransferred(local, f.receiverId, fingerprint);
+    const library = await new LocalStore(f.source.root).list();
+    expect(library).toHaveLength(1);
+    expect(library[0].archive).toBeTruthy();
+    expect(library[0].transferredTo).toBe(f.receiverId);
+    expect(
+      await reopened.transferReceipt(local, f.receiverId, fingerprint),
+    ).toBe(true);
+    await exportSession(reopened, library, reopened.root, () => {}, false);
+  });
+  it("retries retirement after a receipt was saved but the catalog write failed", async () => {
+    const f = await fixture();
+    const fingerprint = await inventoryFingerprint(f.inventory);
+    await f.source.transferReceipt(
+      f.inventory,
+      f.receiverId,
+      fingerprint,
+      true,
+    );
+    vi.spyOn(f.source, "saveCatalog").mockRejectedValueOnce(
+      new Error("Disk full"),
+    );
+    await expect(
+      f.source.retireTransferred(f.inventory, f.receiverId, fingerprint),
+    ).rejects.toThrow("Disk full");
+    expect((await f.source.list())[0].segments).toEqual(f.inventory.segments);
+    // Retrying finish writes the same durable receipt before retiring originals.
+    await f.source.transferReceipt(
+      f.inventory,
+      f.receiverId,
+      fingerprint,
+      true,
+    );
+    await f.source.retireTransferred(f.inventory, f.receiverId, fingerprint);
+    expect((await new LocalStore(f.source.root).list())[0].transferredTo).toBe(
+      f.receiverId,
+    );
+  });
+  it("reopens, transfers and repeatedly exports a year-old unconfirmed original with unchanged identities and segment hashes", async () => {
+    const f = await fixture(400);
+    const reopened = new LocalStore(f.source.root);
+    await reopened.housekeeping();
+    const [original] = await reopened.list();
+    expect(original.recording).toEqual(f.inventory.recording);
+    expect(original.segments).toEqual(f.inventory.segments);
+    const id = await f.offer();
+    await f.receiver.accept(id, f.target);
+    await waitFor(() => expect(f.sender.transfers.get(id)?.state).toBe("done"));
+    const target = new LocalStore(f.target.root);
+    const [received] = await target.list();
+    expect(received.segments).toEqual(original.segments);
+    const first = await exportSession(
+      target,
+      [received],
+      target.root,
+      () => {},
+      true,
+    );
+    const [saved] = await new LocalStore(f.target.root).list();
+    const again = await exportSession(
+      target,
+      [saved],
+      target.root,
+      () => {},
+      true,
+    );
+    expect(first.name).toBe(again.name);
+    expect((await target.list())[0].recording).toEqual(original.recording);
+    expect((await target.list())[0].segments).toEqual(original.segments);
+  });
+  it("isolates late close and invalid messages from replaced channels while resuming", async () => {
+    const f = await fixture();
+    const oldId = await f.offer();
+    const replacement = f.replaceChannels();
+    const nextId = await f.offer();
+    // Event delivery from a retired RTCPeerConnection can overlap a new offer.
+    for (const channel of replacement.old) {
+      channel.dispatchEvent(
+        new MessageEvent("message", { data: "invalid old data" }),
+      );
+      channel.dispatchEvent(new Event("close"));
+    }
+    await Promise.resolve();
+    expect(f.sender.transfers.get(oldId)?.state).toBe("error");
+    expect(f.receiver.transfers.get(oldId)?.state).toBe("error");
+    expect(f.receiver.transfers.get(nextId)?.state).toBe("offered");
+    await f.receiver.accept(nextId, f.target);
+    await waitFor(() =>
+      expect(f.sender.transfers.get(nextId)?.state).toBe("done"),
+    );
+    expect((await f.target.list())[0].complete).toBe(true);
+    expect(replacement.files.sent).toBeGreaterThan(0);
+  });
   it("recovers an interrupted take and transfers its verified media and timing metadata", async () => {
     const f = await fixture();
     const participant = await f.source.participant(
@@ -489,5 +1043,38 @@ describe("P2P file protocol", () => {
         fileEntrySchema.safeParse({ path, bytes: 4, hash: "a".repeat(64) })
           .success,
       ).toBe(false);
+  });
+  it("allows empty evidence only for auxiliary metadata, never for media or identity receipts", () => {
+    const id = crypto.randomUUID();
+    for (const path of [
+      "recording.json",
+      "completion.json",
+      `tracks/${id}/track.json`,
+      `tracks/${id}/${id}/epoch.json`,
+      `tracks/${id}/${id}/0_0us.wav`,
+      `tracks/${id}/${id}/0_0us.segment.json`,
+    ])
+      expect(
+        fileEntrySchema.safeParse({ path, bytes: 0, hash: "a".repeat(64) })
+          .success,
+      ).toBe(false);
+    for (const path of [`clocks/${id}.json`, `events/${id}.json`])
+      expect(
+        fileEntrySchema.safeParse({ path, bytes: 0, hash: "a".repeat(64) })
+          .success,
+      ).toBe(true);
+  });
+  it("never replaces committed auxiliary metadata with an empty recovery placeholder", async () => {
+    const f = await fixture();
+    const path = `clocks/${f.inventory.tracks[0].clock.id}.json`;
+    const original = await f.source.fileBytes(f.inventory.recording, path);
+    const empty = new ArrayBuffer(0);
+    await expect(
+      f.source.receive(f.inventory.recording, path, empty, await sha256(empty)),
+    ).rejects.toThrow("Dateikonflikt");
+    expect(await f.source.fileBytes(f.inventory.recording, path)).toEqual(
+      original,
+    );
+    expect((await f.source.list())[0].complete).toBe(true);
   });
 });

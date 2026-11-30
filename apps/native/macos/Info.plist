@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>dev.localtake.native</string>
+    <key>CFBundleName</key><string>LocalTake</string>
+    <key>CFBundleDisplayName</key><string>LocalTake</string>
+    <key>CFBundleExecutable</key><string>localtake-native</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>LocalTake verwendet von dir ausgewählte Mikrofone für lokale Originalaufnahmen und die direkte Audioübertragung an die Teilnehmer deines Raums.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>LocalTake verwendet von dir ausgewählte Kameras für lokale Originalaufnahmen und die direkte Videoübertragung an die Teilnehmer deines Raums.</string>
+</dict>
+</plist>

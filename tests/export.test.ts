@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { storageBusy } from "../apps/client/src/storage/activity.js";
+import { takePath } from "../apps/client/src/storage/layout.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -16,7 +18,13 @@ import {
   exportSession,
   sessionStamp,
 } from "../apps/client/src/export/exporter.js";
-import { LocalStore, retryPolicy } from "../apps/client/src/storage/store.js";
+import {
+  LocalStore,
+  retryPolicy,
+  sha256,
+  canonicalInventoryProfile,
+  inventoryFingerprint,
+} from "../apps/client/src/storage/store.js";
 import { encodeWav } from "../apps/client/src/recorder/wav.js";
 import { MemoryDirectory } from "./helpers/memory-files.js";
 import {
@@ -257,6 +265,348 @@ async function fixture(
 }
 
 describe("original export", () => {
+  it.each(["manifest", "track"])(
+    "retains a verified partial archive across raw rescans with %s coverage and reuses its media",
+    async (context) => {
+      const f = await fixture(),
+        recording = f.inventory.recording;
+      const participant = await f.store.participant(
+        recording.recordingId,
+        recording.participantId,
+      );
+      await participant.removeEntry("completion.json");
+      if (context === "manifest") {
+        await f.store.writeSession({
+          formatVersion: 1,
+          recordingId: recording.recordingId,
+          startedAt: recording.createdAt,
+          durationMs: 8000,
+          participants: [
+            {
+              id: recording.participantId,
+              name: recording.participantName,
+              role: "host",
+            },
+          ],
+        });
+      } else {
+        const segment = f.inventory.segments.find(
+          (s) => s.fileName.endsWith(".wav") && s.sequence === 1,
+        )!;
+        const epoch = await (
+          await (
+            await participant.getDirectoryHandle("tracks")
+          ).getDirectoryHandle(segment.trackId)
+        ).getDirectoryHandle(segment.epochId);
+        for (const name of [
+          segment.fileName,
+          segment.fileName.replace(/\.wav$/, ".segment.json"),
+          segment.fileName.replace(/\.wav$/, ".pending.json"),
+        ])
+          await epoch.removeEntry(name);
+      }
+      const [partial] = await f.store.list();
+      expect(partial.complete).toBe(false);
+      expect(
+        partial.issues.some((issue) =>
+          issue.includes("dieser Take umfasst mindestens"),
+        ),
+      ).toBe(true);
+      await exportSession(f.store, [partial], f.handle, () => {}, true);
+      const reopened = new LocalStore(f.handle),
+        [saved] = await reopened.list();
+      expect(saved.archive).toBeTruthy();
+      expect(saved.complete).toBe(false);
+      expect(await inventoryFingerprint(saved)).toBe(
+        await inventoryFingerprint(partial),
+      );
+      const readOriginal = vi.spyOn(reopened, "segmentBytes");
+      await exportSession(reopened, [saved], f.handle, () => {}, true);
+      expect(readOriginal).not.toHaveBeenCalled();
+      const [again] = await reopened.list();
+      expect(again.archive).toBeTruthy();
+      expect(again.segments).toEqual(saved.segments);
+      // A real source change still invalidates the previous archive association.
+      const original = saved.segments[0],
+        epoch = await (
+          await (
+            await participant.getDirectoryHandle("tracks")
+          ).getDirectoryHandle(original.trackId)
+        ).getDirectoryHandle(original.epochId);
+      await epoch.removeEntry(original.fileName);
+      expect((await reopened.list())[0].archive).toBeUndefined();
+    },
+  );
+  it.each([".mp4", ".wav"])(
+    "returns a stalled %s export to the UI while retaining native work and originals",
+    async (extension) => {
+      const f = await fixture();
+      let folder = f.root;
+      for (const part of takePath(f.inventory.recording))
+        folder = await folder.getDirectoryHandle(part, { create: true });
+      let release!: () => void,
+        entered = false,
+        opened = 0;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const get = folder.getFileHandle.bind(folder);
+      const wrapped = new WeakSet();
+      folder.getFileHandle = async (name, options) => {
+        const file = await get(name, options);
+        if (name.endsWith(extension) && !wrapped.has(file)) {
+          wrapped.add(file);
+          const create = file.createWritable.bind(file);
+          file.createWritable = async () => {
+            opened++;
+            const writable = await create(),
+              close = writable.close.bind(writable);
+            writable.close = async () => {
+              entered = true;
+              await pending;
+              await close();
+            };
+            return writable;
+          };
+        }
+        return file;
+      };
+      vi.useFakeTimers();
+      const result = exportSession(
+        f.store,
+        [f.inventory],
+        f.handle,
+        () => {},
+        true,
+      ).catch((error) => error);
+      try {
+        await vi.waitFor(() => expect(entered).toBe(true), { timeout: 10_000 });
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect((await result).name).toBe("StorageTimeoutError");
+        expect(f.store.pendingError?.name).toBe("StorageTimeoutError");
+        const before = opened;
+        await expect(
+          exportSession(f.store, [f.inventory], f.handle, () => {}, true),
+        ).rejects.toMatchObject({ name: "StorageTimeoutError" });
+        expect(opened).toBe(before);
+      } finally {
+        release();
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(storageBusy(f.handle)).toBe(false));
+      expect((await f.store.list())[0].segments).toEqual(f.inventory.segments);
+      // Late native close did not finish/retire the cancelled export.
+      expect((await f.store.catalogs()).length).toBe(0);
+      await exportSession(f.store, [f.inventory], f.handle, () => {}, true);
+      expect((await new LocalStore(f.handle).list())[0].archive).toBeTruthy();
+    },
+  );
+  it("rebuilds a lost export marker from a verified archive after original segments were retired", async () => {
+    const f = await fixture();
+    const folder = await exportSession(
+      f.store,
+      [f.inventory],
+      f.handle,
+      () => {},
+      true,
+    );
+    const metadata = await folder.getDirectoryHandle("metadata");
+    const writer = await (
+      await metadata.getFileHandle(
+        `${f.inventory.recording.participantId}.export.json`,
+      )
+    ).createWritable();
+    await writer.write(new Uint8Array());
+    await writer.close();
+    const reopened = new LocalStore(f.handle);
+    const [archive] = await reopened.list();
+    const originals = vi.spyOn(reopened, "segmentBytes");
+    await exportSession(reopened, [archive], f.handle, () => {}, true);
+    expect(originals).not.toHaveBeenCalled();
+    expect((await new LocalStore(f.handle).list())[0].complete).toBe(true);
+    await expect(
+      reopened.participant(
+        f.inventory.recording.recordingId,
+        f.inventory.recording.participantId,
+      ),
+    ).rejects.toMatchObject({ name: "NotFoundError" });
+  });
+
+  it("reuses a canonical archive after a changed locale comparator and retirement without reopening raw segments", async () => {
+    const f = await fixture();
+    const folder = await exportSession(
+      f.store,
+      [f.inventory],
+      f.handle,
+      () => {},
+      true,
+    );
+    const [saved] = await f.store.catalogs(true);
+    expect(saved.fingerprintProfile).toBe(canonicalInventoryProfile);
+    const before = await Promise.all(
+      saved.files.map(async (file) => [
+        file.name,
+        await sha256(
+          await (
+            await folder.getFileHandle(file.name)
+          )
+            .getFile()
+            .then((f) => f.arrayBuffer()),
+        ),
+      ]),
+    );
+    const original = String.prototype.localeCompare;
+    const locale = vi
+      .spyOn(String.prototype, "localeCompare")
+      .mockImplementation(function (this: string, other: string) {
+        return -original.call(String(this), other);
+      });
+    try {
+      const reopened = new LocalStore(f.handle),
+        [inventory] = await reopened.list();
+      const raw = vi.spyOn(reopened, "segmentBytes");
+      await exportSession(reopened, [inventory], f.handle, () => {}, true);
+      expect(raw).not.toHaveBeenCalled();
+      const [again] = await reopened.catalogs(true);
+      expect(again.fingerprintProfile).toBe(canonicalInventoryProfile);
+      expect(again.fingerprint).toBe(saved.fingerprint);
+      expect(
+        await Promise.all(
+          again.files.map(async (file) => [
+            file.name,
+            await sha256(
+              await (
+                await folder.getFileHandle(file.name)
+              )
+                .getFile()
+                .then((f) => f.arrayBuffer()),
+            ),
+          ]),
+        ),
+      ).toEqual(before);
+    } finally {
+      locale.mockRestore();
+    }
+  });
+  it("preserves an unprofiled legacy archive on repeat after raw segments retired", async () => {
+    const f = await fixture();
+    await exportSession(f.store, [f.inventory], f.handle, () => {}, true);
+    const [catalog] = await f.store.catalogs(true);
+    delete catalog.fingerprintProfile;
+    catalog.fingerprint = await inventoryFingerprint(catalog.inventory);
+    await f.store.saveCatalog(catalog);
+    const reopened = new LocalStore(f.handle),
+      [inventory] = await reopened.list(),
+      raw = vi.spyOn(reopened, "segmentBytes");
+    await exportSession(reopened, [inventory], f.handle, () => {}, true);
+    expect(raw).not.toHaveBeenCalled();
+    const [again] = await reopened.catalogs(true);
+    expect(again.fingerprintProfile).toBeUndefined();
+    expect(again.fingerprint).toBe(catalog.fingerprint);
+  });
+  it("refreshes the derived timeline proof when rebuilding an older archive before retiring originals", async () => {
+    const f = await fixture();
+    const folder = await exportSession(
+      f.store,
+      [f.inventory],
+      f.handle,
+      () => {},
+      false,
+    );
+    const metadata = await folder.getDirectoryHandle("metadata");
+    const timelineFile = await metadata.getFileHandle(
+      `${f.inventory.recording.participantId}.timeline.json`,
+    );
+    const oldTimeline = JSON.parse(await (await timelineFile.getFile()).text());
+    delete oldTimeline.auxiliaryIssues;
+    const oldBytes = new TextEncoder().encode(
+      JSON.stringify(oldTimeline, null, 2),
+    );
+    const oldWriter = await timelineFile.createWritable();
+    await oldWriter.write(oldBytes);
+    await oldWriter.close();
+    const [catalog] = await f.store.catalogs(false);
+    const proof = catalog.metadataFiles!.find(
+      (file) => file.path === "derived/timeline.json",
+    )!;
+    proof.bytes = oldBytes.byteLength;
+    proof.hash = await sha256(oldBytes.buffer);
+    await f.store.saveCatalog(catalog);
+    const [archive] = await f.store.list();
+    expect(archive.archive).toBeTruthy();
+    // An interrupted replacement of this valid older timeline needs a rebuild
+    // whose new JSON differs from the catalog's previous timeline hash.
+    const interrupted = await timelineFile.createWritable();
+    await interrupted.write(new Uint8Array());
+    await interrupted.close();
+    await exportSession(f.store, [archive], f.handle, () => {}, true);
+    const recovered = await new LocalStore(f.handle).list();
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0].complete).toBe(true);
+    expect(recovered[0].archive).toBeTruthy();
+    expect(recovered[0].segments).toEqual(f.inventory.segments);
+  });
+  it.each([
+    ["export.json", ""],
+    ["export.json", "{unfinished"],
+    ["export.json", "null"],
+    ["export.json", "{}"],
+    ["export.json", "invalid-files"],
+    ["timeline.json", ""],
+    ["timeline.json", "{unfinished"],
+    ["timeline.json", "null"],
+    ["timeline.json", "{}"],
+    ["timeline.json", "wrong-participant"],
+  ])(
+    "rebuilds recoverable export metadata %s after %j",
+    async (fileName, contents) => {
+      const f = await fixture();
+      const first = await exportRecording(
+        f.store,
+        f.inventory,
+        f.handle,
+        () => {},
+      );
+      const metadata = await first.getDirectoryHandle("metadata");
+      const file = await metadata.getFileHandle(fileName);
+      if (contents === "invalid-files") {
+        const marker = JSON.parse(await (await file.getFile()).text());
+        contents = JSON.stringify({ ...marker, files: [null] });
+      } else if (contents === "wrong-participant") {
+        const timeline = JSON.parse(await (await file.getFile()).text());
+        contents = JSON.stringify({
+          ...timeline,
+          recording: {
+            ...timeline.recording,
+            participantId: crypto.randomUUID(),
+          },
+        });
+      }
+      const writer = await file.createWritable();
+      await writer.write(new TextEncoder().encode(contents));
+      await writer.close();
+      const reopened = new LocalStore(f.handle);
+      const repaired = await exportRecording(
+        reopened,
+        f.inventory,
+        f.handle,
+        () => {},
+      );
+      expect(repaired.name).toBe(first.name);
+      await verifyRetriedExport(repaired);
+      const timeline = JSON.parse(
+        await (
+          await (await metadata.getFileHandle("timeline.json")).getFile()
+        ).text(),
+      );
+      expect(timeline.recording).toEqual(f.inventory.recording);
+      expect(timeline.outputs).toHaveLength(2);
+      expect((await reopened.list())[0].segments).toEqual(f.inventory.segments);
+      const reread = vi.spyOn(reopened, "segmentBytes");
+      await exportRecording(reopened, f.inventory, f.handle, () => {});
+      expect(reread).not.toHaveBeenCalled();
+    },
+  );
   it("recognizes both retired originals in a Windows folder with an earlier capitalization and finishes the host", async () => {
     const root = new MemoryDirectory("root", true);
     await root.getDirectoryHandle("Testraum", { create: true });
@@ -476,9 +826,7 @@ describe("original export", () => {
       () => {},
       true,
     );
-    await f.store.housekeeping(
-      Date.parse(f.inventory.recording.createdAt) + 7 * 24 * 60 * 60_000 + 1,
-    );
+    await f.store.housekeeping();
     expect(
       await f.store.participant(
         f.inventory.recording.recordingId,
@@ -791,10 +1139,8 @@ describe("original export", () => {
         )
       ).complete,
     ).toBe(true);
-    // Periodic retention must not try the same unresponsive provider either.
-    expect(await f.store.housekeeping(Date.now() + 8 * 24 * 60 * 60_000)).toBe(
-      false,
-    );
+    // Periodic housekeeping must not try the same unresponsive provider either.
+    expect(await f.store.housekeeping()).toBe(false);
     expect(
       (
         await f.store.scan(

@@ -17,6 +17,7 @@ import {
 import Disclosure from "@/ui/patterns/Disclosure.vue";
 import StatusBadge from "@/ui/patterns/StatusBadge.vue";
 import SessionPanel from "./SessionPanel.vue";
+import ScreenExportPreview from "./ScreenExportPreview.vue";
 import { act, bytes, sessionTitle, studio } from "./state";
 
 defineProps<{ locked: boolean }>();
@@ -97,8 +98,15 @@ const tabClass =
             bytes(file.size)
           }}</span></a
         >
+        <ScreenExportPreview
+          v-if="file.screenPreview"
+          :url="file.url"
+          :name="file.name"
+          :source="file.screenPreview"
+          :locked="locked"
+        />
         <video
-          v-if="file.name.endsWith('.mp4')"
+          v-else-if="file.name.endsWith('.mp4')"
           :aria-label="file.name"
           controls
           preload="metadata"

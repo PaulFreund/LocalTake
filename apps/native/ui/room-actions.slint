@@ -1,0 +1,81 @@
+import { ComboBox } from "std-widgets.slint";
+import { ControlButton, Theme } from "widgets.slint";
+
+// One control bar, one pattern: record on the left, the room's live and view
+// controls in the middle (children), "Verlassen" on the far right. The record
+// control follows the shared take instead of offering a disabled alternative.
+export component RoomActions inherits HorizontalLayout {
+    padding: 0px;
+    // Phone width (TASK-0261): the full bar needed ~380px on a 360px screen.
+    in property <bool> narrow;
+    spacing: root.narrow ? 4px : 6px;
+    min-width: 0px;
+    vertical-stretch: 0;
+    in property <bool> can-prepare;
+    in property <bool> can-stop;
+    in property <bool> connected;
+    in property <bool> busy;
+    // 1 while the shared take is being prepared.
+    in property <int> phase;
+    // Guests cannot start; they see who does instead of a dead button.
+    in property <bool> guest;
+    callback prepare();
+    callback stop();
+    callback disconnect();
+    callback reconnect();
+
+    if !root.guest || root.can-stop: ControlButton {
+        record: root.can-prepare || root.can-stop;
+        icon: root.phase == 1 ? @image-url("icons/loader-circle.svg") : root.can-stop ? @image-url("icons/square.svg") : @image-url("icons/circle.svg");
+        label: root.phase == 1 ? (root.can-stop ? "Abbrechen" : "Vorbereitung …") : root.can-stop ? "Stoppen" : "Aufnehmen";
+        description: root.phase == 1 ? "Vorbereitung der Aufnahme abbrechen" : root.can-stop ? "Aufnahme für alle stoppen" : "Aufnahme vorbereiten und gemeinsam starten";
+        width: root.narrow ? 68px : 88px;
+        height: 60px;
+        enabled: root.can-stop || root.can-prepare;
+        clicked => {
+            if root.can-stop {
+                root.stop();
+            } else if root.can-prepare {
+                root.prepare();
+            }
+        }
+    }
+    if root.guest && !root.can-stop: Rectangle {
+        width: root.narrow ? 68px : 88px;
+        height: 60px;
+        border-radius: 12px;
+        background: Theme.surface;
+        Text { width: parent.width - 8px; text: root.phase == 2 ? "Aufnahme läuft" : "Host startet"; color: Theme.muted; font-size: 11px; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    @children
+    Rectangle { min-width: root.narrow ? 0px : 12px; horizontal-stretch: 1; }
+    // Leaving also aborts a connection attempt that is still busy.
+    ControlButton {
+        danger: root.connected || root.busy;
+        icon: root.connected || root.busy ? @image-url("icons/log-out.svg") : @image-url("icons/refresh-cw.svg");
+        label: root.connected || root.busy ? "Verlassen" : "Neu verbinden";
+        width: root.narrow ? 60px : 72px;
+        height: 60px;
+        clicked => {
+            if root.connected || root.busy {
+                root.disconnect();
+            } else {
+                root.reconnect();
+            }
+        }
+    }
+}
+
+export component QualityChoice inherits ComboBox {
+    in property <bool> connected;
+    in property <bool> is-host;
+    in property <int> quality-index;
+    callback choose-quality(int);
+    model: ["720p", "1080p", "2160p"];
+    current-index: root.quality-index;
+    min-width: 80px;
+    min-height: 44px;
+    accessible-label: "Aufnahmequalität";
+    enabled: root.connected && root.is-host;
+    selected => { root.choose-quality(self.current-index); }
+}

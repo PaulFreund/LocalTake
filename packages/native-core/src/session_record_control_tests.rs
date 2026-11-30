@@ -1,0 +1,339 @@
+use super::*;
+use crate::{RecorderTake, protocol::RoomState};
+use tokio::net::TcpListener;
+
+fn take(own: Uuid, phase: &str) -> RecorderTake {
+    RecorderTake {
+        id: Uuid::new_v4(),
+        created_at: "synthetic shared take".into(),
+        command_id: Uuid::new_v4(),
+        phase: phase.into(),
+        participants: vec![own],
+        ready: vec![own],
+        start_at: (phase != "preparing").then_some(1000.),
+        stop_at: None,
+    }
+}
+
+fn host() -> Snapshot {
+    let own = Uuid::new_v4();
+    Snapshot {
+        session_open: true,
+        connected: true,
+        participant_id: Some(own),
+        participants: vec![Peer {
+            id: own,
+            name: "Synthetic host".into(),
+            role: "host".into(),
+            connected: true,
+            connection_id: Some(Uuid::new_v4()),
+            ready: false,
+            archive_ready: false,
+            recording: None,
+        }],
+        room_take: Some(take(own, "recording")),
+        ..Snapshot::default()
+    }
+}
+
+#[test]
+fn shared_stop_survives_local_failure_or_absent_capture_without_restarting_it() {
+    let mut state = host();
+    let id = state.room_take.as_ref().unwrap().id;
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    for phase in [
+        crate::recording::Phase::Unavailable,
+        crate::recording::Phase::Idle,
+        crate::recording::Phase::Finished,
+        crate::recording::Phase::Finalizing,
+    ] {
+        state.recorder.phase = phase;
+        state.recorder.recording_id = Some(Uuid::new_v4());
+        assert_eq!(state.stop_recording_id(), Some(id));
+        assert_eq!(state.recorder.phase, phase);
+    }
+    assert_eq!(state.stop_recording_id(), Some(id));
+    state.room_take.as_mut().unwrap().phase = "preparing".into();
+    assert_eq!(state.stop_recording_id(), Some(id));
+}
+
+#[tokio::test]
+async fn shared_stop_revalidates_role_phase_identity_and_lifecycle_before_queueing() {
+    let good = host();
+    let id = good.room_take.as_ref().unwrap().id;
+    let (control, mut receiver) = mpsc::channel(16);
+    let (stop, _) = watch::channel(false);
+    let running = Some(Running {
+        task: tokio::spawn(async {}),
+        control,
+        stop,
+    });
+    let mut cases: Vec<(&str, Snapshot)> = Vec::new();
+    for phase in ["stopping", "done", "cancelled"] {
+        let mut state = good.clone();
+        state.room_take.as_mut().unwrap().phase = phase.into();
+        cases.push((phase, state));
+    }
+    let mut add = |label, change: fn(&mut Snapshot)| {
+        let mut state = good.clone();
+        change(&mut state);
+        cases.push((label, state));
+    };
+    add("guest", |s| s.participants[0].role = "guest".into());
+    add("other participant", |s| {
+        s.participant_id = Some(Uuid::new_v4())
+    });
+    add("missing participant", |s| s.participant_id = None);
+    add("offline peer", |s| s.participants[0].connected = false);
+    add("disconnected", |s| s.connected = false);
+    add("closed", |s| s.session_open = false);
+    add("busy", |s| s.busy = true);
+    add("suspended", |s| s.lifecycle.suspended = true);
+    add("dialog", |s| s.lifecycle.dialog = true);
+    add("reopen required", |s| s.lifecycle.reopen_required = true);
+    add("no shared take", |s| s.room_take = None);
+    for (label, state) in cases {
+        assert_eq!(state.stop_recording_id(), None, "{label}");
+        let (updates, _) = watch::channel(state);
+        let command_id = Uuid::new_v4();
+        assert!(
+            record_control(
+                &running,
+                &updates,
+                command_id,
+                Control::RecordStop {
+                    command_id,
+                    recording_id: id
+                }
+            )
+            .is_err(),
+            "{label}"
+        );
+        assert!(receiver.try_recv().is_err(), "{label} queued a stop");
+    }
+    let (updates, _) = watch::channel(good);
+    for (command_id, recording_id) in [(Uuid::nil(), id), (Uuid::new_v4(), Uuid::new_v4())] {
+        assert!(
+            record_control(
+                &running,
+                &updates,
+                command_id,
+                Control::RecordStop {
+                    command_id,
+                    recording_id
+                }
+            )
+            .is_err()
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+    let command_id = Uuid::new_v4();
+    record_control(
+        &running,
+        &updates,
+        command_id,
+        Control::RecordStop {
+            command_id,
+            recording_id: id,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(receiver.try_recv().unwrap(), Control::RecordStop { recording_id, .. } if recording_id == id)
+    );
+    assert!(receiver.try_recv().is_err());
+    running.unwrap().task.await.unwrap();
+}
+
+async fn wait(state: &mut watch::Receiver<Snapshot>, predicate: impl Fn(&Snapshot) -> bool) {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if predicate(&state.borrow_and_update()) {
+                return;
+            }
+            state.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("shared stop state deadline");
+}
+
+#[tokio::test]
+async fn shared_stop_uses_validated_welcome_and_state_and_clears_on_room_close() {
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        Arc::new(Store::open(root.path().join("profile"), root.path().join("locks")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut initial = host();
+    let own = initial.participant_id.unwrap();
+    let room = SavedRoom {
+        version: 1,
+        endpoint: Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
+        name: "Synthetic shared control".into(),
+        credentials: Credentials {
+            room_id: Uuid::new_v4(),
+            participant_id: own,
+            token: "synthetic-only".into(),
+            invite_token: None,
+        },
+    };
+    store.save(&room).unwrap();
+    let room_file = root
+        .path()
+        .join("profile/rooms")
+        .join(format!("{}.json", room.key()));
+    let before = std::fs::read(&room_file).unwrap();
+    let mut room_state = RoomState {
+        room_id: room.credentials.room_id,
+        name: None,
+        peers: initial.participants.clone(),
+        quality: None,
+        archive_destination_id: None,
+        take: initial.room_take.take(),
+    };
+    let (sender, commands) = mpsc::channel(8);
+    let (updates, mut state) = watch::channel(Snapshot::default());
+    let actor = tokio::spawn(run_inner(
+        store.clone(),
+        commands,
+        updates,
+        None,
+        #[cfg(all(feature = "rtc", feature = "originals"))]
+        None,
+        #[cfg(feature = "rtc")]
+        None,
+    ));
+    sender
+        .send(Command::Resume { key: room.key() })
+        .await
+        .unwrap();
+    let tcp = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    assert!(
+        socket
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("\"auth\"")
+    );
+    assert_eq!(state.borrow().stop_recording_id(), None);
+    socket
+        .send(Message::Text(
+            json!({"type":"welcome", "participantId":own,
+        "serverEpoch":"synthetic-stop-epoch", "state":room_state})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let first_id = room_state.take.as_ref().unwrap().id;
+    wait(&mut state, |s| s.stop_recording_id() == Some(first_id)).await;
+    // No capture factory exists. A shared host action must still be possible.
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    assert_eq!(
+        state.borrow().recorder.phase,
+        crate::recording::Phase::Unavailable
+    );
+    room_state.take = Some(take(own, "preparing"));
+    let current_id = room_state.take.as_ref().unwrap().id;
+    socket
+        .send(Message::Text(
+            json!({"type":"room.state","state":room_state})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    wait(&mut state, |s| s.stop_recording_id() == Some(current_id)).await;
+    sender
+        .send(Command::RecordStop {
+            command_id: Uuid::new_v4(),
+            recording_id: first_id,
+        })
+        .await
+        .unwrap();
+    wait(&mut state, |s| !s.error.is_empty()).await;
+    let command_id = Uuid::new_v4();
+    sender
+        .send(Command::RecordStop {
+            command_id,
+            recording_id: current_id,
+        })
+        .await
+        .unwrap();
+    let stopped: Value = timeout(Duration::from_secs(4), async {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            if let Message::Text(text) = message {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "record.stop" {
+                    return value;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stopped["recordingId"], current_id.to_string());
+    assert_eq!(stopped["commandId"], command_id.to_string());
+    room_state.take.as_mut().unwrap().phase = "cancelled".into();
+    socket
+        .send(Message::Text(
+            json!({"type":"room.state","state":room_state})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    wait(&mut state, |s| {
+        s.room_take.as_ref().is_some_and(|t| t.phase == "cancelled")
+    })
+    .await;
+    assert_eq!(state.borrow().stop_recording_id(), None);
+    sender.send(Command::Disconnect).await.unwrap();
+    wait(&mut state, |s| !s.session_open && !s.busy).await;
+    assert!(state.borrow().room_take.is_none());
+    // A rejected welcome for another room must not republish the previous take.
+    sender
+        .send(Command::Resume { key: room.key() })
+        .await
+        .unwrap();
+    let tcp = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut replacement = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    replacement.next().await.unwrap().unwrap();
+    assert!(state.borrow().room_take.is_none());
+    room_state.room_id = Uuid::new_v4();
+    room_state.take = Some(take(own, "recording"));
+    replacement
+        .send(Message::Text(
+            json!({"type":"welcome", "participantId":own,
+        "serverEpoch":"synthetic-other-room", "state":room_state})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    wait(&mut state, |s| {
+        !s.session_open && !s.busy && !s.error.is_empty()
+    })
+    .await;
+    assert!(state.borrow().room_take.is_none());
+    assert_eq!(state.borrow().stop_recording_id(), None);
+    sender.send(Command::Shutdown).await.unwrap();
+    timeout(Duration::from_secs(4), actor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(room_file).unwrap(), before);
+}

@@ -1,6 +1,5 @@
 import type { RecordingMeta } from "../../../../packages/protocol/src/index.js";
 
-export const LOCAL_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export function safeFolderName(value: string, limit = 32) {
   const name =
     value

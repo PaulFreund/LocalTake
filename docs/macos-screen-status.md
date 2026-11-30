@@ -1,0 +1,33 @@
+# macOS: Status von Originalbildern
+
+Stand: TASK-0155, Fortsetzung 233. Der private [Originaleingang](macos-screen-recording.md) beendet ein unverändertes Bildschirmbild nicht länger als Verlust. Die bestehende Capture-, Callback- und Rückbaukette bleibt zuständig.
+
+## Status und Bildannahme
+
+[Apple beschreibt Idle](https://developer.apple.com/documentation/screencapturekit/scframestatus/idle) als fehlendes neues Bild bei unverändertem Display. [Started](https://developer.apple.com/documentation/screencapturekit/scframestatus/started) bezeichnet die erste Meldung nach Streamstart. Der neue Decoder verwendet Complete=0, Idle=1, Blank=2, Suspended=3, Started=4 und Stopped=5. Diese Werte stimmen mit dem unveränderten SDK-Prüffall tests/macos-screen-stream/abi.m und der [generierten objc2-Bindung 0.3.2](https://docs.rs/objc2-screen-capture-kit/0.3.2/src/objc2_screen_capture_kit/generated/SCStream.rs.html) überein. Die Bindung wurde nur gelesen; sie ist keine neue Abhängigkeit.
+
+Im Originalmodus erzeugen Idle und eine Startmeldung vor dem ersten Complete weder Bild noch Pufferbelegung, Ordinal, Zeit, Dauer oder Verlustzähler. Nur Complete erlaubt die nachfolgende Prüfung tatsächlicher Pixel und SDK-Uhr. Eine spätere Startmeldung nach einem Complete-Status oder angenommenen Bild unterbricht die Originalzulassung vorsichtshalber, weil ein neuer Abschnitt die bisherige Kontinuität infrage stellt.
+
+Blank, Suspend und ein unerwarteter Stop unterbrechen die Originalquelle ebenfalls. Diese Behandlung ist eine konservative LocalTake-Regel für die Vollständigkeit, keine Apple-Garantie über verlorene oder gespeicherte Bilder. Error::Interrupted unterscheidet solche Unterbrechungen vom tatsächlichen Pufferverlust Loss. Unbekannte Statuswerte bleiben Formatfehler. Ein bereits belegter Loss wird durch Idle, Started oder Complete nicht zurückgesetzt.
+
+## Vorhandene Besitzer und Teilbestände
+
+Die native Callback-Methode verwendet nach der vorhandenen Flight-Zulassung dieselbe Rust-Statusregel, bevor sie Pixel oder die Uhr liest. Statusfehler gehen durch Shared.fail; zugelassene FIFO-Bilder bleiben auslesbar, danach folgt der Fehler. Flight und seine tatsächliche Freigabe bleiben erhalten. Ein beauftragter Stop oder fremder Callback wird vom bestehenden Eingang abgewiesen. Ein Status bestätigt keinen SDK-Abschluss und eröffnet die Aufnahme nicht erneut.
+
+Idle benötigt keine Pool-Mutex und keinen freien Bildslot. Das wird mit voll belegten Puffern und gleichzeitig gehaltener Mutex geprüft. Der bisherige Live-Modus behält seine Zählung nicht vollständiger Callbacks und seinen neuesten-Bild-Zugriff. Die Statuskorrektur aktiviert keine normale Mac-Oberfläche oder Originalaufnahme.
+
+## Tatsächlich geprüft
+
+305 ausgewählte Rustfälle bestanden, keine ignoriert: 240 Screen- und 65 Encoderfälle, 12 neue plus alle 293 bisherigen. 859 Unitfälle inventarisiert, keine volle Suite. Geprüft werden alle sechs Werte und unbekannte Eingaben, Idle vor und zwischen Bildern, Startmeldungen, Unterbrechung mit erhaltenem Präfix, volle Puffer/Mutex-Konkurrenz, bereits belegter Verlust, beauftragter Stop und fremde Identität, bisherige Live-Zähler sowie vorhandene Wake-/Flight-/Retirement-Barrieren. Bestehende synthetische SDK-/Uhr-/Pixel-Fixtures und tatsächliche Rustbesitzer werden verwendet; keine Fenster oder reale Apple-Quelle.
+
+A1 friert 858 Eingaben ein und besteht alle drei Cargo-Befehle samt ganzem Wrapper. Tatsächliches Unitbinary (71141376 Bytes) lokal gesichert. Windows-Normalbuild fresh:true; bytegleich zum bereits erhaltenen tatsächlichen Binary, nicht gestartet. Warnungsüberschriften 12/12/3 unverändert. Fünf frühere Dateien geändert, zwei neu, übrige 851 exakt. Frühere Testkörper bleiben erhalten; nur eine Testmoduldeklaration kam hinzu. Pixelkopien, Rohmetadaten, Uhren, Konverter, Lebenszyklus, Source-/Encoderworker, Joiner, Picker, UI, SPS, Codecs, Speicherung, Kern, Abhängigkeiten, ganzer Cargo.lock, Main, Slint und SDK-Prüffall bleiben erhalten. Neun Abschlussprüfungen plus Dokumentformat/Indexpräfixe bestanden.
+
+Keine Rust-Compiler-, Laufzeit-, Cargo-, Patch- oder Helfer-Ausführungsfehler dieser Fortsetzung. Ein Suchbefehl verwendete unter Windows nicht akzeptierte literale Glob-Pfade; die tatsächlichen Dateien wurden anschließend exakt gelesen. Zwei Apple-Markdownlinks unterstützte das Webwerkzeug nicht; primäre Suchinhalte und versionierte Bindungsquelle lieferten die benötigten Definitionen. Zwei Textprobleme eines vorbereiteten Abschlusshelfers wurden beim Lesen vor seiner Ausführung korrigiert, sein Entwurf blieb erhalten. Frühere Fehlversuche einschließlich tatsächlichem A2-Binary aus Fortsetzung 232 bleiben erhalten. Keine Cargo-Wiederholung nach Erfolg.
+
+## Grenzen und nächste Arbeit
+
+Echte Apple-Rust-/SDK-/ABI-/Link-/MainThread-/Picker-/SCK-/VT-/SPS-/Dekodier-/Farb-/Transportabnahme fehlt. Die unveränderte ABI-Fixture und Rusttests ersetzen keinen Mac-Build. Die native Callback-Anpassung ist auf Apple noch unkompiliert. Ein ignorierter Idle-Status belegt keine Präsentationsdauer oder dauerhaft gespeicherte Originalspur. Die gesonderte Bild-/Uhrqualifikation bleibt erforderlich.
+
+Den privaten geordneten Mac-Originaleingang jetzt an die vorhandenen video_source/video_worker-/Screen-Codec-/Archive-Verträge anbinden. Zuerst Screen-Original-/Mac-Kamera-Adapter und privaten Mac-Screen-Codec lesen. Kind::Screen, PreparedTake-/Profil-/Originalfreigabebindung, OriginalFrame-Nutzlast sowie rohe Quellzeit-/Farbprovenienz durch die vorhandene begrenzte Worker-/Speicher-/Join-Kette führen. Die Statusregel aus Fortsetzung233 wiederverwenden: Idle und Startnotiz sind keine neuen Bilder, Unterbrechungen beenden die Zulassung und erhalten das angenommene Präfix. Präsentationsdauern und Stopgrenzen müssen ausdrücklich belegt werden; gültige Originaldauer folgt nicht aus Idle allein. Der generische Kamera-Byteencoder ersetzt den qualifizierten Mac-Screen-Codec mit echter SPS/Farbprüfung nicht. Verlust muss Teilbestand statt Saved ergeben; tatsächlichen Codec-/Speicherabschluss verlangen. Kein zweites Capture-/Retirement-System. Normale Mac-UI bis echter Abnahme gesperrt halten. Bei Antwort #264 zuerst sh scripts/native-macos-devices-check.sh auf dem bereitgestellten bestehenden Mac.
+
+Fragen #261/#264, echte Ordner-/Pixel-Thermik, iOS, Mischsitzungen und übrige Parität bleiben offen. Normale Mac-Oberfläche, Vorschau und Originalbereitschaft bleiben gesperrt. Gesamtauftrag Todo, noch nicht abnahmereif. Lokale Belege: work/task155-macos-screen-status-verification.json, build-results.json, research.json und source-snapshot-a1.json. Keine Anhänge.

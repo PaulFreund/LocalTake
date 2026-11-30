@@ -6,9 +6,9 @@ const system = matchMedia("(prefers-color-scheme: dark)");
 const saved = (): ThemeMode => {
   try {
     const value = localStorage.getItem(key);
-    return value === "light" || value === "dark" ? value : "system";
+    return value === "light" || value === "system" ? value : "dark";
   } catch {
-    return "system";
+    return "dark";
   }
 };
 
@@ -28,7 +28,8 @@ watch(
   theme,
   (mode) => {
     try {
-      if (mode === "system") localStorage.removeItem(key);
+      // Dark is the default, so only other choices are stored.
+      if (mode === "dark") localStorage.removeItem(key);
       else localStorage.setItem(key, mode);
     } catch {
       /* Theme storage is optional. */

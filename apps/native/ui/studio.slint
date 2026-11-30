@@ -1,0 +1,2554 @@
+import { AboutSlint, Button, CheckBox, ComboBox, HorizontalBox, LineEdit, Palette, ScrollView, TextEdit, VerticalBox } from "std-widgets.slint";
+import { ScreenLiveControls } from "screen-live.slint";
+import { MacScreenControls } from "macos-screen.slint";
+import { QualityChoice, RoomActions } from "room-actions.slint";
+import { AndroidScreenLiveConsent } from "android-screen-live-consent.slint";
+import { ActionButton, Card, Chip, ControlButton, Details, Hint, Icon, IconButton, MenuRow, NavItem, Paragraph, Pill, RoundButton, Switch, Theme, Tile, Tone } from "widgets.slint";
+
+export struct SavedRoomRow { key: string, label: string, name: string, server: string, detail: string }
+export struct ChatRow { name: string, text: string, own: bool }
+export struct OriginalRow { recording-key: string, participant-key: string, label: string, web-path: string }
+export struct SessionRow { recording-key: string, label: string }
+export struct WebArchiveRow { recording-key: string, participant-key: string, room-key: string, take-key: string, catalog-key: string, label: string }
+export struct VideoPeerRow { key: string, name: string, connected: bool }
+export struct RemoteVideoRow { peer-key: string, label: string, note: string, has-frame: bool, image: image }
+// One own source in "Deine Quellen": kind 0 camera, 1 microphone, 2 screen.
+export struct OwnSourceRow { title: string, kind: int, live: bool, has-frame: bool, image: image, note: string }
+export struct ParticipantRow { name: string, detail: string, connected: bool, own: bool, initial: string, role: string, state: string, transfer: string }
+
+// Nested device sections must reserve the wrapped height even when the
+// inventory and source rows are absent, before the following section.
+component DeviceParagraph inherits Paragraph { }
+
+// Raster: all remote sources at equal size. Fokus: one chosen source large,
+// the others in a strip. The own camera stays a small, labelled picture.
+component Stage inherits Rectangle {
+    in property <[RemoteVideoRow]> videos;
+    in property <[RemoteVideoRow]> screens;
+    in property <bool> local-screen;
+    in property <image> local-screen-image;
+    in property <bool> show-self;
+    in property <bool> self-has-frame;
+    in property <image> self-image;
+    in property <string> self-note;
+    in property <string> empty-text;
+    in property <int> mode;
+    in property <bool> fill;
+    // Corner of the own picture: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    in-out property <int> self-corner: 3;
+    in-out property <int> focus-index: -1;
+    in-out property <string> focus-key;
+    callback focus-requested();
+    background: Tone.stage;
+    border-radius: 12px;
+    clip: true;
+    private property <length> gap: 8px;
+    private property <int> nv: root.videos.length;
+    private property <int> ns: root.screens.length;
+    private property <int> n: root.nv + root.ns + (root.local-screen ? 1 : 0);
+    private property <bool> focus-valid: root.focus-index >= 0 && root.focus-index < root.n && root.key-at(root.focus-index) == root.focus-key;
+    // Without a valid choice, a shared screen is the natural focus.
+    out property <int> focused: root.focus-valid ? root.focus-index : (root.ns > 0 ? root.nv : 0);
+    private property <bool> fokus: root.mode == 1 && root.n > 1;
+    private property <bool> landscape: root.width >= root.height * 1.25;
+    private property <int> others: root.n - 1;
+    private property <length> strip: !root.fokus ? 0px : root.landscape ? max(120px, min(240px, root.width * 0.22)) : max(72px, min(150px, root.height * 0.24));
+    private property <length> main-w: root.fokus && root.landscape ? root.width - root.strip - root.gap : root.width;
+    private property <length> main-h: root.fokus && !root.landscape ? root.height - root.strip - root.gap : root.height;
+    private property <length> big-w: min(root.main-w, root.main-h * 16 / 9);
+    private property <length> strip-tile-w: root.landscape ? min(root.strip, ((root.height - (root.others - 1) * root.gap) / max(1, root.others)) * 16 / 9) : min(root.strip * 16 / 9, (root.width - (root.others - 1) * root.gap) / max(1, root.others));
+    private property <int> grid-c: root.n <= 1 ? 1 : (root.n >= 3 && root.fit(3) > root.fit(2) && root.fit(3) > root.fit(1)) ? 3 : (root.fit(2) >= root.fit(1) ? 2 : 1);
+    private property <int> grid-r: ceil(root.n / root.grid-c);
+    private property <length> grid-w: root.fit(root.grid-c);
+    private property <length> pip-w: max(112px, min(220px, root.width * 0.22));
+    // Displayed width of the own picture, so the preview is computed at that size.
+    out property <length> self-width: root.n == 0 ? min(root.width - 24px, (root.height - 24px) * 16 / 9) : root.pip-w;
+
+    pure function key-at(i: int) -> string {
+        return i < root.nv ? "c:" + root.videos[i].peer-key : i < root.nv + root.ns ? "s:" + root.screens[i - root.nv].peer-key : "l:";
+    }
+    pure function fit(c: int) -> length {
+        return min((root.width - (c - 1) * root.gap) / c, ((root.height - (ceil(root.n / c) - 1) * root.gap) / ceil(root.n / c)) * 16 / 9);
+    }
+    pure function slot(i: int) -> int {
+        return i < root.focused ? i : i - 1;
+    }
+    pure function tile-w(i: int) -> length {
+        return !root.fokus ? root.grid-w : i == root.focused ? root.big-w : root.strip-tile-w;
+    }
+    pure function tile-x(i: int) -> length {
+        if !root.fokus {
+            return (root.width - (root.grid-c * root.grid-w + (root.grid-c - 1) * root.gap)) / 2
+                + (floor(i / root.grid-c) == root.grid-r - 1 ? (root.grid-c - (root.n - (root.grid-r - 1) * root.grid-c)) * (root.grid-w + root.gap) / 2 : 0px)
+                + mod(i, root.grid-c) * (root.grid-w + root.gap);
+        }
+        if i == root.focused {
+            return (root.main-w - root.big-w) / 2;
+        }
+        if root.landscape {
+            return root.main-w + root.gap + (root.strip - root.strip-tile-w) / 2;
+        }
+        return (root.width - (root.others * root.strip-tile-w + (root.others - 1) * root.gap)) / 2 + root.slot(i) * (root.strip-tile-w + root.gap);
+    }
+    pure function tile-y(i: int) -> length {
+        if !root.fokus {
+            return (root.height - (root.grid-r * root.grid-w * 9 / 16 + (root.grid-r - 1) * root.gap)) / 2 + floor(i / root.grid-c) * (root.grid-w * 9 / 16 + root.gap);
+        }
+        if i == root.focused {
+            return (root.main-h - root.big-w * 9 / 16) / 2;
+        }
+        if root.landscape {
+            return (root.height - (root.others * root.strip-tile-w * 9 / 16 + (root.others - 1) * root.gap)) / 2 + root.slot(i) * (root.strip-tile-w * 9 / 16 + root.gap);
+        }
+        return root.main-h + root.gap + (root.strip - root.strip-tile-w * 9 / 16) / 2;
+    }
+
+    for row[i] in root.videos: Tile {
+        x: root.tile-x(i);
+        y: root.tile-y(i);
+        width: root.tile-w(i);
+        height: self.width * 9 / 16;
+        label: row.label;
+        note: row.note;
+        has-frame: row.has-frame;
+        source: row.image;
+        fill: root.fill;
+        focused: root.fokus && i == root.focused;
+        show-note: self.width >= 360px && row.note != "Letztes empfangenes Kamerabild" && row.note != "Letztes empfangenes Bildschirmbild";
+        activated => {
+            root.focus-index = i;
+            root.focus-key = "c:" + row.peer-key;
+            root.focus-requested();
+        }
+    }
+    for row[i] in root.screens: Tile {
+        x: root.tile-x(root.nv + i);
+        y: root.tile-y(root.nv + i);
+        width: root.tile-w(root.nv + i);
+        height: self.width * 9 / 16;
+        label: row.label;
+        note: row.note;
+        has-frame: row.has-frame;
+        source: row.image;
+        focused: root.fokus && root.nv + i == root.focused;
+        show-note: self.width >= 360px && row.note != "Letztes empfangenes Kamerabild" && row.note != "Letztes empfangenes Bildschirmbild";
+        activated => {
+            root.focus-index = root.nv + i;
+            root.focus-key = "s:" + row.peer-key;
+            root.focus-requested();
+        }
+    }
+    if root.local-screen: Tile {
+        x: root.tile-x(root.n - 1);
+        y: root.tile-y(root.n - 1);
+        width: root.tile-w(root.n - 1);
+        height: self.width * 9 / 16;
+        label: "Dein Bildschirm";
+        has-frame: true;
+        source: root.local-screen-image;
+        focused: root.fokus && root.n - 1 == root.focused;
+        activated => {
+            root.focus-index = root.n - 1;
+            root.focus-key = "l:";
+            root.focus-requested();
+        }
+    }
+    if root.n == 0 && !root.show-self: Paragraph {
+        x: 24px;
+        width: root.width - 48px;
+        y: (root.height - self.preferred-height) / 2;
+        text: root.empty-text;
+        color: #c8ccd2;
+        horizontal-alignment: center;
+    }
+    // Alone in the room, the own picture uses the stage.
+    if root.show-self: Tile {
+        width: root.self-width;
+        height: self.width * 9 / 16;
+        x: root.n == 0 ? (root.width - self.width) / 2 : mod(root.self-corner, 2) == 0 ? 10px : (root.fokus && root.landscape ? root.main-w : root.width) - self.width - 10px;
+        y: root.n == 0 ? (root.height - self.height) / 2 : root.self-corner < 2 ? 10px : (root.fokus && !root.landscape ? root.main-h : root.height) - self.height - 10px;
+        label: root.n == 0 ? "Du · eigene Vorschau" : "Du";
+        note: root.n == 0 ? root.self-note : "Keine Vorschau";
+        has-frame: root.self-has-frame;
+        source: root.self-image;
+        outlined: root.n > 0;
+        // A click moves the own picture to the next corner, so it never hides a face.
+        interactive: root.n > 0;
+        action: "Ecke wechseln";
+        activated => { root.self-corner = mod(root.self-corner + 1, 4); }
+        accessible-role: image;
+        drop-shadow-blur: root.n > 0 ? 8px : 0px;
+        drop-shadow-color: #00000080;
+    }
+}
+
+// Device field: label, chosen device, list in a popup. Picking an entry is the
+// Level of the chosen microphone before a room: does the recording hear me?
+component LevelMeter inherits HorizontalLayout {
+    in property <float> level;
+    in property <bool> meter;
+    in property <bool> silent;
+    in property <string> note;
+    padding-left: 12px;
+    spacing: 10px;
+    VerticalLayout { alignment: center; Icon { source: root.silent ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg"); width: 16px; height: 16px; colorize: root.silent ? Tone.warning : Theme.muted; } }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        spacing: 4px;
+        if root.meter: Rectangle {
+            height: 8px;
+            border-radius: 4px;
+            background: Theme.raised;
+            accessible-role: progress-indicator;
+            accessible-label: "Mikrofonpegel";
+            accessible-value: round(root.level * 100) + " %";
+            Rectangle {
+                x: 0px;
+                width: parent.width * root.level;
+                height: parent.height;
+                border-radius: 4px;
+                background: root.level > 0.92 ? Tone.danger : Tone.good;
+            }
+        }
+        if root.note != "" || root.silent || root.level > 0.92: Hint {
+            text: root.note != "" ? root.note : root.silent ? "Kein Signal – Mikrofon stumm oder falsch gewählt?" : "Sehr laut";
+            color: Tone.warning;
+        }
+    }
+}
+// explicit choice; nothing is preselected. -1 = "none" entry.
+component DeviceSelect inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <[string]> options;
+    in property <int> current: -1;
+    in property <bool> chosen;
+    in property <string> placeholder;
+    in property <string> none-text;
+    in property <bool> enabled: true;
+    in-out property <int> local-choice: -1;
+    callback picked(int);
+    min-height: 52px;
+    border-radius: 10px;
+    background: field-touch.has-hover && root.enabled ? Theme.hover : Theme.raised;
+    border-width: 1px;
+    border-color: root.chosen ? Theme.good.transparentize(0.5) : Theme.border;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : root.placeholder;
+    accessible-action-default => { if root.enabled { popup.show(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; colorize: root.chosen ? Theme.good : Theme.muted; } }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.label; color: Theme.muted; font-size: 11px; }
+            Text { text: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : root.placeholder; color: root.current >= 0 ? Theme.text : Theme.muted; font-size: 14px; overflow: elide; }
+        }
+        if root.chosen: VerticalLayout { alignment: center; Icon { source: @image-url("icons/check.svg"); width: 16px; height: 16px; colorize: Theme.good; } }
+        VerticalLayout { alignment: center; Icon { source: @image-url("icons/chevron-down.svg"); width: 16px; height: 16px; colorize: Theme.muted; } }
+    }
+    field-touch := TouchArea { enabled: root.enabled; clicked => { popup.show(); } }
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: root.width;
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000080;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+                for option[i] in root.options: MenuRow { text: option; show-check: true; checked: i == root.current; clicked => { root.picked(i); } }
+                if root.none-text != "": MenuRow { text: root.none-text; show-check: true; checked: root.current < 0 && root.chosen == false; clicked => { root.picked(-1); } }
+            }
+        }
+    }
+}
+export component StudioWindow inherits Window {
+    title: "LocalTake · Native";
+    preferred-width: 860px;
+    preferred-height: 900px;
+    min-width: 320px;
+    min-height: 320px;
+    default-font-size: 14px;
+    in property <bool> connected;
+    in-out property <bool> busy;
+    in property <bool> application-closing;
+    private property <bool> action-busy: busy || application-closing || screen-handover-pending || document-export-active;
+    in property <bool> is-host;
+    in property <string> status;
+    in property <string> lifecycle-generation;
+    in property <bool> lifecycle-reopen-required;
+    in property <string> lifecycle-notice;
+    // A closed notice stays hidden until the next system interruption.
+    private property <string> notice-hidden-for: "-";
+    private property <bool> notice-shown: root.lifecycle-notice != "" && root.notice-hidden-for != root.lifecycle-generation;
+    in property <string> clock-status;
+    in-out property <string> error;
+    in property <string> catalog-warning;
+    in property <string> archive-directory;
+    in property <bool> folder-picker-supported;
+    in property <bool> private-storage-only;
+    in property <string> private-export-directory;
+    in property <bool> document-export-supported;
+    in property <bool> ios-document-copy-supported;
+    in property <[string]> document-file-labels: ["Exportdatei auswählen …"];
+    in-out property <int> document-file-index: 0;
+    in property <bool> document-export-active;
+    in property <bool> document-export-has-source;
+    in property <bool> document-export-has-document;
+    in property <string> document-export-status;
+    in property <string> document-export-progress;
+    in-out property <bool> folder-picker-open;
+    in property <bool> archive-available;
+    in property <string> archive-status;
+    in property <string> archive-error;
+    in property <string> archive-catalog;
+    in property <[WebArchiveRow]> web-check-rows;
+    in property <[string]> web-check-labels: ["Web-Archivbeleg auswählen …"];
+    in-out property <int> web-check-selected-index: 0;
+    in property <bool> web-check-enabled;
+    in property <bool> web-check-running;
+    in-out property <bool> web-check-cancelling;
+    in property <string> web-check-status;
+    in property <string> web-check-detail;
+    in property <string> web-check-error;
+    in property <[OriginalRow]> export-originals;
+    in property <[string]> export-labels: ["Bestand auswählen …"];
+    in-out property <int> export-selected-index: 0;
+    in property <[SessionRow]> export-sessions;
+    in property <[string]> export-session-labels: ["Sitzung auswählen …"];
+    in-out property <int> export-session-selected-index: 0;
+    in-out property <string> export-destination;
+    in property <bool> export-enabled;
+    in property <bool> export-running;
+    in-out property <bool> export-cancelling;
+    in property <string> export-status;
+    in property <string> export-detail;
+    in property <string> export-error;
+    in property <string> export-output-directory;
+    in property <bool> web-original-running;
+    in-out property <bool> web-original-cancelling;
+    in property <string> web-original-status;
+    in property <string> web-original-detail;
+    in property <string> web-original-error;
+    in property <bool> repair-running;
+    in-out property <bool> repair-cancelling;
+    in property <string> repair-status;
+    in property <string> repair-detail;
+    in property <string> repair-error;
+    in property <string> participants;
+    in property <string> chat;
+    in property <[ChatRow]> chat-rows;
+    in property <string> identity;
+    in property <string> invite-link;
+    in property <int> quality-index: 1;
+    in property <[SavedRoomRow]> saved-rooms;
+    in property <bool> devices-supported;
+    in property <bool> active-input-query-supported;
+    in property <bool> camera-selection-supported;
+    in property <bool> microphone-selection-supported;
+    in property <bool> microphone-permission-required;
+    in property <bool> microphone-permission-request-visible: true;
+    in property <bool> microphone-permission-refresh-visible;
+    in property <string> microphone-permission-request-label: "Android-Mikrofonzugriff erlauben";
+    in property <bool> camera-permission-required;
+    in property <bool> camera-permission-request-visible: true;
+    in property <string> camera-permission-request-label: "Android-Kamerazugriff erlauben";
+    in property <bool> camera-permission-granted;
+    in property <bool> camera-permission-pending;
+    in property <string> camera-permission-status;
+    // macOS screen recording permission, asked up front with camera and microphone.
+    in property <bool> screen-permission-required;
+    in property <bool> screen-permission-granted;
+    callback request-screen-permission();
+    private property <bool> permission-chain;
+    // Each permission is asked at most once per chain: a denial ends that
+    // step instead of asking again at once (TASK-0260, 27.11.).
+    private property <bool> camera-asked;
+    private property <bool> microphone-asked;
+    private property <bool> permissions-missing: (root.camera-permission-required && !root.camera-permission-granted) || (root.microphone-permission-required && !root.microphone-permission-granted) || (root.screen-permission-required && !root.screen-permission-granted);
+    // One click asks every missing permission in turn; each next system
+    // question follows when the previous one was answered.
+    function continue-permissions() {
+        if !root.permission-chain || root.camera-permission-pending || root.microphone-permission-pending {
+            return;
+        }
+        if root.camera-permission-required && !root.camera-permission-granted && root.camera-permission-request-visible && !root.camera-asked {
+            root.camera-asked = true;
+            root.request-camera-permission();
+            if root.camera-permission-pending { return; }
+        }
+        if root.microphone-permission-required && !root.microphone-permission-granted && root.microphone-permission-request-visible && !root.microphone-asked {
+            root.microphone-asked = true;
+            root.request-microphone-permission();
+            if root.microphone-permission-pending { return; }
+        }
+        root.permission-chain = false;
+        if root.screen-permission-required && !root.screen-permission-granted {
+            root.request-screen-permission();
+        }
+    }
+    changed camera-permission-pending => { root.continue-permissions(); }
+    changed microphone-permission-pending => { root.continue-permissions(); }
+    in property <bool> ios-camera-candidate;
+    in property <bool> ios-camera-sources;
+    in property <bool> ios-camera-originals;
+    in property <bool> ios-camera-portrait;
+    in property <bool> ios-camera-automatic;
+    in property <string> ios-camera-status;
+    in property <[string]> ios-camera-rows;
+    in property <bool> microphone-permission-granted;
+    in property <bool> microphone-permission-pending;
+    in property <string> microphone-permission-status;
+    in property <bool> devices-busy;
+    in property <string> device-status;
+    in property <string> device-query-label: "Geräte anzeigen";
+    in property <string> device-query-hint: "Die Abfrage öffnet keine Quelle und setzt die Quellen-/Liveauswahl zurück. Kameras/Mikrofone vor dem Raumöffnen einzeln auswählen und freigeben. Quellen öffnen für eine Aufnahme oder die eigene Live-/lokale Vorschaufreigabe. Zum Hinzufügen, Sperren oder erneuten Abfragen den Raum trennen.";
+    in property <[string]> device-rows;
+    in property <[string]> camera-labels;
+    in property <[string]> microphone-labels;
+    in property <[string]> selected-sources;
+    in property <[bool]> source-is-camera;
+    // Per chosen source row: device list position (-1 none) and microphone flag.
+    in property <[int]> source-choices;
+    in property <[bool]> source-is-microphone;
+    in property <int> source-count;
+    in-out property <string> source-error;
+    in property <bool> source-choice-locked;
+    in property <bool> can-prepare;
+    in property <bool> can-stop;
+    in property <string> recording-status;
+    in property <string> recording-id;
+    in property <image> preview-image;
+    in property <bool> preview-has-frame;
+    // Lobby device check (before a room): microphone level 0..1 and notes.
+    in property <float> lobby-level;
+    in property <bool> lobby-meter;
+    in property <bool> lobby-silent;
+    in property <string> lobby-camera-note;
+    in property <string> lobby-microphone-note;
+    in property <bool> preview-enabled: true;
+    in property <bool> preview-idle-allowed;
+    in property <bool> screen-supported;
+    in property <bool> macos-screen-controls;
+    in property <bool> macos-screen-reserved;
+    in property <bool> macos-screen-room-ready;
+    in property <bool> macos-screen-picking;
+    in property <bool> macos-screen-take-active;
+    in property <bool> macos-screen-live;
+    in property <bool> macos-screen-preview;
+    in property <bool> macos-screen-preview-available;
+    in property <string> macos-screen-error;
+    callback refresh-macos-screen();
+    callback reserve-macos-screen(bool);
+    callback choose-macos-screen(bool, bool);
+    callback choose-macos-screen-preview(bool);
+    callback cancel-macos-screen();
+    callback grant-macos-screen-live(bool);
+    callback grant-macos-screen-preview(bool);
+    in property <bool> screen-preview-only;
+    in property <bool> android-screen-controls;
+    in property <bool> android-screen-room-actions;
+    private property <bool> screen-choice-editable: !source-choice-locked || (android-screen-controls && android-screen-room-actions) || root.room-share-editable;
+    // Windows: in an open room the share can start, switch or end between takes.
+    private property <bool> room-share: root.simple-screen && root.screen-supported && !root.macos-screen-controls;
+    private property <bool> room-share-editable: root.room-share && root.in-room && root.connected && root.recording-phase == 0;
+    in-out property <bool> android-screen-sdr-accepted;
+    in-out property <bool> android-screen-timing-accepted;
+    in property <bool> screen-picking;
+    in property <bool> screen-selected;
+    in property <bool> screen-running;
+    in property <bool> screen-closing;
+    in property <bool> screen-recording-ready;
+    in property <bool> screen-recording-selected;
+    in property <bool> screen-handover-pending;
+    in property <bool> screen-has-frame;
+    in property <image> screen-image;
+    in property <string> screen-status;
+    callback choose-screen();
+    callback cancel-screen-picker();
+    callback start-screen-preview();
+    callback stop-screen-preview();
+    callback clear-screen();
+    callback authorize-screen();
+    callback revoke-screen-recording();
+    callback screen-selection-changed();
+    callback choose-idle-preview(bool);
+    in property <string> preview-label;
+    in property <string> preview-note;
+    callback toggle-preview();
+    in property <bool> screen-live-can-request;
+    in-out property <bool> screen-live-requested;
+    in property <bool> screen-live-allowed;
+    in property <bool> screen-live-enabled;
+    in property <string> screen-live-status;
+    in property <string> screen-live-error;
+    callback choose-screen-live(bool);
+    callback prepare-android-screen-live();
+    callback toggle-screen-live();
+    in property <bool> live-can-request;
+    in property <bool> live-requested;
+    in property <bool> live-allowed;
+    in property <bool> live-enabled;
+    in property <string> live-status;
+    in property <string> live-error;
+    callback choose-live(bool);
+    callback toggle-live();
+    in property <bool> audio-can-request;
+    in property <bool> audio-requested;
+    in property <bool> audio-allowed;
+    in property <bool> audio-enabled;
+    in property <string> audio-status;
+    in property <string> audio-error;
+    callback choose-audio(bool);
+    callback toggle-audio();
+    in property <bool> playback-available;
+    in property <bool> ios-audio-candidate;
+    in property <bool> ios-output-consent-selected;
+    callback ios-audio-selection-changed();
+    callback choose-ios-output(bool);
+    in property <bool> playback-enabled;
+    in property <string> playback-status;
+    in property <string> playback-device-hint;
+    in property <bool> output-choice-supported;
+    in property <[string]> output-labels: ["Android-Systemausgabe beim Einschalten"];
+    callback choose-output(int);
+    callback toggle-playback();
+    in property <bool> remote-video-available;
+    in property <bool> remote-video-enabled;
+    in property <string> remote-video-status;
+    in property <[VideoPeerRow]> video-peers;
+    in property <[RemoteVideoRow]> remote-videos;
+    callback toggle-remote-video();
+    in property <bool> remote-screen-available;
+    in property <bool> remote-screen-enabled;
+    in property <string> remote-screen-status;
+    in property <[RemoteVideoRow]> remote-screens;
+    callback toggle-remote-screen();
+    callback create-room(string, string, string);
+    callback join-room(string, string);
+    callback resume-room(string);
+    // Takes a past room off "Zuletzt verwendet"; its saved identity stays.
+    callback forget-room(string);
+    callback disconnect-room();
+    callback reconnect-room();
+    callback send-chat(string) -> bool;
+    callback choose-quality(int);
+    callback open-about();
+    in property <bool> inline-about;
+    in-out property <bool> about-visible;
+    changed about-visible => {
+        if root.inline-about && root.about-visible {
+            about-focus.back-pending = false;
+            about-focus.focus();
+        } else if !about-focus.back-pending {
+            about-focus.clear-focus();
+        }
+    }
+    callback choose-archive(string);
+    callback use-private-archive();
+    callback use-private-export();
+    callback save-export-document();
+    callback refresh-export-documents();
+    callback resume-export-document();
+    callback forget-export-document();
+    callback cancel-export-document();
+    callback browse-archive(string);
+    callback sync-archive();
+    callback refresh-archive();
+    callback browse-export();
+    callback export-audio();
+    callback export-video();
+    callback export-recording();
+    callback export-session();
+    callback export-web-archive();
+    callback import-originals();
+    callback import-partial-originals();
+    callback check-web-originals();
+    callback cancel-web-original-check();
+    callback repair-originals();
+    callback cancel-original-repair();
+    callback check-web-archive();
+    callback cancel-web-check();
+    callback cancel-export();
+    callback query-devices();
+    callback query-active-inputs();
+    callback request-microphone-permission();
+    callback refresh-microphone-permission();
+    callback request-camera-permission();
+    callback refresh-camera-permission();
+    callback query-ios-cameras();
+    callback set-ios-camera-portrait(bool);
+    callback set-ios-camera-automatic(bool);
+    callback authorize-camera(int);
+    callback authorize-microphone(int);
+    callback replace-camera(int,int);
+    callback replace-microphone(int,int);
+    callback remove-source(int);
+    callback revoke-sources();
+    in property <bool> original-audio-muted;
+    in property <bool> original-video-muted;
+    callback toggle-original-audio();
+    callback toggle-original-video();
+    callback prepare-recording();
+    callback stop-recording();
+
+    // View state only; it never grants, opens or records a source.
+    in-out property <int> page: 0;
+    in-out property <int> stage-mode: 0;
+    in-out property <bool> show-self: true;
+    // Paul, 25.11.: all own sources stacked beside the stage, tagged live or
+    // recorded only. Filled by own_sources_ui while shown.
+    in-out property <bool> show-own-sources: false;
+    in property <[OwnSourceRow]> own-sources;
+    private property <bool> own-panel: root.show-own-sources && root.own-sources.length > 0;
+    private property <length> own-panel-width: root.narrow-layout ? 150px : 220px;
+    in-out property <bool> side-open: true;
+    in-out property <int> stage-focus-index: -1;
+    in-out property <string> stage-focus-key;
+    in-out property <int> setup-section: 1;
+    in-out property <int> library-section: 0;
+    in property <[ParticipantRow]> participant-rows;
+    in property <string> room-label;
+    // Chosen camera/microphone: row in the selection and position in the list.
+    in property <int> camera-choice: -1;
+    in property <int> camera-source: -1;
+    // Per chosen source row: sent live (else recorded only); counts per kind.
+    in property <[bool]> source-live;
+    in property <int> camera-count;
+    in property <int> microphone-count;
+    callback choose-live-source(int);
+    // Devices not chosen yet, for the "add" menus, with their full-list index.
+    in property <[string]> camera-add-labels;
+    in property <[int]> camera-add-index;
+    in property <[string]> microphone-add-labels;
+    in property <[int]> microphone-add-index;
+    in property <int> microphone-choice: -1;
+    in property <int> microphone-source: -1;
+    // Windows screen: one choice shares it for recording and live; ending
+    // withdraws both. Android and preview-only keep their explicit steps.
+    private property <bool> simple-screen: !root.android-screen-controls && !root.screen-preview-only;
+    private property <bool> screen-auto;
+    private property <bool> screen-ending;
+    function screen-step() {
+        if root.screen-picking || root.screen-closing || root.screen-handover-pending || root.action-busy {
+            return;
+        }
+        if root.screen-ending {
+            if root.screen-recording-selected {
+                root.revoke-screen-recording();
+            } else if root.screen-running {
+                root.stop-screen-preview();
+            } else if root.screen-selected {
+                root.clear-screen();
+            } else {
+                root.screen-ending = false;
+            }
+            return;
+        }
+        if !root.screen-auto || !root.screen-selected {
+            return;
+        }
+        if !root.screen-recording-selected && root.screen-recording-ready && root.screen-choice-editable {
+            root.authorize-screen();
+            return;
+        }
+        if root.screen-recording-selected && root.screen-live-can-request && !root.screen-live-requested && (!root.source-choice-locked || root.room-share-editable) {
+            root.choose-screen-live(true);
+        }
+        if root.screen-recording-selected && (root.screen-live-requested || !root.screen-live-can-request) {
+            root.screen-auto = false;
+        }
+    }
+    // System default (else first) entry of the current device lists.
+    in property <int> camera-default: 0;
+    in property <int> microphone-default: 0;
+    private property <bool> camera-auto-done;
+    private property <bool> microphone-auto-done;
+    private property <bool> devices-auto-read;
+    // Paul, 24.11.: camera and microphone start with the system default; the
+    // lists stay changeable and "Keine Kamera" stays a deliberate choice.
+    function auto-pick() {
+        if root.in-room || root.source-choice-locked || root.devices-busy || root.action-busy || root.camera-permission-pending || root.microphone-permission-pending {
+            return;
+        }
+        if root.camera-labels.length == 0 && root.microphone-labels.length == 0 {
+            if root.devices-supported && !root.devices-auto-read && !root.folder-picker-open && (!root.camera-permission-required || root.camera-permission-granted || !root.camera-permission-request-visible) && (!root.microphone-permission-required || root.microphone-permission-granted || !root.microphone-permission-request-visible) {
+                root.devices-auto-read = true;
+                root.query-devices();
+            }
+            return;
+        }
+        if !root.camera-auto-done && root.camera-labels.length > 0 && root.camera-source < 0 && root.camera-selection-supported && (!root.camera-permission-required || root.camera-permission-granted) {
+            root.camera-auto-done = true;
+            root.pick-camera(max(0, min(root.camera-default, root.camera-labels.length - 1)));
+        }
+        if !root.microphone-auto-done && root.microphone-labels.length > 0 && root.microphone-source < 0 && root.microphone-selection-supported && (!root.microphone-permission-required || root.microphone-permission-granted) {
+            root.microphone-auto-done = true;
+            root.pick-microphone(max(0, min(root.microphone-default, root.microphone-labels.length - 1)));
+        }
+    }
+    changed devices-busy => {
+        // A new device list starts without choices; preselect again.
+        if root.devices-busy {
+            root.camera-auto-done = false;
+            root.microphone-auto-done = false;
+        }
+    }
+    // 0 idle, 1 preparing, 2 recording, 3 saving.
+    in property <int> recording-phase;
+    in property <string> recording-time;
+    in property <string> saved-time;
+    in property <string> status-short;
+    // 0 neutral, 1 ready, 2 warning, 3 error.
+    in property <int> status-tone;
+    in property <int> transfer-count;
+    private property <int> side-tab: 0;
+    private property <bool> tile-fill: false;
+    private property <length> stage-self-width: 0px;
+    // Logical size at which the own preview is shown right now (lobby or stage).
+    out property <length> preview-target-width: root.in-room ? root.stage-self-width : lobby-picture.width;
+    out property <length> preview-target-height: root.in-room ? root.stage-self-width * 9 / 16 : lobby-picture.height;
+    // Lobby name: prefilled once from the most recently used room.
+    in-out property <string> participant-name;
+    in-out property <bool> name-prefilled;
+    private property <bool> side-overlay;
+    private property <bool> status-details;
+    private property <bool> transfer-hidden;
+    private property <bool> invite-copied;
+    // Lobby: -1 follows the default (own room when one is saved).
+    private property <int> lobby-mode-choice: -1;
+    private property <int> lobby-mode: root.lobby-mode-choice >= 0 ? root.lobby-mode-choice : (root.saved-rooms.length > 0 ? 0 : 1);
+    private property <int> room-pick: 0;
+    private property <string> invite-text;
+    private property <string> room-name-text;
+    // Fixed server address, set once by the application.
+    in property <string> server-text;
+    private property <bool> new-room: root.saved-rooms.length == 0 || root.room-pick < 0;
+    private property <bool> narrow-layout: content.width < 700px;
+    // Room bar buttons; on a phone a fifth button (screen share) still fits 360px.
+    private property <length> bar-button: !root.narrow-layout ? 64px : root.room-share || root.macos-screen-controls ? 48px : 52px;
+    private property <bool> wide-lobby: content.width >= 760px;
+    // Set by "Verlassen": once disconnected, show the lobby instead of the studio.
+    private property <bool> left-room: false;
+    private property <bool> in-room: root.identity != "" && !(root.left-room && !root.connected && !root.busy);
+    out property <bool> showing-lobby: !root.in-room;
+    private property <bool> side-docked: root.in-room && content.width >= 1100px;
+    private property <bool> side-visible: root.in-room && (root.side-docked ? root.side-open : root.side-overlay);
+    // Only where the old screen card offered this toggle; macOS has its own owner.
+    private property <bool> live-screen-toggle: root.screen-supported && !root.screen-preview-only && !root.macos-screen-controls && root.screen-live-allowed && (!root.android-screen-controls || (root.source-choice-locked && root.screen-live-requested));
+    private property <bool> screen-section: root.screen-supported || root.macos-screen-controls;
+    private property <bool> document-section: root.ios-document-copy-supported || root.document-export-supported;
+    private property <bool> library-busy: root.export-running || root.web-check-running || root.web-original-running || root.repair-running;
+    private property <bool> no-devices: root.camera-source < 0 && root.microphone-source < 0;
+    private property <color> tone-color: root.status-tone == 3 ? Theme.record : root.status-tone == 2 ? Theme.warning : root.status-tone == 1 ? Theme.good : Theme.muted;
+    background: Theme.bg;
+    init => { Palette.color-scheme = ColorScheme.dark; root.keep-back-focus(); }
+    changed connected => {
+        if root.connected {
+            root.left-room = false;
+            root.page = 0;
+            root.transfer-hidden = false;
+            // Back in the lobby later, the room just used is listed first and
+            // preselected; the entry fields start empty.
+            root.room-name-text = "";
+            root.invite-text = "";
+            root.lobby-mode-choice = 0;
+            root.room-pick = 0;
+        }
+    }
+    changed recording-phase => {
+        if root.recording-phase != 0 {
+            root.transfer-hidden = false;
+        }
+    }
+    // Android back reaches only a focused scope; without focus the system ends
+    // the activity and with it the room (TASK-0261: settings, recordings and
+    // the participants panel). Keep one of the two back handlers focused.
+    function keep-back-focus() {
+        if root.in-room && root.page == 0 && !root.side-overlay {
+            studio-keys.focus();
+        } else {
+            back-scope.focus();
+        }
+    }
+    // An invitation link that opened the app (Android App Link) only fills the
+    // join form; joining stays the user's tap. Inside a room it waits there.
+    public function open-invitation(link: string) {
+        root.invite-text = link;
+        root.lobby-mode-choice = 1;
+        if !root.in-room {
+            root.page = 0;
+        }
+    }
+    // Re-asserted shortly after a change: a closing popup menu restores focus
+    // to its opener afterwards, which may be disabled by then (TASK-0261).
+    private property <bool> refocus-pending;
+    changed in-room => { root.keep-back-focus(); root.refocus-pending = true; }
+    changed page => { root.keep-back-focus(); root.refocus-pending = true; }
+    changed side-overlay => { root.keep-back-focus(); root.refocus-pending = true; }
+    function open-side(tab: int) {
+        if root.page != 0 {
+            root.page = 0;
+        }
+        if root.side-visible && root.side-tab == tab {
+            root.side-open = false;
+            root.side-overlay = false;
+        } else {
+            root.side-tab = tab;
+            root.side-open = true;
+            root.side-overlay = !root.side-docked;
+        }
+    }
+    function open-setup(section: int) {
+        root.setup-section = section;
+        root.page = 1;
+    }
+    // Android system back (TASK-0260, 27.11.): it used to fall through to the
+    // activity, which closed the app and with it the room. Back now closes the
+    // topmost view first; on the stage it stays in the room (leaving is the
+    // explicit "Verlassen"). Only outside a room on the start page does it
+    // leave the app as usual.
+    function handle-back() -> bool {
+        if root.status-details {
+            root.status-details = false;
+            return true;
+        }
+        if root.side-visible && !root.side-docked {
+            root.side-open = false;
+            root.side-overlay = false;
+            return true;
+        }
+        if root.page != 0 {
+            root.page = 0;
+            return true;
+        }
+        return root.in-room;
+    }
+    function pick-camera(index: int) {
+        if index < 0 {
+            if root.camera-source >= 0 {
+                root.remove-source(root.camera-source);
+            }
+        } else if root.camera-source >= 0 {
+            root.replace-camera(root.camera-source, index);
+        } else {
+            root.authorize-camera(index);
+        }
+        // A chosen camera is always shown in the room.
+        if index >= 0 && root.live-can-request && !root.live-requested && !root.source-choice-locked {
+            root.choose-live(true);
+        }
+    }
+    function pick-microphone(index: int) {
+        if index < 0 {
+            if root.microphone-source >= 0 {
+                root.remove-source(root.microphone-source);
+            }
+        } else if root.microphone-source >= 0 {
+            root.replace-microphone(root.microphone-source, index);
+        } else {
+            root.authorize-microphone(index);
+        }
+        // A chosen microphone is always heard in the room.
+        if index >= 0 && root.audio-can-request && !root.audio-requested && !root.source-choice-locked {
+            root.choose-audio(true);
+        }
+    }
+    function open-folder() {
+        if root.folder-picker-supported {
+            root.browse-archive(root.archive-directory);
+        } else if root.private-storage-only {
+            root.use-private-archive();
+        } else {
+            root.open-setup(0);
+        }
+    }
+
+    content := Rectangle {
+        x: root.safe-area-insets.left;
+        y: root.safe-area-insets.top;
+        width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+        height: root.height - root.safe-area-insets.top - root.safe-area-insets.bottom;
+        visible: !root.inline-about || !root.about-visible;
+        // Sees Back before whichever child has focus (see handle-back).
+        back-scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        property <bool> back-pending;
+        capture-key-pressed(event) => {
+            if event.text == Key.Back && (self.back-pending || root.handle-back()) {
+                self.back-pending = true;
+                return accept;
+            }
+            reject
+        }
+        capture-key-released(event) => {
+            if self.back-pending && event.text == Key.Back {
+                self.back-pending = false;
+                return accept;
+            }
+            reject
+        }
+        // When this scope itself holds focus (see keep-back-focus), Slint calls
+        // these instead of the capture handlers (TASK-0261).
+        key-pressed(event) => {
+            if event.text == Key.Back && (self.back-pending || root.handle-back()) {
+                self.back-pending = true;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if self.back-pending && event.text == Key.Back {
+                self.back-pending = false;
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            // Header: brand, room, one status pill, invite. Nothing else.
+            Rectangle {
+                height: 56px;
+                background: Theme.panel;
+                // 6 px above and below centre the 44 px header buttons.
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 8px;
+                            background: Theme.record;
+                            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: white; }
+                        }
+                    }
+                    if !root.narrow-layout || !root.in-room: Text { text: "LocalTake"; font-size: 16px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                    if root.in-room: Text {
+                        text: root.room-label != "" ? root.room-label : "Raum";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+                    if !root.in-room: Rectangle { horizontal-stretch: 1; }
+                    if root.in-room: VerticalLayout {
+                        alignment: center;
+                        Pill {
+                            text: root.recording-phase == 2 ? "REC " + root.recording-time : root.recording-phase == 1 ? "Vorbereitung …" : root.recording-phase == 3 ? "Wird gesichert …" : root.connected ? "Verbunden" : root.busy ? "Verbindet …" : "Getrennt";
+                            dot: root.recording-phase == 2 ? Theme.record : root.connected ? Theme.good : Theme.warning;
+                        }
+                    }
+                    if root.in-room && root.recording-phase == 2 && root.saved-time != "" && !root.narrow-layout: Text { text: "gesichert bis " + root.saved-time; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    if root.in-room && root.transfer-count > 0 && root.recording-phase == 0: IconButton {
+                        icon: @image-url("icons/download.svg");
+                        label: "Übertragung";
+                        show-label: !root.narrow-layout;
+                        active: !root.transfer-hidden;
+                        clicked => { root.transfer-hidden = !root.transfer-hidden; }
+                    }
+                    if root.in-room && root.invite-link != "": IconButton {
+                        icon: @image-url("icons/user-plus.svg");
+                        label: "Einladen";
+                        show-label: !root.narrow-layout;
+                        clicked => { root.invite-copied = false; invite.show(); }
+                    }
+                    if !root.in-room: IconButton {
+                        icon: @image-url("icons/folder-open.svg");
+                        label: "Aufnahmen";
+                        show-label: !root.narrow-layout;
+                        active: root.page == 2;
+                        badge: root.library-busy;
+                        clicked => { root.page = root.page == 2 ? 0 : 2; }
+                    }
+                    if !root.in-room: IconButton {
+                        icon: @image-url("icons/settings.svg");
+                        label: "Einstellungen";
+                        show-label: !root.narrow-layout;
+                        active: root.page == 1;
+                        clicked => { root.page = root.page == 1 ? 0 : 1; }
+                    }
+                    if root.in-room && root.page != 0: IconButton {
+                        icon: @image-url("icons/x.svg");
+                        label: "Zurück zum Studio";
+                        show-label: !root.narrow-layout;
+                        clicked => { root.page = 0; }
+                    }
+                }
+            }
+            // One message area: errors before notices.
+            if root.error != "" || root.notice-shown: Rectangle {
+                background: root.error != "" ? Theme.record.transparentize(0.82) : Theme.warning.transparentize(0.85);
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    VerticalLayout { alignment: start; Icon { source: @image-url("icons/triangle-alert.svg"); colorize: root.error != "" ? Theme.record : Theme.warning; width: 18px; height: 18px; } }
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        if root.error != "": Paragraph { text: root.error; color: #ff9b9e; }
+                        if root.notice-shown: Paragraph { text: root.lifecycle-notice; color: Theme.warning; }
+                    }
+                    VerticalLayout { alignment: start; IconButton { icon: @image-url("icons/x.svg"); label: "Meldung schließen"; clicked => { root.error = ""; root.notice-hidden-for = root.lifecycle-generation; } } }
+                }
+            }
+            pages := Rectangle {
+                vertical-stretch: 1;
+                // Lobby: one card, one order. Stays alive so typed text survives.
+                lobby := ScrollView {
+                    visible: root.page == 0 && !root.in-room;
+                    mouse-drag-pan-enabled: root.inline-about;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        x: (lobby.visible-width - self.width) / 2;
+                        width: min(lobby.visible-width, 1040px);
+                        padding: root.narrow-layout ? 12px : 24px;
+                        alignment: start;
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 16px;
+                            GridLayout {
+                                padding: root.narrow-layout ? 14px : 24px;
+                                spacing: 24px;
+                                // Left: local picture of the chosen camera; only on this device.
+                                VerticalLayout {
+                                    row: 0;
+                                    col: 0;
+                                    spacing: 10px;
+                                    alignment: start;
+                                    horizontal-stretch: 1;
+                                    lobby-picture := Rectangle {
+                                        height: root.preview-has-frame ? (root.wide-lobby ? 300px : 200px) : 120px;
+                                        border-radius: 14px;
+                                        background: Tone.stage;
+                                        clip: true;
+                                        if root.preview-has-frame: Image { source: root.preview-image; width: parent.width; height: parent.height; image-fit: contain; }
+                                        if !root.preview-has-frame: HorizontalLayout {
+                                            padding: 16px;
+                                            spacing: 14px;
+                                            alignment: start;
+                                            VerticalLayout { alignment: center; Rectangle { width: 56px; height: 56px; border-radius: 28px; background: Theme.raised; Icon { source: root.camera-source >= 0 ? @image-url("icons/video.svg") : @image-url("icons/video-off.svg"); width: 26px; height: 26px; colorize: Theme.muted; } } }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 4px;
+                                                Text { text: root.camera-choice >= 0 && root.camera-choice < root.camera-labels.length ? root.camera-labels[root.camera-choice] : "Keine Kamera gewählt"; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                                                if root.lobby-camera-note != "": Hint { text: root.lobby-camera-note; }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Right: the steps in order.
+                                VerticalLayout {
+                                    row: root.wide-lobby ? 0 : 1;
+                                    col: root.wide-lobby ? 1 : 0;
+                                    min-width: root.wide-lobby ? 360px : 0px;
+                                    max-width: root.wide-lobby ? 420px : 100000px;
+                                    spacing: 12px;
+                                    alignment: start;
+                                    Text { text: "Geräte prüfen"; font-size: 20px; font-weight: 700; color: Theme.text; }
+                                    // Own room or invitation.
+                                    Rectangle {
+                                        height: 40px;
+                                        border-radius: 10px;
+                                        background: Theme.raised;
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 3px;
+                                            Rectangle {
+                                                border-radius: 8px;
+                                                background: root.lobby-mode == 0 ? Theme.hover : transparent;
+                                                accessible-role: tab;
+                                                accessible-label: "Eigener Raum";
+                                                accessible-item-selected: root.lobby-mode == 0;
+                                                accessible-action-default => { root.lobby-mode-choice = 0; }
+                                                Text { text: "Eigener Raum"; color: root.lobby-mode == 0 ? Theme.text : Theme.muted; font-size: 13px; }
+                                                TouchArea { clicked => { root.lobby-mode-choice = 0; } }
+                                            }
+                                            Rectangle {
+                                                border-radius: 8px;
+                                                background: root.lobby-mode == 1 ? Theme.hover : transparent;
+                                                accessible-role: tab;
+                                                accessible-label: "Mit Einladung";
+                                                accessible-item-selected: root.lobby-mode == 1;
+                                                accessible-action-default => { root.lobby-mode-choice = 1; }
+                                                Text { text: "Mit Einladung"; color: root.lobby-mode == 1 ? Theme.text : Theme.muted; font-size: 13px; }
+                                                TouchArea { clicked => { root.lobby-mode-choice = 1; } }
+                                            }
+                                        }
+                                    }
+                                    if root.lobby-mode == 0 && root.saved-rooms.length > 0: VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: "Zuletzt verwendet"; color: Theme.muted; font-size: 12px; }
+                                        for room[i] in root.saved-rooms: Rectangle {
+                                            min-height: 48px;
+                                            border-radius: 10px;
+                                            background: root.room-pick == i ? Theme.raised : transparent;
+                                            border-width: root.room-pick == i ? 1px : 0px;
+                                            border-color: Theme.accent;
+                                            accessible-role: button;
+                                            accessible-label: room.name + ", " + room.detail;
+                                            accessible-action-default => { root.room-pick = i; }
+                                            // Below the row content, so the remove button stays clickable.
+                                            TouchArea { clicked => { root.room-pick = i; } }
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 4px;
+                                                spacing: 10px;
+                                                VerticalLayout { alignment: center; Icon { source: @image-url("icons/link.svg"); width: 16px; height: 16px; colorize: Theme.muted; } }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    Text { text: room.name; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                                    Text { text: room.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                                }
+                                                if root.room-pick == i: VerticalLayout { alignment: center; Icon { source: @image-url("icons/check.svg"); width: 16px; height: 16px; colorize: Theme.accent; } }
+                                                // Paul, 25.11.: past rooms can be taken off the list.
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    IconButton {
+                                                        icon: @image-url("icons/x.svg");
+                                                        label: "Aus Liste entfernen";
+                                                        clicked => {
+                                                            root.room-pick = root.saved-rooms.length > 1 ? 0 : -1;
+                                                            root.forget-room(room.key);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            min-height: 48px;
+                                            border-radius: 10px;
+                                            background: root.room-pick < 0 ? Theme.raised : transparent;
+                                            border-width: root.room-pick < 0 ? 1px : 0px;
+                                            border-color: Theme.accent;
+                                            accessible-role: button;
+                                            accessible-label: "Neuer Raum";
+                                            accessible-action-default => { root.room-pick = -1; }
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 10px;
+                                                VerticalLayout { alignment: center; Icon { source: @image-url("icons/plus.svg"); width: 16px; height: 16px; colorize: Theme.muted; } }
+                                                Text { text: "Neuer Raum"; color: Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                                if root.room-pick < 0: VerticalLayout { alignment: center; Icon { source: @image-url("icons/check.svg"); width: 16px; height: 16px; colorize: Theme.accent; } }
+                                            }
+                                            TouchArea { clicked => { root.room-pick = -1; } }
+                                        }
+                                        if root.catalog-warning != "": Hint { text: root.catalog-warning; color: Tone.warning; }
+                                    }
+                                    if root.lobby-mode == 0 && root.new-room: VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Raumname"; color: Theme.muted; font-size: 12px; }
+                                        LineEdit { text <=> root.room-name-text; placeholder-text: "z. B. Folge 12"; min-width: 0px; min-height: 44px; }
+                                    }
+                                    if root.lobby-mode == 1: VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Einladungslink"; color: Theme.muted; font-size: 12px; }
+                                        LineEdit { text <=> root.invite-text; placeholder-text: "https://…/join#room=…&invite=…"; accessible-label: "Einladungslink"; min-width: 0px; min-height: 44px; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Dein Name"; color: Theme.muted; font-size: 12px; }
+                                        name := LineEdit { text <=> root.participant-name; placeholder-text: "Name für die Teilnehmerliste"; min-width: 0px; min-height: 44px; }
+                                    }
+                                    // Devices: choosing an entry is the explicit choice; nothing is preselected.
+                                    if root.permissions-missing: HorizontalLayout {
+                                        spacing: 8px;
+                                        Hint { text: root.screen-permission-required ? "Kamera, Mikrofon und Bildschirmfreigabe zuerst erlauben." : "Für Kamera und Mikrofon zuerst den Zugriff erlauben."; horizontal-stretch: 1; vertical-alignment: center; }
+                                        // Asks the system directly (camera first, then microphone);
+                                        // settings only when no request is possible any more.
+                                        ActionButton {
+                                            kind: 1; has-icon: false; text: "Zugriff erlauben";
+                                            enabled: !root.camera-permission-pending && !root.microphone-permission-pending && !root.source-choice-locked && !root.action-busy;
+                                            clicked => {
+                                                if (root.camera-permission-required && !root.camera-permission-granted && !root.camera-permission-request-visible) && (root.microphone-permission-granted || !root.microphone-permission-required) && (root.screen-permission-granted || !root.screen-permission-required) {
+                                                    // Nothing left to ask; macOS needs the system settings.
+                                                    root.open-setup(1);
+                                                } else {
+                                                    root.camera-asked = false;
+                                                    root.microphone-asked = false;
+                                                    root.permission-chain = true;
+                                                    root.continue-permissions();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.camera-labels.length == 0 && root.microphone-labels.length == 0 && root.devices-supported: HorizontalLayout {
+                                        spacing: 8px;
+                                        Hint { text: root.devices-busy ? "Geräte werden gelesen …" : "Noch keine Geräteliste. Lesen öffnet nichts."; horizontal-stretch: 1; vertical-alignment: center; }
+                                        ActionButton {
+                                            icon: @image-url("icons/refresh-cw.svg");
+                                            text: root.devices-busy ? "Wird gelesen …" : "Geräte suchen";
+                                            enabled: !root.devices-busy && !root.source-choice-locked && !root.action-busy && !root.folder-picker-open && !root.microphone-permission-pending && !root.camera-permission-pending;
+                                            clicked => { root.query-devices(); }
+                                        }
+                                    }
+                                    if root.camera-labels.length > 0: DeviceSelect {
+                                        icon: @image-url("icons/video.svg");
+                                        label: "Kamera";
+                                        options: root.camera-labels;
+                                        current: root.camera-choice;
+                                        chosen: root.camera-source >= 0;
+                                        placeholder: "Kamera wählen …";
+                                        none-text: "Keine Kamera";
+                                        enabled: root.camera-selection-supported && !root.source-choice-locked && !root.devices-busy;
+                                        picked(index) => { root.pick-camera(index); }
+                                    }
+                                    if root.microphone-labels.length > 0: DeviceSelect {
+                                        icon: @image-url("icons/mic.svg");
+                                        label: "Mikrofon";
+                                        options: root.microphone-labels;
+                                        current: root.microphone-choice;
+                                        chosen: root.microphone-source >= 0;
+                                        placeholder: "Mikrofon wählen …";
+                                        none-text: "Kein Mikrofon";
+                                        enabled: root.microphone-selection-supported && !root.source-choice-locked && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                        picked(index) => { root.pick-microphone(index); }
+                                    }
+                                    // Level meter of the chosen microphone: does the recording hear me?
+                                    if root.microphone-source >= 0 && (root.lobby-meter || root.lobby-microphone-note != ""): LevelMeter { level: root.lobby-level; meter: root.lobby-meter; silent: root.lobby-silent; note: root.lobby-microphone-note; }
+                                    if root.output-choice-supported: DeviceSelect {
+                                        icon: @image-url("icons/volume-2.svg");
+                                        label: "Lautsprecher";
+                                        options: root.output-labels;
+                                        current: self.local-choice;
+                                        chosen: self.local-choice >= 0;
+                                        placeholder: "Systemausgabe";
+                                        enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy;
+                                        picked(index) => { if index >= 0 { self.local-choice = index; root.choose-output(index); } }
+                                    }
+                                    if root.source-error != "": Paragraph { text: root.source-error; color: Tone.danger; font-size: 13px; }
+                                    // Recording folder.
+                                    Rectangle {
+                                        min-height: 48px;
+                                        border-radius: 10px;
+                                        background: root.archive-available ? transparent : Theme.warning.transparentize(0.86);
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            spacing: 10px;
+                                            VerticalLayout { alignment: center; Icon { source: @image-url("icons/hard-drive.svg"); colorize: root.archive-available ? Theme.muted : Theme.warning; } }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Aufnahmeordner"; color: Theme.muted; font-size: 11px; }
+                                                Text { text: root.archive-available ? (root.archive-directory != "" ? root.archive-directory : "App-Speicher") : "Noch nicht gewählt"; color: root.archive-available ? Theme.text : Theme.warning; font-size: 13px; overflow: elide; }
+                                            }
+                                            VerticalLayout { alignment: center; ActionButton { has-icon: false; text: root.archive-available ? "Ändern" : "Ordner wählen"; enabled: !root.connected && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.open-folder(); } } }
+                                        }
+                                    }
+                                    if root.archive-error != "": Paragraph { text: root.archive-error; color: Tone.danger; font-size: 13px; }
+                                    // Main action, with the reason when it cannot run.
+                                    if root.no-devices: Hint { text: "Ohne Kamera und Mikrofon wirst du nicht aufgenommen."; color: Tone.warning; }
+                                    ActionButton {
+                                        kind: root.no-devices ? 0 : 1;
+                                        icon: @image-url("icons/log-in.svg");
+                                        text: root.lobby-mode == 1 ? (root.no-devices ? "Ohne Geräte beitreten" : "Studio betreten") : root.new-room ? (root.no-devices ? "Raum ohne Geräte erstellen" : "Raum erstellen") : (root.no-devices ? "Raum ohne Geräte öffnen" : "Raum öffnen");
+                                        enabled: !root.action-busy && !root.connected && (root.lobby-mode == 1 ? root.invite-text != "" : !root.new-room || root.server-text != "");
+                                        clicked => {
+                                            if root.lobby-mode == 1 {
+                                                root.join-room(root.invite-text, name.text);
+                                            } else if root.new-room {
+                                                root.create-room(root.server-text, name.text, root.room-name-text);
+                                            } else {
+                                                root.resume-room(root.saved-rooms[root.room-pick].key);
+                                            }
+                                        }
+                                    }
+                                    if root.lobby-mode == 1 && root.invite-text == "": Hint { text: "Einladungslink fehlt. Du bekommst ihn vom Host."; }
+                                    if root.lobby-mode == 0 && root.new-room && root.server-text == "": Hint { text: "Server-Adresse fehlt."; }
+                                    // Equal buttons across the column; never wider than the card.
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionButton { share-row: true; icon: @image-url("icons/plus.svg"); text: "Geräte"; description: "Weitere Geräte"; clicked => { root.open-setup(1); } }
+                                        if root.screen-section: ActionButton { share-row: true; icon: @image-url("icons/monitor.svg"); text: "Bildschirm"; clicked => { root.open-setup(3); } }
+                                        ActionButton { share-row: true; icon: @image-url("icons/settings.svg"); text: "Einstellungen"; description: "Alle Einstellungen"; clicked => { root.open-setup(0); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Studio: stage, status line, control bar; side rail on the right.
+                if root.in-room: HorizontalLayout {
+                    visible: root.page == 0;
+                    padding: root.narrow-layout ? 6px : 12px;
+                    padding-right: root.narrow-layout ? 6px : 0px;
+                    spacing: 10px;
+                    stage-column := VerticalLayout {
+                        spacing: 8px;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            min-height: 160px;
+                            // "Deine Quellen": every own source stacked, scrolling,
+                            // tagged live or recorded only (Paul, 25.11.).
+                            if root.own-panel: Rectangle {
+                                x: parent.width - self.width;
+                                width: root.own-panel-width;
+                                height: parent.height;
+                                border-radius: 12px;
+                                background: Theme.panel;
+                                own-scroll := ScrollView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text { text: "Deine Quellen"; color: Theme.muted; font-size: 12px; height: 20px; vertical-alignment: center; }
+                                        for src in root.own-sources: Rectangle {
+                                            height: (root.own-panel-width - 16px) * 9 / 16;
+                                            border-radius: 10px;
+                                            clip: true;
+                                            background: Tone.stage;
+                                            if src.has-frame: Image { source: src.image; width: parent.width; height: parent.height; image-fit: contain; }
+                                            if !src.has-frame: VerticalLayout {
+                                                // Upper part: the tags sit at the bottom.
+                                                alignment: start;
+                                                padding-top: 12px;
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                spacing: 4px;
+                                                HorizontalLayout { alignment: center; Icon { source: src.kind == 1 ? @image-url("icons/mic.svg") : src.kind == 2 ? @image-url("icons/monitor.svg") : @image-url("icons/video.svg"); width: 22px; height: 22px; colorize: #c8ccd2; } }
+                                                Text { text: src.note; color: #c8ccd2; font-size: 11px; horizontal-alignment: center; wrap: word-wrap; }
+                                            }
+                                            VerticalLayout {
+                                                padding: 6px;
+                                                spacing: 4px;
+                                                alignment: end;
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    alignment: start;
+                                                    Pill { text: src.live ? "Live" : (src.kind == 2 ? "Nicht live" : "Zusätzlich"); dot: src.live ? Theme.good : Theme.muted; }
+                                                    if !src.live && src.kind != 2: Pill { text: "Nur Aufnahme"; }
+                                                }
+                                                Pill { text: src.title; limit: root.own-panel-width - 28px; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Stage {
+                                x: 0;
+                                width: parent.width - (root.own-panel ? root.own-panel-width + 8px : 0px);
+                                height: parent.height;
+                                videos: root.remote-videos;
+                                screens: root.remote-screens;
+                                local-screen: root.screen-has-frame && (!root.macos-screen-controls || root.macos-screen-preview);
+                                local-screen-image: root.screen-image;
+                                show-self: root.show-self;
+                                fill: root.tile-fill;
+                                self-has-frame: root.preview-has-frame;
+                                self-image: root.preview-image;
+                                self-note: root.preview-note != "" ? root.preview-note : "Keine eigene Vorschau";
+                                empty-text: root.remote-video-status + "\n" + root.remote-screen-status;
+                                mode: root.stage-mode;
+                                focus-index <=> root.stage-focus-index;
+                                focus-key <=> root.stage-focus-key;
+                                focus-requested => { root.stage-mode = 1; studio-keys.focus(); }
+                                init => { root.stage-self-width = self.self-width; }
+                                changed self-width => { root.stage-self-width = self.self-width; }
+                            }
+                            VerticalLayout {
+                                x: 10px;
+                                y: 10px;
+                                spacing: 6px;
+                                width: parent.width / 2;
+                                alignment: start;
+                                if root.remote-video-available && !root.remote-video-enabled: Pill { text: "Kamerabilder pausiert"; }
+                                if root.remote-screen-available && !root.remote-screen-enabled: Pill { text: "Bildschirmbilder pausiert"; }
+                                if root.original-audio-muted || root.original-video-muted: Pill { text: "Im Original stumm/schwarz"; dot: Tone.warning; }
+                            }
+                            // Transfer after stopping: calm, not modal, never auto-closing.
+                            if root.transfer-count > 0 && root.recording-phase == 0 && !root.transfer-hidden: Rectangle {
+                                width: min(parent.width - 20px, 460px);
+                                x: (parent.width - self.width) / 2;
+                                y: parent.height - self.height - 10px;
+                                height: transfer-list.preferred-height;
+                                border-radius: 14px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                drop-shadow-blur: 16px;
+                                drop-shadow-color: #00000080;
+                                transfer-list := VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout { alignment: center; Icon { source: @image-url("icons/download.svg"); colorize: Theme.accent; width: 18px; height: 18px; } }
+                                        Text { text: "Übertragung der Originale"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                                        IconButton { icon: @image-url("icons/chevron-down.svg"); label: "Einklappen"; clicked => { root.transfer-hidden = true; } }
+                                    }
+                                    Hint { text: "Fenster und Raum offen lassen, bis alle Originale gesichert sind. Unterbrochene Übertragungen setzen beim erneuten Öffnen des Raums fort."; }
+                                    for person in root.participant-rows: HorizontalLayout {
+                                        visible: person.transfer != "";
+                                        height: person.transfer != "" ? self.preferred-height : 0px;
+                                        spacing: 10px;
+                                        Rectangle { width: 28px; height: 28px; border-radius: 14px; background: Theme.raised; Text { text: person.initial; color: Theme.text; font-size: 12px; } }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            Text { text: person.name + " · " + person.role; color: Theme.text; font-size: 13px; overflow: elide; }
+                                            Hint { text: person.transfer; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // One status line; details on click. Errors and partial states stay visible.
+                        if root.status-short != "": HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 32px;
+                                // Shrinks on narrow windows (the text elides) instead of
+                                // widening the whole room column past the screen (TASK-0261).
+                                preferred-width: status-row.preferred-width + 24px;
+                                max-width: status-row.preferred-width + 24px;
+                                min-width: 96px;
+                                horizontal-stretch: 1;
+                                border-radius: 16px;
+                                background: status-touch.has-hover ? Theme.surface : transparent;
+                                accessible-role: button;
+                                accessible-label: root.status-short;
+                                accessible-action-default => { root.status-details = !root.status-details; }
+                                status-row := HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 4px; background: root.tone-color; }
+                                    Text { text: root.status-short; color: root.status-tone == 0 ? Theme.text : root.tone-color; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                                    Icon { y: (parent.height - 14px) / 2; width: 14px; height: 14px; source: root.status-details ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-up.svg"); colorize: Theme.muted; }
+                                }
+                                status-touch := TouchArea { clicked => { root.status-details = !root.status-details; } }
+                            }
+                            if !root.connected && !root.busy: ActionButton { has-icon: false; text: "Neu verbinden"; clicked => { root.reconnect-room(); } }
+                            if !root.archive-available && root.connected && !root.narrow-layout: ActionButton { has-icon: false; text: "Details"; clicked => { root.status-details = !root.status-details; } }
+                        }
+                        if root.status-details: HorizontalLayout {
+                            alignment: center;
+                            VerticalLayout {
+                                max-width: 720px;
+                                spacing: 2px;
+                                Hint { text: root.recording-status; }
+                                Hint { text: root.clock-status; }
+                                if !root.archive-available: Hint { text: "Der Aufnahmeordner wird vor dem Beitreten gewählt. Zum Ändern den Raum verlassen."; color: Tone.warning; }
+                            }
+                        }
+                        // Control bar: one pattern, record left, leave right.
+                        HorizontalLayout {
+                            alignment: center;
+                            RoomActions {
+                                can-prepare: root.can-prepare;
+                                can-stop: root.can-stop;
+                                connected: root.connected;
+                                busy: root.action-busy;
+                                phase: root.recording-phase;
+                                guest: !root.is-host;
+                                prepare => { root.prepare-recording(); }
+                                stop => { root.stop-recording(); }
+                                disconnect => { root.left-room = true; root.disconnect-room(); }
+                                reconnect => { root.reconnect-room(); }
+                                narrow: root.narrow-layout;
+                                if !root.narrow-layout: Rectangle { width: 12px; }
+                                mic-button := ControlButton {
+                                    width: root.bar-button;
+                                    icon: root.audio-allowed && root.audio-enabled ? @image-url("icons/mic.svg") : @image-url("icons/mic-off.svg");
+                                    label: !root.audio-allowed ? "Mikrofon aus" : root.audio-enabled ? "Mikrofon" : "Stumm";
+                                    description: !root.audio-allowed ? "Mikrofon für diesen Raum nicht live freigegeben" : root.audio-enabled ? "Live stumm schalten – das Original läuft weiter (Taste M)" : "Live-Mikrofon wieder einschalten (Taste M)";
+                                    off: root.audio-allowed && !root.audio-enabled;
+                                    unavailable: !root.audio-allowed;
+                                    has-menu: true;
+                                    clicked => { if root.audio-allowed { root.toggle-audio(); } else { mic-menu.show(); } }
+                                    menu => { mic-menu.show(); }
+                                    mic-menu := PopupWindow {
+                                        x: 0px;
+                                        y: -self.height - 8px;
+                                        width: 300px;
+                                        height: mic-list.preferred-height;
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-radius: 12px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            mic-list := VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 2px;
+                                                Text { text: "Mikrofon"; color: Theme.muted; font-size: 12px; height: 24px; vertical-alignment: center; }
+                                                if root.microphone-count > 1: VerticalLayout {
+                                                    spacing: 2px;
+                                                    Text { text: "Live senden"; color: Theme.muted; font-size: 12px; height: 22px; vertical-alignment: center; }
+                                                    for row[i] in root.selected-sources: VerticalLayout {
+                                                        if i < root.source-is-microphone.length && root.source-is-microphone[i] && i < root.source-live.length: MenuRow {
+                                                            text: row;
+                                                            show-check: true;
+                                                            checked: root.source-live[i];
+                                                            enabled: root.recording-phase == 0;
+                                                            clicked => { root.choose-live-source(i); }
+                                                        }
+                                                    }
+                                                    Hint { text: root.recording-phase == 0 ? "Die anderen Mikrofone werden nur aufgenommen." : "Nach der Aufnahme änderbar."; }
+                                                    Rectangle { height: 1px; background: Theme.border; }
+                                                }
+                                                if root.microphone-source >= 0: VerticalLayout {
+                                                    for label[i] in root.microphone-labels: MenuRow {
+                                                        text: label;
+                                                        show-check: true;
+                                                        checked: i == root.microphone-choice;
+                                                        enabled: root.recording-phase == 0 && root.microphone-selection-supported;
+                                                        clicked => { root.replace-microphone(root.microphone-source, i); }
+                                                    }
+                                                    if root.microphone-labels.length == 0: Hint { text: "Gerätewechsel ist hier im Raum nicht möglich."; }
+                                                    if root.recording-phase != 0: Hint { text: "Nach der Aufnahme änderbar."; }
+                                                    if root.recording-phase == 0 && root.microphone-labels.length > 0: Hint { text: "Gilt ab der nächsten Aufnahme."; }
+                                                }
+                                                if root.microphone-source < 0: VerticalLayout {
+                                                    spacing: 4px;
+                                                    Hint { text: "Für diesen Raum kein Mikrofon gewählt. Geräte werden vor dem Beitreten gewählt."; }
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/log-out.svg"); text: "Raum verlassen und Geräte wählen"; clicked => { root.left-room = true; root.disconnect-room(); } }
+                                                }
+                                                if root.source-error != "": Hint { text: root.source-error; color: Tone.danger; }
+                                                Rectangle { height: 1px; background: Theme.border; }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/settings.svg"); text: "Alle Audioeinstellungen"; clicked => { root.open-setup(4); } }
+                                            }
+                                        }
+                                    }
+                                }
+                                cam-button := ControlButton {
+                                    width: root.bar-button;
+                                    icon: root.live-allowed && root.live-enabled ? @image-url("icons/video.svg") : @image-url("icons/video-off.svg");
+                                    label: !root.live-allowed ? "Kamera aus" : root.live-enabled ? "Kamera" : "Pausiert";
+                                    description: !root.live-allowed ? "Kamera für diesen Raum nicht live freigegeben" : root.live-enabled ? "Livebild pausieren – das Original läuft weiter (Taste V)" : "Livebild wieder einschalten (Taste V)";
+                                    off: root.live-allowed && !root.live-enabled;
+                                    unavailable: !root.live-allowed;
+                                    has-menu: true;
+                                    clicked => { if root.live-allowed { root.toggle-live(); } else { cam-menu.show(); } }
+                                    menu => { cam-menu.show(); }
+                                    cam-menu := PopupWindow {
+                                        x: 0px;
+                                        y: -self.height - 8px;
+                                        width: 300px;
+                                        height: cam-list.preferred-height;
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-radius: 12px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            cam-list := VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 2px;
+                                                Text { text: "Kamera"; color: Theme.muted; font-size: 12px; height: 24px; vertical-alignment: center; }
+                                                if root.camera-count > 1: VerticalLayout {
+                                                    spacing: 2px;
+                                                    Text { text: "Live senden"; color: Theme.muted; font-size: 12px; height: 22px; vertical-alignment: center; }
+                                                    for row[i] in root.selected-sources: VerticalLayout {
+                                                        if root.source-is-camera[i] && i < root.source-live.length: MenuRow {
+                                                            text: row;
+                                                            show-check: true;
+                                                            checked: root.source-live[i];
+                                                            enabled: root.recording-phase == 0;
+                                                            clicked => { root.choose-live-source(i); }
+                                                        }
+                                                    }
+                                                    Hint { text: root.recording-phase == 0 ? "Die anderen Kameras werden nur aufgenommen." : "Nach der Aufnahme änderbar."; }
+                                                    Rectangle { height: 1px; background: Theme.border; }
+                                                }
+                                                if root.camera-source >= 0: VerticalLayout {
+                                                    for label[i] in root.camera-labels: MenuRow {
+                                                        text: label;
+                                                        show-check: true;
+                                                        checked: i == root.camera-choice;
+                                                        enabled: root.recording-phase == 0 && root.camera-selection-supported;
+                                                        clicked => { root.replace-camera(root.camera-source, i); }
+                                                    }
+                                                    if root.camera-labels.length == 0: Hint { text: "Gerätewechsel ist hier im Raum nicht möglich."; }
+                                                    if root.recording-phase != 0: Hint { text: "Nach der Aufnahme änderbar."; }
+                                                    if root.recording-phase == 0 && root.camera-labels.length > 0: Hint { text: "Gilt ab der nächsten Aufnahme."; }
+                                                }
+                                                if root.camera-source < 0: VerticalLayout {
+                                                    spacing: 4px;
+                                                    Hint { text: "Für diesen Raum keine Kamera gewählt. Geräte werden vor dem Beitreten gewählt."; }
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/log-out.svg"); text: "Raum verlassen und Geräte wählen"; clicked => { root.left-room = true; root.disconnect-room(); } }
+                                                }
+                                                if root.source-error != "": Hint { text: root.source-error; color: Tone.danger; }
+                                                Rectangle { height: 1px; background: Theme.border; }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/settings.svg"); text: "Alle Videoeinstellungen"; clicked => { root.open-setup(2); } }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !root.narrow-layout: ControlButton {
+                                    icon: root.playback-enabled ? @image-url("icons/volume-2.svg") : @image-url("icons/volume-x.svg");
+                                    label: root.playback-enabled ? "Ton" : "Ton aus";
+                                    description: root.playback-enabled ? "Ton der anderen stummschalten" : "Ton der anderen einschalten";
+                                    off: root.playback-available && !root.playback-enabled;
+                                    enabled: root.playback-available;
+                                    clicked => { root.toggle-playback(); }
+                                }
+                                if root.room-share: share-button := ControlButton {
+                                    width: root.bar-button;
+                                    icon: root.screen-recording-selected && root.screen-live-enabled ? @image-url("icons/screen-share.svg") : @image-url("icons/screen-share-off.svg");
+                                    label: root.screen-picking ? "Auswahl …" : !root.screen-recording-selected ? "Teilen" : root.screen-live-enabled ? "Teilt" : "Pausiert";
+                                    description: !root.screen-recording-selected ? "Fenster oder Bildschirm teilen" : "Bildschirmfreigabe: pausieren, wechseln oder beenden";
+                                    off: root.screen-recording-selected && !root.screen-live-enabled;
+                                    has-menu: true;
+                                    enabled: !root.screen-closing;
+                                    clicked => {
+                                        if !root.screen-recording-selected && root.room-share-editable && !root.screen-picking && !root.screen-handover-pending && !root.action-busy {
+                                            root.screen-auto = true;
+                                            root.screen-ending = false;
+                                            root.choose-screen();
+                                        } else {
+                                            share-menu.show();
+                                        }
+                                    }
+                                    menu => { share-menu.show(); }
+                                    share-menu := PopupWindow {
+                                        x: root.narrow-layout ? -120px : -60px;
+                                        y: -self.height - 8px;
+                                        width: 300px;
+                                        height: share-list.preferred-height;
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-radius: 12px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            share-list := VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 2px;
+                                                Text { text: "Bildschirm teilen"; color: Theme.muted; font-size: 12px; height: 24px; vertical-alignment: center; }
+                                                if root.screen-recording-selected: MenuRow {
+                                                    has-icon: true;
+                                                    icon: root.screen-live-enabled ? @image-url("icons/screen-share-off.svg") : @image-url("icons/screen-share.svg");
+                                                    text: root.screen-live-enabled ? "Livebild pausieren" : "Livebild fortsetzen";
+                                                    enabled: root.screen-live-can-request && root.screen-live-allowed && !root.action-busy;
+                                                    clicked => { root.toggle-screen-live(); }
+                                                }
+                                                MenuRow {
+                                                    has-icon: true;
+                                                    icon: @image-url("icons/monitor.svg");
+                                                    text: root.screen-recording-selected ? "Anderes Fenster oder Bildschirm …" : "Fenster oder Bildschirm teilen …";
+                                                    enabled: root.room-share-editable && !root.screen-picking && !root.screen-running && !root.screen-handover-pending && !root.action-busy && !root.folder-picker-open && !root.document-export-active;
+                                                    clicked => { root.screen-auto = true; root.screen-ending = false; root.choose-screen(); }
+                                                }
+                                                if root.screen-recording-selected: MenuRow {
+                                                    has-icon: true;
+                                                    icon: @image-url("icons/x.svg");
+                                                    text: "Teilen beenden";
+                                                    enabled: root.room-share-editable && !root.screen-picking && !root.screen-handover-pending && !root.action-busy;
+                                                    clicked => { root.screen-auto = false; root.screen-ending = true; root.screen-step(); }
+                                                }
+                                                if root.recording-phase != 0: Hint { text: root.screen-recording-selected ? "Während der Aufnahme zeichnet das Original den gewählten Bildschirm bis zum Stopp auf. Wechseln oder Beenden danach." : "Teilen ist nach dieser Aufnahme möglich."; }
+                                                if root.recording-phase == 0 && root.screen-recording-selected: Hint { text: "Gilt sofort live und ab der nächsten Aufnahme."; }
+                                                if root.screen-live-error != "": Hint { text: root.screen-live-error; color: Tone.danger; }
+                                            }
+                                        }
+                                    }
+                                }
+                                // macOS: the existing Mac screen actions in the room bar
+                                // instead of only in the settings (per-take confirmation stays).
+                                if root.macos-screen-controls: mac-share-button := ControlButton {
+                                    width: root.bar-button;
+                                    icon: root.macos-screen-live ? @image-url("icons/screen-share.svg") : @image-url("icons/screen-share-off.svg");
+                                    label: root.macos-screen-picking ? "Auswahl …" : root.macos-screen-live ? "Teilt" : "Teilen";
+                                    description: "Bildschirm teilen";
+                                    off: false;
+                                    has-menu: true;
+                                    enabled: !root.application-closing;
+                                    clicked => { mac-share-menu.show(); }
+                                    menu => { mac-share-menu.show(); }
+                                    mac-share-menu := PopupWindow {
+                                        x: root.narrow-layout ? -120px : -60px;
+                                        y: -self.height - 8px;
+                                        width: 300px;
+                                        height: mac-share-list.preferred-height;
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-radius: 12px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            mac-share-list := VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 2px;
+                                                Text { text: "Bildschirm teilen"; color: Theme.muted; font-size: 12px; height: 24px; vertical-alignment: center; }
+                                                if !root.macos-screen-reserved: Hint { text: "Für diesen Raum ist keine Bildschirmspur vorgesehen. Vor dem Betreten unter Einstellungen › Bildschirm „Bildschirmspur vorsehen“ wählen."; }
+                                                if root.macos-screen-reserved: VerticalLayout {
+                                                    spacing: 2px;
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/radio.svg"); text: "Live senden"; show-check: true; checked: root.macos-screen-live; enabled: root.macos-screen-room-ready; clicked => { root.grant-macos-screen-live(!root.macos-screen-live); } }
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/monitor.svg"); text: "Bildschirm für Live wählen …"; enabled: root.macos-screen-room-ready && root.macos-screen-live && !root.macos-screen-take-active && !root.macos-screen-picking; clicked => { root.choose-macos-screen(false, false); } }
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/monitor.svg"); text: "Fenster für Live wählen …"; enabled: root.macos-screen-room-ready && root.macos-screen-live && !root.macos-screen-take-active && !root.macos-screen-picking; clicked => { root.choose-macos-screen(false, true); } }
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/circle.svg"); text: "Für die nächste Aufnahme wählen …"; enabled: root.macos-screen-room-ready && !root.macos-screen-take-active && !root.macos-screen-picking; clicked => { root.choose-macos-screen(true, false); } }
+                                                    MenuRow { has-icon: true; icon: @image-url("icons/x.svg"); text: root.macos-screen-picking ? "Auswahl abbrechen" : "Teilen beenden"; enabled: root.macos-screen-room-ready; clicked => { root.cancel-macos-screen(); } }
+                                                    Hint { text: root.macos-screen-take-active ? "Während der Aufnahme bleibt die Auswahl fest. Beenden stoppt auch die Bildschirmspur dieser Aufnahme." : "macOS fragt je Aufnahme erneut nach der Freigabe."; }
+                                                }
+                                                if root.macos-screen-error != "": Hint { text: root.macos-screen-error; color: Tone.danger; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.live-screen-toggle && !root.room-share && !root.narrow-layout: ControlButton {
+                                    icon: root.screen-live-enabled ? @image-url("icons/screen-share.svg") : @image-url("icons/screen-share-off.svg");
+                                    label: "Bildschirm";
+                                    description: root.screen-live-enabled ? "Bildschirm-Livebild pausieren" : "Bildschirm-Livebild fortsetzen";
+                                    off: !root.screen-live-enabled;
+                                    enabled: root.screen-live-can-request && !root.screen-closing && !root.action-busy;
+                                    clicked => { root.toggle-screen-live(); }
+                                }
+                                view-button := ControlButton {
+                                    width: root.bar-button;
+                                    icon: root.narrow-layout ? @image-url("icons/ellipsis.svg") : @image-url("icons/layout-grid.svg");
+                                    label: root.narrow-layout ? "Mehr" : "Ansicht";
+                                    clicked => { view-menu.show(); }
+                                    view-menu := PopupWindow {
+                                        x: root.narrow-layout ? -170px : -100px;
+                                        y: -self.height - 8px;
+                                        width: 260px;
+                                        height: view-list.preferred-height;
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-radius: 12px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            view-list := VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 2px;
+                                                Text { text: "Ansicht"; color: Theme.muted; font-size: 12px; height: 24px; vertical-alignment: center; }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/layout-grid.svg"); text: "Raster (Taste 1)"; show-check: true; checked: root.stage-mode == 0; clicked => { root.stage-mode = 0; } }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/maximize-2.svg"); text: "Fokus (Taste 2)"; show-check: true; checked: root.stage-mode == 1; clicked => { root.stage-mode = 1; } }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/picture-in-picture-2.svg"); text: "Eigenes Bild"; show-check: true; checked: root.show-self; clicked => { root.show-self = !root.show-self; } }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/layout-grid.svg"); text: "Alle eigenen Quellen"; show-check: true; checked: root.show-own-sources; clicked => { root.show-own-sources = !root.show-own-sources; } }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/video.svg"); text: "Kamerabilder füllen"; show-check: true; checked: root.tile-fill; clicked => { root.tile-fill = !root.tile-fill; } }
+                                                Rectangle { height: 1px; background: Theme.border; }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/video-off.svg"); text: root.remote-video-enabled ? "Kamerabilder pausieren" : "Kamerabilder anzeigen"; enabled: root.remote-video-available; clicked => { root.toggle-remote-video(); } }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/monitor.svg"); text: root.remote-screen-enabled ? "Bildschirmbilder pausieren" : "Bildschirmbilder anzeigen"; enabled: root.remote-screen-available; clicked => { root.toggle-remote-screen(); } }
+                                                MenuRow { has-icon: true; icon: @image-url("icons/camera.svg"); text: root.preview-enabled ? "Eigene Vorschau pausieren" : "Eigene Vorschau fortsetzen"; clicked => { root.toggle-preview(); } }
+                                                if root.narrow-layout: Rectangle { height: 1px; background: Theme.border; }
+                                                if root.narrow-layout: MenuRow { has-icon: true; icon: root.playback-enabled ? @image-url("icons/volume-2.svg") : @image-url("icons/volume-x.svg"); text: root.playback-enabled ? "Ton der anderen aus" : "Ton der anderen an"; enabled: root.playback-available; clicked => { root.toggle-playback(); } }
+                                                if root.narrow-layout && root.live-screen-toggle && !root.room-share: MenuRow { has-icon: true; icon: @image-url("icons/screen-share.svg"); text: root.screen-live-enabled ? "Bildschirm-Livebild pausieren" : "Bildschirm-Livebild fortsetzen"; clicked => { root.toggle-screen-live(); } }
+                                                if root.narrow-layout: MenuRow { has-icon: true; icon: @image-url("icons/users.svg"); text: "Teilnehmer"; clicked => { root.open-side(0); } }
+                                                if root.narrow-layout: MenuRow { has-icon: true; icon: @image-url("icons/message-square.svg"); text: "Chat"; clicked => { root.open-side(1); } }
+                                                if root.narrow-layout: MenuRow { has-icon: true; icon: @image-url("icons/folder-open.svg"); text: "Aufnahmen"; clicked => { root.page = 2; } }
+                                                if root.narrow-layout: MenuRow { has-icon: true; icon: @image-url("icons/settings.svg"); text: "Einstellungen"; clicked => { root.open-side(2); } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Room for the docked side panel, which is drawn on top of this space.
+                    if root.side-docked && root.side-visible: Rectangle { width: 320px; }
+                    // Side rail: people, chat, recordings, settings.
+                    if !root.narrow-layout: Rectangle {
+                        width: 76px;
+                        background: Theme.panel;
+                        VerticalLayout {
+                            padding-top: 10px;
+                            spacing: 4px;
+                            alignment: start;
+                            HorizontalLayout { alignment: center; ControlButton { icon: @image-url("icons/users.svg"); label: "Teilnehmer"; active: root.side-visible && root.side-tab == 0; clicked => { root.open-side(0); } } }
+                            HorizontalLayout { alignment: center; ControlButton { icon: @image-url("icons/message-square.svg"); label: "Chat"; active: root.side-visible && root.side-tab == 1; clicked => { root.open-side(1); } } }
+                            HorizontalLayout { alignment: center; ControlButton { icon: @image-url("icons/folder-open.svg"); label: "Aufnahmen"; active: root.page == 2; clicked => { root.page = 2; } } }
+                            HorizontalLayout { alignment: center; ControlButton { icon: @image-url("icons/settings.svg"); label: "Einstellungen"; active: root.side-visible && root.side-tab == 2; clicked => { root.open-side(2); } } }
+                        }
+                    }
+                }
+                // Side panel: docked on wide windows, overlay otherwise.
+                if root.page == 0 && root.side-visible: Rectangle {
+                    x: root.side-docked ? parent.width - 76px - self.width : 0px;
+                    width: root.side-docked ? 320px : parent.width - (root.narrow-layout ? 0px : 76px);
+                    background: Theme.panel;
+                    border-width: root.side-docked ? 1px : 0px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            IconButton { icon: @image-url("icons/users.svg"); label: "Teilnehmer"; show-label: false; active: root.side-tab == 0; clicked => { root.side-tab = 0; } }
+                            IconButton { icon: @image-url("icons/message-square.svg"); label: "Chat"; show-label: false; active: root.side-tab == 1; clicked => { root.side-tab = 1; } }
+                            IconButton { icon: @image-url("icons/settings.svg"); label: "Einstellungen"; show-label: false; active: root.side-tab == 2; clicked => { root.side-tab = 2; } }
+                            Text { text: root.side-tab == 0 ? "Teilnehmer" : root.side-tab == 1 ? "Chat" : "Einstellungen"; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                            IconButton { icon: @image-url("icons/x.svg"); label: "Schließen"; clicked => { root.side-open = false; root.side-overlay = false; } }
+                        }
+                        if root.side-tab == 0: VerticalLayout {
+                            spacing: 10px;
+                            Text { text: "Teilnehmer · " + root.participant-rows.length + "/4"; color: Theme.muted; font-size: 12px; }
+                            if root.invite-link != "": MenuRow { has-icon: true; icon: @image-url("icons/user-plus.svg"); text: "Teilnehmer einladen"; clicked => { root.invite-copied = false; invite.show(); } }
+                            for person in root.participant-rows: HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 16px;
+                                    background: Theme.raised;
+                                    Text { text: person.initial; color: Theme.text; font-size: 13px; font-weight: 600; }
+                                    Rectangle { x: 23px; y: 23px; width: 10px; height: 10px; border-radius: 5px; border-width: 2px; border-color: Theme.panel; background: person.connected ? Theme.good : Theme.muted; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: person.name + (person.own ? " · Du" : ""); color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                    Hint { text: person.role + " · " + person.state + (person.transfer != "" ? " · " + person.transfer : ""); }
+                                }
+                            }
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                        // In the room: only what can change now; everything else after leaving.
+                        if root.side-tab == 2: VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Aufnahmequalität"; color: Theme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                                QualityChoice {
+                                    connected: root.connected;
+                                    is-host: root.is-host;
+                                    quality-index: root.quality-index;
+                                    choose-quality(index) => { root.choose-quality(index); }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            Switch { text: "Ton der anderen"; checked: root.playback-enabled; enabled: root.playback-available; toggled(on) => { if on != root.playback-enabled { root.toggle-playback(); } } }
+                            Switch { text: "Eigenes Bild in der Ansicht"; checked: root.show-self; toggled(on) => { root.show-self = on; } }
+                            Switch { text: "Kamerabilder füllen"; checked: root.tile-fill; toggled(on) => { root.tile-fill = on; } }
+                            MenuRow { has-icon: true; icon: @image-url("icons/layout-grid.svg"); text: "Raster"; show-check: true; checked: root.stage-mode == 0; clicked => { root.stage-mode = 0; } }
+                            MenuRow { has-icon: true; icon: @image-url("icons/maximize-2.svg"); text: "Fokus"; show-check: true; checked: root.stage-mode == 1; clicked => { root.stage-mode = 1; } }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            MenuRow { has-icon: true; icon: @image-url("icons/settings.svg"); text: "Alle Einstellungen"; clicked => { root.open-setup(1); } }
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                        if root.side-tab == 1: VerticalLayout {
+                            spacing: 8px;
+                            chat-list := ScrollView {
+                                vertical-stretch: 1;
+                                min-height: 80px;
+                                content-y: min(0px, self.visible-height - self.content-height);
+                                VerticalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    if root.chat-rows.length == 0: Hint { text: "Noch keine Nachrichten."; }
+                                    for line in root.chat-rows: VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: line.own ? "Du" : line.name; color: line.own ? Theme.accent : Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+                                        Paragraph { text: line.text; color: Theme.text; font-size: 13px; }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                message := LineEdit {
+                                    placeholder-text: "Nachricht";
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    enabled: root.connected;
+                                    accepted => { if root.send-chat(self.text) { self.text = ""; } }
+                                }
+                                IconButton { icon: @image-url("icons/send.svg"); label: "Senden"; enabled: root.connected; clicked => { if root.send-chat(message.text) { message.text = ""; } } }
+                            }
+                        }
+                    }
+                }
+                // Einstellungen: one section at a time instead of one long form.
+                if root.page == 1: Rectangle {
+                    background: Theme.bg;
+                    VerticalLayout {
+                        if root.narrow-layout: HorizontalLayout {
+                            padding: 8px;
+                            spacing: 2px;
+                            alignment: center;
+                            NavItem { compact: true; icon: @image-url("icons/arrow-left.svg"); text: "Zurück"; clicked => { root.page = 0; } }
+                            NavItem { compact: true; icon: @image-url("icons/camera.svg"); text: "Kamera & Mikrofon"; selected: root.setup-section == 1; clicked => { root.setup-section = 1; } }
+                            NavItem { compact: true; icon: @image-url("icons/mic.svg"); text: "Audio"; selected: root.setup-section == 4; clicked => { root.setup-section = 4; } }
+                            NavItem { compact: true; icon: @image-url("icons/video.svg"); text: "Video"; selected: root.setup-section == 2; clicked => { root.setup-section = 2; } }
+                            if root.screen-section: NavItem { compact: true; icon: @image-url("icons/monitor.svg"); text: "Bildschirm"; selected: root.setup-section == 3; clicked => { root.setup-section = 3; } }
+                            NavItem { compact: true; icon: @image-url("icons/circle.svg"); text: "Aufnahme"; selected: root.setup-section == 0; clicked => { root.setup-section = 0; } }
+                        }
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            if !root.narrow-layout: VerticalLayout {
+                                width: 230px;
+                                padding: 12px;
+                                spacing: 2px;
+                                alignment: start;
+                                NavItem { icon: @image-url("icons/arrow-left.svg"); text: root.in-room ? "Zurück zum Studio" : "Zurück"; clicked => { root.page = 0; } }
+                                Rectangle { height: 6px; }
+                                Text { text: "Einstellungen"; font-size: 18px; font-weight: 700; color: Theme.text; }
+                                Rectangle { height: 8px; }
+                                NavItem { icon: @image-url("icons/camera.svg"); text: "Kamera & Mikrofon"; selected: root.setup-section == 1; clicked => { root.setup-section = 1; } }
+                                NavItem { icon: @image-url("icons/mic.svg"); text: "Audio"; selected: root.setup-section == 4; clicked => { root.setup-section = 4; } }
+                                NavItem { icon: @image-url("icons/video.svg"); text: "Video"; selected: root.setup-section == 2; clicked => { root.setup-section = 2; } }
+                                if root.screen-section: NavItem { icon: @image-url("icons/monitor.svg"); text: "Bildschirm"; selected: root.setup-section == 3; clicked => { root.setup-section = 3; } }
+                                NavItem { icon: @image-url("icons/circle.svg"); text: "Aufnahme"; selected: root.setup-section == 0; clicked => { root.setup-section = 0; } }
+                                Rectangle { height: 12px; }
+                                NavItem { icon: @image-url("icons/info.svg"); text: "Über LocalTake"; clicked => { root.open-about(); } }
+                            }
+                            setup := ScrollView {
+                                mouse-drag-pan-enabled: root.inline-about;
+                                content-width: self.visible-width;
+                                VerticalBox {
+                                    x: (setup.visible-width - self.width) / 2;
+                                    width: min(setup.visible-width, 760px);
+                                    min-width: 0px;
+                                    padding: 12px;
+                                    spacing: 12px;
+                                    alignment: start;
+                                    if root.source-choice-locked && root.in-room: Paragraph { text: "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
+                                    if root.setup-section == 0: Card { title: "Aufnahmequalität"; has-icon: true; icon: @image-url("icons/circle.svg");
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Aufnahmequalität"; vertical-alignment: center; horizontal-stretch: 1; }
+                                QualityChoice {
+                                    connected: root.connected;
+                                    is-host: root.is-host;
+                                    quality-index: root.quality-index;
+                                    choose-quality(index) => { root.choose-quality(index); }
+                                }
+                            }
+                            Hint { text: root.connected ? (root.is-host ? "Gilt für alle Teilnehmer dieses Raums." : "Vom Host festgelegt.") : "Wählt der Host im geöffneten Raum."; }
+                            if root.in-room: Hint { text: root.clock-status; }
+                        
+                                    }
+                                    if root.setup-section == 1: Card { title: "Kamera, Mikrofon und Lautsprecher"; has-icon: true; icon: @image-url("icons/camera.svg");
+                            DeviceParagraph { text: root.device-status; }
+                            if root.camera-permission-required: VerticalLayout {
+                                spacing: 8px;
+                                if !root.camera-permission-granted: DeviceParagraph { text: root.camera-permission-status; }
+                                if root.camera-permission-request-visible && !root.camera-permission-granted: Button { text: root.camera-permission-request-label; min-height: 44px; enabled: !root.camera-permission-pending && !root.microphone-permission-pending && !root.camera-permission-granted && !root.source-choice-locked && !root.action-busy; clicked => { root.request-camera-permission(); } }
+                                if root.ios-camera-candidate: VerticalLayout {
+                                    spacing: 8px;
+                                    Button { text: "Kamerastatus erneut prüfen"; min-height: 44px; enabled: !root.action-busy && !root.folder-picker-open; clicked => { root.refresh-camera-permission(); } }
+                                    Button { text: "Verfügbare iOS-Kameras prüfen"; min-height: 44px; enabled: root.camera-permission-granted && !root.camera-permission-pending && !root.microphone-permission-pending && !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.connected && !root.folder-picker-open; clicked => { root.query-ios-cameras(); } }
+                                    if root.ios-camera-sources: CheckBox {
+                                        text: "Ausrichtung bei Kamerawahl automatisch übernehmen";
+                                        checked: root.ios-camera-automatic;
+                                        enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.connected && !root.folder-picker-open && !root.camera-permission-pending && !root.microphone-permission-pending;
+                                        toggled => { root.set-ios-camera-automatic(self.checked); }
+                                    }
+                                    if root.ios-camera-sources && !root.ios-camera-automatic: CheckBox {
+                                        text: "Kamerabild im Hochformat";
+                                        checked: root.ios-camera-portrait;
+                                        enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.connected && !root.folder-picker-open && !root.camera-permission-pending && !root.microphone-permission-pending;
+                                        toggled => { root.set-ios-camera-portrait(self.checked); }
+                                    }
+                                    Details { label: "Hinweise: iOS-Kamera"; text: root.ios-camera-originals ? "Kamera vor jedem neuen Raum ausdrücklich wählen. Automatik übernimmt dabei die Lage der ausgewählten Kamera; danach bleibt die Ausrichtung für den Raum fest. Für eine neue Lage den Raum trennen und die Kamera erneut bestätigen. Manuelles Hochformat dreht 90° nach rechts. Originale: 720p/1080p/2160p. Bildlage in der Vorschau prüfen. Ungespiegelt; Vorschau und Liveversand separat freigeben." : root.ios-camera-sources ? "Liest einmalig Kamerametadaten. Danach Kamera und Livefreigabe vor jedem neuen Raum ausdrücklich wählen. Videoaufnahme ist hier noch nicht verfügbar." : "Liest einmalig Kamerametadaten. Freigabe und Liste starten keine Kamera. Die Quellenwahl für einen Raum ist hier noch nicht verfügbar."; }
+                                    DeviceParagraph { text: root.ios-camera-status; }
+                                    for row in root.ios-camera-rows: DeviceParagraph { text: row; }
+                                }
+                            }
+                            if root.microphone-permission-required: VerticalLayout {
+                                spacing: 8px;
+                                if !root.microphone-permission-granted: DeviceParagraph { text: root.microphone-permission-status; }
+                                if root.microphone-permission-request-visible && !root.microphone-permission-granted: Button { text: root.microphone-permission-request-label; min-height: 44px; enabled: !root.microphone-permission-pending && !root.camera-permission-pending && !root.microphone-permission-granted && !root.source-choice-locked && !root.devices-busy && !root.action-busy; clicked => { root.request-microphone-permission(); } }
+                                if root.microphone-permission-refresh-visible: Button { text: "Mikrofonstatus erneut prüfen"; min-height: 44px; enabled: !root.action-busy && !root.folder-picker-open; clicked => { root.refresh-microphone-permission(); } }
+                            }
+                            if root.active-input-query-supported: VerticalLayout {
+                                spacing: 8px;
+                                Button { text: "Verfügbare iOS-Eingänge prüfen"; min-height: 44px; enabled: root.microphone-permission-granted && !root.microphone-permission-pending && !root.camera-permission-pending && !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.folder-picker-open && !root.connected; clicked => { root.query-active-inputs(); } }
+                                Hint { text: "Aktiviert die Audio-Session kurz, liest verfügbare Eingänge und gibt sie danach wieder frei. Kann andere Audioausgabe unterbrechen. Startet keine Aufnahme und gibt keine Quelle für einen Raum frei."; }
+                            }
+                            // Chosen sources: one row each with its device menu and a remove
+                            // button; below them "add" menus. Paul, 24.11.: no lock buttons,
+                            // no separate device list.
+                            for row[index] in root.selected-sources: HorizontalLayout {
+                                spacing: 8px;
+                                if root.source-is-camera[index] && root.camera-labels.length > 0: DeviceSelect {
+                                    horizontal-stretch: 1;
+                                    icon: @image-url("icons/video.svg");
+                                    label: "Kamera";
+                                    options: root.camera-labels;
+                                    current: index < root.source-choices.length ? root.source-choices[index] : -1;
+                                    chosen: true;
+                                    placeholder: row;
+                                    enabled: root.camera-selection-supported && !root.source-choice-locked && !root.devices-busy;
+                                    picked(i) => { if i >= 0 { root.replace-camera(index, i); } }
+                                }
+                                if index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0: DeviceSelect {
+                                    horizontal-stretch: 1;
+                                    icon: @image-url("icons/mic.svg");
+                                    label: "Mikrofon";
+                                    options: root.microphone-labels;
+                                    current: index < root.source-choices.length ? root.source-choices[index] : -1;
+                                    chosen: true;
+                                    placeholder: row;
+                                    enabled: root.microphone-selection-supported && !root.source-choice-locked && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                    picked(i) => { if i >= 0 { root.replace-microphone(index, i); } }
+                                }
+                                if !(root.source-is-camera[index] && root.camera-labels.length > 0) && !(index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0): Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-height: 52px;
+                                    border-radius: 10px;
+                                    background: Theme.raised;
+                                    Text { x: 12px; width: parent.width - 24px; text: row; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                                }
+                                // Paul, 25.11.: per source, sent live or recorded only.
+                                if index < root.source-live.length && (root.source-is-camera[index] || (index < root.source-is-microphone.length && root.source-is-microphone[index])): VerticalLayout {
+                                    alignment: center;
+                                    Chip {
+                                        icon: @image-url("icons/radio.svg");
+                                        text: root.source-live[index] ? "Live" : "Nur Aufnahme";
+                                        ok: root.source-live[index];
+                                        clicked => { if !root.source-live[index] && root.recording-phase == 0 { root.choose-live-source(index); } }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconButton { icon: @image-url("icons/x.svg"); label: "Entfernen"; enabled: !root.source-choice-locked && !root.devices-busy; clicked => { root.remove-source(index); } }
+                                }
+                            }
+                            if root.camera-count > 1 || root.microphone-count > 1: Hint { text: "„Live“ geht an die anderen im Raum; „Nur Aufnahme“ wird nur aufgezeichnet. Pro Art ist eine Quelle live."; }
+                            if root.camera-add-labels.length > 0: DeviceSelect {
+                                icon: @image-url("icons/plus.svg");
+                                label: "Kamera";
+                                options: root.camera-add-labels;
+                                placeholder: "Kamera hinzufügen …";
+                                enabled: root.camera-selection-supported && !root.source-choice-locked && !root.devices-busy;
+                                picked(i) => { if i >= 0 && i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
+                            }
+                            if root.microphone-add-labels.length > 0: DeviceSelect {
+                                icon: @image-url("icons/plus.svg");
+                                label: "Mikrofon";
+                                options: root.microphone-add-labels;
+                                placeholder: "Mikrofon hinzufügen …";
+                                enabled: root.microphone-selection-supported && !root.source-choice-locked && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                picked(i) => { if i >= 0 && i < root.microphone-add-index.length { root.authorize-microphone(root.microphone-add-index[i]); } }
+                            }
+                            if !root.in-room && root.microphone-source >= 0 && (root.lobby-meter || root.lobby-microphone-note != ""): LevelMeter { level: root.lobby-level; meter: root.lobby-meter; silent: root.lobby-silent; note: root.lobby-microphone-note; }
+                            if root.source-count > 0 && root.ios-camera-sources: DeviceParagraph { text: root.ios-camera-originals ? (root.ios-camera-automatic ? root.source-count + " Quellen gewählt. Kameraausrichtung bei der Wahl übernommen und für den Raum fest. Originale in Hostqualität bei 30 Bildern/s." : root.ios-camera-portrait ? root.source-count + " Quellen gewählt. Kameraoriginale im Hochformat: 720×1280, 1080×1920 oder 2160×3840 bei 30 Bildern/s nach Hostwahl." : root.source-count + " Quellen gewählt. Kameraoriginale in Hostqualität mit 30 Bildern/s im Querformat.") + " Ungespiegelt; Liveversand separat freigeben. Geräteformate werden beim Vorbereiten geprüft." : root.source-count + " Quellen gewählt. iOS-Kamera: Livebild mit 30 Bildern/s; Originalvideo noch nicht verfügbar. Geräteformate werden beim Vorbereiten geprüft."; }
+                            if root.source-count > 0 && root.ios-camera-sources: Details { label: "Hinweise: Quellenwechsel"; text: "Kamera vor jeder neuen Raumöffnung ausdrücklich neu wählen oder erneut bestätigen. Zum Wechseln den Raum trennen. Berechtigungs- oder Scene-Wechsel nimmt die bisherige Kamerafreigabe zurück; kein automatisches Ersatzgerät."; }
+                            if root.source-error != "": DeviceParagraph { text: root.source-error; color: Tone.danger; }
+                            HorizontalLayout {
+                                alignment: end;
+                                ActionButton {
+                                    icon: @image-url("icons/refresh-cw.svg");
+                                    text: root.devices-busy ? "Wird gelesen …" : "Geräte neu suchen";
+                                    enabled: root.devices-supported && !root.devices-busy && !root.source-choice-locked && !root.action-busy && !root.folder-picker-open && !root.microphone-permission-pending && !root.camera-permission-pending;
+                                    clicked => { root.query-devices(); }
+                                }
+                            }
+                        
+                                    }
+                                    if root.setup-section == 2: Card { title: "Video"; has-icon: true; icon: @image-url("icons/video.svg");
+                            Switch { text: "Eigenes Bild im Raum zeigen"; checked: root.preview-idle-allowed; enabled: root.live-can-request || root.preview-idle-allowed; toggled(on) => { root.choose-idle-preview(on); } }
+                            Switch { text: "Kamera im Original schwärzen"; checked: root.original-video-muted; enabled: root.live-can-request; toggled(on) => { if on != root.original-video-muted { root.toggle-original-video(); } } }
+                            if root.original-video-muted: Hint { text: "Die Aufnahme zeigt Schwarz."; color: Tone.warning; }
+                                    }
+                                    if root.setup-section == 3 && root.macos-screen-controls: Card { title: "Bildschirm"; has-icon: true; icon: @image-url("icons/monitor.svg");
+                            MacScreenControls {
+                                padding: 0px;
+                                reserved: root.macos-screen-reserved;
+                                locked: root.source-choice-locked;
+                                room-ready: root.macos-screen-room-ready;
+                                picking: root.macos-screen-picking;
+                                pending: root.screen-handover-pending;
+                                take-active: root.macos-screen-take-active;
+                                live: root.macos-screen-live;
+                                preview: root.macos-screen-preview;
+                                preview-available: root.macos-screen-preview-available;
+                                has-frame: root.screen-has-frame;
+                                image: root.screen-image;
+                                busy: root.busy || root.document-export-active;
+                                closing: root.application-closing;
+                                status: root.screen-status;
+                                error: root.macos-screen-error;
+                                reserve(enabled) => { root.reserve-macos-screen(enabled); }
+                                choose(original, window) => { root.choose-macos-screen(original, window); }
+                                choose-preview(window) => { root.choose-macos-screen-preview(window); }
+                                cancel => { root.cancel-macos-screen(); }
+                                grant-live(enabled) => { root.grant-macos-screen-live(enabled); }
+                                grant-preview(enabled) => { root.grant-macos-screen-preview(enabled); }
+                            }
+                        
+                                    }
+                                    if root.setup-section == 3 && root.screen-supported: Card { title: root.android-screen-controls ? "Android-Bildschirm" : root.screen-preview-only ? "Lokale Bildschirmvorschau" : "Bildschirm"; has-icon: true; icon: @image-url("icons/monitor.svg");
+                            Paragraph { text: root.screen-status; }
+                            if !root.simple-screen: Details { label: "Hinweise: Bildschirmfreigabe"; text: root.android-screen-controls ? "Vorschau, Screen live und Originale getrennt freigeben. Nur Live benötigt keine Originalfreigabe und legt keine Originalspur an. Quelle und Live vor dem Raumöffnen wählen. Für Originale zusätzlich SDR-Puffer und Fertigstellungszeit bestätigen und vor dem Raumöffnen freigeben. Eine vorgelagerte HDR-Umsetzung bleibt unbekannt; die Zeit bezeichnet den fertigen Bildpuffer. Im geöffneten Live-only-Raum kann keine Originalspur ergänzt werden. Je Originalfreigabe ist eine Aufnahme möglich; danach erneut wählen. Eine neue Android-Auswahl braucht eine frische Liveerlaubnis." : root.screen-preview-only ? "Nur lokale Vorschau. Bildschirmaufnahme und Senden sind noch nicht verfügbar. Quelle vor dem Raumöffnen auswählen; nach einer Android-Unterbrechung erneut freigeben." : root.screen-recording-selected ? "Diese Auswahl ist für die nächste SDR-Raumaufnahme freigegeben. HDR, erweiterte Farben oder Transparenz beenden die Quelle mit erhaltenem Teilbestand. Liveversand separat vor dem Raumöffnen freigeben." : root.screen-recording-ready ? "SDR-Aufnahme mit 8 Bit: Jedes verwendete Bild wird geprüft. Erweiterte Farben, HDR-Helligkeit und Transparenz werden abgewiesen. Die Vorschau endet vor der Freigabe." : "Fenster oder Bildschirm ausdrücklich auswählen. Aufnahme benötigt gerade Bildmaße bis 3840 × 2160. Liveversand separat vor dem Raumöffnen freigeben."; }
+                            if !root.simple-screen && (!root.screen-selected || root.screen-picking): Button { text: "Fenster oder Bildschirm auswählen …"; min-height: 44px; enabled: (!root.android-screen-controls || !root.screen-selected) && (!root.screen-preview-only || !root.screen-selected) && root.screen-choice-editable && !root.screen-picking && !root.screen-running && !root.screen-closing && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.choose-screen(); } }
+                            if root.screen-picking: Button { text: "Neue Auswahl zurücknehmen"; min-height: 44px; enabled: !root.screen-closing; clicked => { root.cancel-screen-picker(); } }
+                            if !root.simple-screen && root.screen-selected: Button { text: "Anderes Fenster oder anderen Bildschirm auswählen …"; min-height: 44px; enabled: root.screen-choice-editable && !root.screen-picking && !root.screen-running && !root.screen-closing && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.choose-screen(); } }
+                            if !root.simple-screen && root.screen-selected && !root.screen-running: Button { text: "Lokale Bildschirmvorschau starten"; min-height: 44px; enabled: (!root.android-screen-controls || root.screen-recording-ready) && root.screen-choice-editable && !root.screen-recording-selected && !root.screen-handover-pending && !root.screen-picking && !root.screen-closing; clicked => { root.start-screen-preview(); } }
+                            if root.screen-running: Button { text: "Bildschirmvorschau beenden"; min-height: 44px; enabled: !root.screen-closing; clicked => { root.stop-screen-preview(); } }
+                            if root.screen-has-frame: Image { source: root.screen-image; height: 160px; image-fit: contain; }
+                            if root.android-screen-controls: CheckBox { text: "SDR-Puffer als Original verwenden"; checked <=> root.android-screen-sdr-accepted; enabled: root.screen-recording-ready && !root.screen-handover-pending && root.screen-choice-editable; }
+                            if root.android-screen-controls: CheckBox { text: "Fertigstellungszeit verwenden"; checked <=> root.android-screen-timing-accepted; enabled: root.screen-recording-ready && !root.screen-handover-pending && root.screen-choice-editable; }
+                            if !root.simple-screen && !root.screen-preview-only && !root.screen-recording-selected && !root.screen-handover-pending: Button { text: "Für Raumaufnahme freigeben"; min-height: 44px; enabled: (!root.android-screen-controls || (root.android-screen-sdr-accepted && root.android-screen-timing-accepted)) && root.screen-recording-ready && root.screen-choice-editable && !root.screen-picking && !root.screen-closing && !root.action-busy; clicked => { root.authorize-screen(); } }
+                            if !root.simple-screen && (root.screen-recording-selected || root.screen-handover-pending): Button { text: "Bildschirmfreigabe zurücknehmen"; min-height: 44px; enabled: root.screen-choice-editable && !root.screen-closing; clicked => { root.revoke-screen-recording(); } }
+                            if root.android-screen-controls: AndroidScreenLiveConsent {
+                                requested <=> root.screen-live-requested;
+                                enabled: root.screen-live-can-request && !root.screen-closing && !root.action-busy;
+                                choose(enabled) => { root.choose-screen-live(enabled); }
+                            }
+                            if root.android-screen-controls: Hint { text: root.screen-live-status; }
+                            if root.android-screen-controls && root.screen-live-error != "": Paragraph { text: root.screen-live-error; color: Tone.danger; }
+                            if !root.simple-screen && !root.screen-preview-only && !root.android-screen-controls: ScreenLiveControls {
+                                can-request: root.screen-live-can-request;
+                                requested: root.screen-live-requested;
+                                locked: root.source-choice-locked;
+                                closing: root.screen-closing;
+                                busy: root.action-busy;
+                                allowed: root.screen-live-allowed;
+                                live-enabled: root.screen-live-enabled;
+                                status: root.screen-live-status;
+                                error: root.screen-live-error;
+                                choose(enabled) => { root.choose-screen-live(enabled); }
+                                toggle => { root.toggle-screen-live(); }
+                            }
+                            if root.simple-screen: HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton {
+                                    kind: root.screen-selected ? 0 : 1;
+                                    icon: @image-url("icons/monitor.svg");
+                                    text: root.screen-picking ? "Auswahl läuft …" : root.screen-selected ? "Anderes Fenster/Bildschirm" : "Bildschirm teilen";
+                                    enabled: root.screen-choice-editable && !root.screen-picking && !root.screen-running && !root.screen-closing && !root.screen-handover-pending && !root.action-busy && !root.folder-picker-open && !root.document-export-active;
+                                    clicked => { root.screen-auto = true; root.screen-ending = false; root.choose-screen(); }
+                                }
+                                if root.screen-selected: ActionButton {
+                                    icon: @image-url("icons/x.svg");
+                                    text: "Teilen beenden";
+                                    enabled: root.screen-choice-editable && !root.screen-picking && !root.screen-closing;
+                                    clicked => { root.screen-auto = false; root.screen-ending = true; root.screen-step(); }
+                                }
+                            }
+                            if !root.simple-screen && root.screen-selected: Button { text: "Bildschirmauswahl verwerfen"; min-height: 44px; enabled: root.screen-choice-editable && !root.screen-handover-pending && !root.screen-picking && !root.screen-running && !root.screen-closing; clicked => { root.clear-screen(); } }
+                        
+                                    }
+                                    if root.setup-section == 4: Card { title: "Audio"; has-icon: true; icon: @image-url("icons/mic.svg");
+                            Switch { text: "Mikrofon im Original stummschalten"; checked: root.original-audio-muted; enabled: root.audio-can-request; toggled(on) => { if on != root.original-audio-muted { root.toggle-original-audio(); } } }
+                            if root.original-audio-muted: Hint { text: "Die Aufnahme enthält Stille."; color: Tone.warning; }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            Text { text: "Ton der anderen"; color: Theme.muted; font-size: 12px; }
+                            if root.ios-audio-candidate: VerticalLayout {
+                                spacing: 6px;
+                                CheckBox { text: "Raumaudio ohne Mikrofon empfangen"; checked: root.ios-output-consent-selected; enabled: !root.source-choice-locked && !root.connected && !root.action-busy && !root.devices-busy && !root.folder-picker-open && !root.document-export-active && !root.microphone-permission-pending && !root.camera-permission-pending; toggled => { root.choose-ios-output(self.checked); } }
+                                Hint { text: "Vor jedem Raumöffnen ausdrücklich freigeben. Öffnet kein Mikrofon und startet noch keine Ausgabe. Im Raum zum Hören zusätzlich einschalten. Zum Wechseln auf Aufnahme zuerst Raum trennen und Empfangsfreigabe zurücknehmen."; }
+                            }
+                            if root.output-choice-supported: GridLayout {
+                                spacing: 8px;
+                                output := ComboBox { row: 0; col: 0; model: root.output-labels; min-width: 0px; min-height: 44px; horizontal-stretch: 1; enabled: !root.source-choice-locked && !root.devices-busy; }
+                                Button { row: root.narrow-layout ? 1 : 0; col: root.narrow-layout ? 0 : 1; text: "Für nächsten Raum verwenden"; accessible-label: "Audioausgang für nächsten Raum verwenden"; min-height: 44px; enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy; clicked => { root.choose-output(output.current-index); } }
+                            }
+                            if !root.output-choice-supported: Hint { text: root.playback-device-hint; }
+                        
+                                    }
+                                    if root.setup-section == 0: Card { title: "Aufnahmeordner"; has-icon: true; icon: @image-url("icons/hard-drive.svg");
+                            Paragraph { text: root.archive-status; color: root.archive-available ? Palette.foreground : Tone.warning; }
+                            if root.document-export-supported || root.private-storage-only: Button { text: "App-Speicher als Aufnahmeordner verwenden"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.document-export-active; clicked => { root.use-private-archive(); } }
+                            if root.document-export-supported || root.private-storage-only: Hint { text: root.document-export-supported || root.ios-document-copy-supported ? "Im App-Speicher sichern. Bei Deinstallation werden diese Originale gelöscht. Fertige Medienexporte zusätzlich mit einer Dokument-App sichern." : "Originale und Exporte bleiben im App-Speicher. Das Löschen der App-Daten oder eine Deinstallation entfernt sie. Eine externe Dateifreigabe ist hier noch nicht verfügbar."; }
+                            archive-path := LineEdit { text: root.archive-directory; read-only: root.folder-picker-supported || root.private-storage-only; placeholder-text: "Pfad des Aufnahmeordners"; accessible-label: "Aufnahmeordner"; min-width: 0px; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.folder-picker-open && !root.document-export-active; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                if root.folder-picker-supported: Button { text: "Ordner wählen …"; min-height: 44px; horizontal-stretch: 1; enabled: !root.connected && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.browse-archive(archive-path.text); } }
+                                if !root.folder-picker-supported && !root.private-storage-only: Button { text: "Prüfen und verwenden"; min-height: 44px; horizontal-stretch: 1; enabled: !root.connected && !root.action-busy && !root.folder-picker-open && !root.document-export-active && archive-path.text != ""; clicked => { root.choose-archive(archive-path.text); } }
+                                Button { text: "Ablage aus"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.choose-archive(""); } }
+                            }
+                            if root.folder-picker-open: Hint { text: "Ordnerauswahl geöffnet."; }
+                            if root.archive-error != "": Paragraph { text: root.archive-error; color: Tone.danger; }
+                            Hint { text: root.private-storage-only ? "App-Speicher als Aufnahmeordner ausdrücklich wählen. Zum Wechseln oder Ausschalten den Raum trennen. Die Wahl bleibt gespeichert." : "Vorhandenen lokalen Ordner für eigene Originale oder Hostempfang wählen. Zum Wechseln den Raum trennen. Die Ordnerwahl bleibt gespeichert."; }
+                        
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Aufnahmen: inventory, export and checks.
+                if root.page == 2: Rectangle {
+                    background: Theme.bg;
+                    VerticalLayout {
+                        if root.narrow-layout: HorizontalLayout {
+                            padding: 8px;
+                            spacing: 2px;
+                            alignment: center;
+                            NavItem { compact: true; icon: @image-url("icons/arrow-left.svg"); text: "Zurück"; clicked => { root.page = 0; } }
+                            NavItem { compact: true; icon: @image-url("icons/hard-drive.svg"); text: "Sitzungen"; selected: root.library-section == 0; clicked => { root.library-section = 0; } }
+                            NavItem { compact: true; icon: @image-url("icons/download.svg"); text: "Exportieren"; selected: root.library-section == 1; clicked => { root.library-section = 1; } }
+                            NavItem { compact: true; icon: @image-url("icons/check.svg"); text: "Web-Archiv prüfen"; selected: root.library-section == 2; clicked => { root.library-section = 2; } }
+                            if root.document-section: NavItem { compact: true; icon: @image-url("icons/folder-open.svg"); text: "Dokument-App"; selected: root.library-section == 3; clicked => { root.library-section = 3; } }
+                        }
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            if !root.narrow-layout: VerticalLayout {
+                                width: 230px;
+                                padding: 12px;
+                                spacing: 2px;
+                                alignment: start;
+                                NavItem { icon: @image-url("icons/arrow-left.svg"); text: root.in-room ? "Zurück zum Studio" : "Zurück"; clicked => { root.page = 0; } }
+                                Rectangle { height: 6px; }
+                                Text { text: "Aufnahmen"; font-size: 18px; font-weight: 700; color: Theme.text; }
+                                Rectangle { height: 8px; }
+                                NavItem { icon: @image-url("icons/hard-drive.svg"); text: "Sitzungen"; selected: root.library-section == 0; clicked => { root.library-section = 0; } }
+                                NavItem { icon: @image-url("icons/download.svg"); text: "Exportieren"; selected: root.library-section == 1; clicked => { root.library-section = 1; } }
+                                NavItem { icon: @image-url("icons/check.svg"); text: "Web-Archiv prüfen"; selected: root.library-section == 2; clicked => { root.library-section = 2; } }
+                                if root.document-section: NavItem { icon: @image-url("icons/folder-open.svg"); text: "Dokument-App"; selected: root.library-section == 3; clicked => { root.library-section = 3; } }
+                            }
+                            library := ScrollView {
+                                mouse-drag-pan-enabled: root.inline-about;
+                                content-width: self.visible-width;
+                                VerticalBox {
+                                    x: (library.visible-width - self.width) / 2;
+                                    width: min(library.visible-width, 760px);
+                                    min-width: 0px;
+                                    padding: 12px;
+                                    spacing: 12px;
+                                    alignment: start;
+                                    // Running work stays visible whichever section is open.
+                                    if root.library-busy && root.library-section != 1: Paragraph { text: "Ein Export, eine Übernahme oder eine Prüfung läuft. Fortschritt und Abbruch unter Exportieren bzw. Web-Archiv prüfen."; color: Tone.warning; }
+                                    if root.library-section == 0: Card { title: "Sitzungen"; has-icon: true; icon: @image-url("icons/hard-drive.svg");
+                            Paragraph { text: root.archive-status; color: root.archive-available ? Palette.foreground : Tone.warning; }
+                            if root.archive-error != "": Paragraph { text: root.archive-error; color: Tone.danger; }
+                            // Sessions as cards with their participants (S8); each card exports directly.
+                            if !root.archive-available: HorizontalLayout {
+                                spacing: 8px;
+                                Hint { text: "Kein Aufnahmeordner gewählt."; horizontal-stretch: 1; vertical-alignment: center; }
+                                ActionButton { has-icon: false; text: "Ordner wählen"; enabled: !root.connected && !root.action-busy && !root.folder-picker-open; clicked => { root.open-folder(); } }
+                            }
+                            if root.archive-available && root.export-sessions.length == 0 && root.export-originals.length == 0: Hint { text: "Noch keine Aufnahme in diesem Ordner."; }
+                            if root.connected && root.export-originals.length > 0: Hint { text: "Exportieren ist nach dem Verlassen des Raums möglich; die Liste bleibt lesbar."; color: Tone.warning; }
+                            if root.export-originals.length > 0: HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout { alignment: center; Icon { source: @image-url("icons/folder-open.svg"); colorize: Theme.muted; } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: "Exportziel"; color: Theme.muted; font-size: 11px; }
+                                    Text { text: root.export-destination != "" ? root.export-destination : "Noch nicht gewählt"; color: root.export-destination != "" ? Theme.text : Theme.warning; font-size: 13px; overflow: elide; }
+                                }
+                                if root.folder-picker-supported: ActionButton { has-icon: false; text: root.export-destination != "" ? "Ändern" : "Ziel wählen"; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open; clicked => { root.browse-export(); } }
+                                if !root.folder-picker-supported: ActionButton { has-icon: false; text: "Ziel festlegen"; clicked => { root.library-section = 1; } }
+                            }
+                            for session[si] in root.export-sessions: Rectangle {
+                                border-radius: 12px;
+                                background: Theme.raised;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout { alignment: center; Icon { source: @image-url("icons/users.svg"); colorize: Theme.muted; width: 18px; height: 18px; } }
+                                        Text { text: session.label; color: Theme.text; font-size: 14px; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                                        if !root.narrow-layout: ActionButton {
+                                            kind: 1;
+                                            icon: @image-url("icons/download.svg");
+                                            text: "Sitzung exportieren";
+                                            enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-destination != "";
+                                            clicked => { root.export-session-selected-index = si + 1; root.export-session(); }
+                                        }
+                                    }
+                                    // Phone width: the action gets its own row instead of
+                                    // being pushed past the card edge (TASK-0260).
+                                    if root.narrow-layout: HorizontalLayout {
+                                        alignment: end;
+                                        ActionButton {
+                                            kind: 1;
+                                            icon: @image-url("icons/download.svg");
+                                            text: "Sitzung exportieren";
+                                            enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-destination != "";
+                                            clicked => { root.export-session-selected-index = si + 1; root.export-session(); }
+                                        }
+                                    }
+                                    for original[oi] in root.export-originals: HorizontalLayout {
+                                        visible: original.recording-key == session.recording-key;
+                                        height: original.recording-key == session.recording-key ? self.preferred-height : 0px;
+                                        spacing: 8px;
+                                        padding-left: 26px;
+                                        Text { text: original.label; color: Theme.muted; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                                        IconButton {
+                                            icon: @image-url("icons/download.svg");
+                                            label: "Teilnehmer exportieren";
+                                            enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-destination != "";
+                                            clicked => { root.export-selected-index = oi + 1; root.export-recording(); }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.export-running: ActionButton { has-icon: false; text: root.export-cancelling ? "Abbruch wird abgewartet …" : "Export abbrechen"; enabled: !root.export-cancelling; clicked => { root.cancel-export(); } }
+                            if root.export-status != "": Paragraph { text: root.export-status; font-size: 13px; }
+                            if root.export-error != "": Paragraph { text: root.export-error; color: Tone.danger; font-size: 13px; }
+                            if root.archive-catalog != "": Details { label: "Alle Bestände und Belege"; text: "Metadatenübersicht, keine erneute Vollprüfung:\n" + root.archive-catalog; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Button { text: "Bestandsliste aktualisieren"; min-height: 44px; horizontal-stretch: 1; enabled: root.archive-available && !root.source-choice-locked && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.refresh-archive(); } }
+                                if !root.is-host && root.in-room: Button { text: "Übertragung erneut prüfen"; min-height: 44px; horizontal-stretch: 1; enabled: root.archive-available && root.connected && !root.action-busy; clicked => { root.sync-archive(); } }
+                            }
+                        
+                                    }
+                                    if root.library-section == 1: Card { title: "Exportieren"; has-icon: true; icon: @image-url("icons/download.svg");
+                            if root.document-export-supported || root.private-storage-only: Button { text: "App-Exportordner verwenden"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.export-running && !root.document-export-active; clicked => { root.use-private-export(); } }
+                            if root.connected: Paragraph { text: "Export und Übernahme sind nach dem Trennen verfügbar."; color: Tone.warning; }
+                            Text { text: "Teilnehmerbestand"; font-weight: 700; }
+                            ComboBox { min-width: 0px; min-height: 44px; model: root.export-labels; current-index <=> root.export-selected-index; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active; }
+                            if root.export-selected-index > 0: Hint { text: root.export-originals[root.export-selected-index - 1].label + "\nAufnahme: " + root.export-originals[root.export-selected-index - 1].recording-key + "\nTeilnehmer: " + root.export-originals[root.export-selected-index - 1].participant-key; }
+                            Text { text: "Zielordner"; font-weight: 700; }
+                            GridLayout {
+                                spacing: 8px;
+                                LineEdit { row: 0; col: 0; text <=> root.export-destination; read-only: root.folder-picker-supported || root.private-storage-only; placeholder-text: "Vorhandener Ziel- oder Web-Archivordner"; accessible-label: "Zielordner"; min-width: 0px; min-height: 44px; horizontal-stretch: 1; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active; }
+                                if root.folder-picker-supported: Button { row: root.narrow-layout ? 1 : 0; col: root.narrow-layout ? 0 : 1; text: "Zielordner wählen …"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active; clicked => { root.browse-export(); } }
+                            }
+                            Button { text: "Aufnahmebestand mit Metadaten exportieren"; primary: true; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-destination != ""; clicked => { root.export-recording(); } }
+                            Details { label: "Hinweise: Aufnahmeexport"; text: "Genau einen Teilnehmerbestand auswählen. Der Aufnahmeexport bündelt Audio, Video/Bildschirm und bekannte Originalmetadaten. Beschädigte Rohmetadaten bleiben als gekennzeichneter Fehlernachweis erhalten. Die Sitzungszugehörigkeit ist nicht bestätigt; dies ist kein Export aller Teilnehmer. Originale bleiben erhalten. Audio wird als F32-WAV exportiert, Video/Bildschirm ohne Neukodierung als MP4 mit Zeitmetadaten. Lücken bleiben getrennt. Video: zunächst flache AVC-MP4s ohne Bildumsortierung. Andere Videoformate werden ausdrücklich abgewiesen."; }
+                            if root.export-selected-index > 0 && root.export-originals[root.export-selected-index - 1].web-path != "": Hint { text: "Webarchiv im Ziel: " + root.export-originals[root.export-selected-index - 1].web-path + "\nOrdnerdatum in UTC. Beim Web-Export bleibt eine zusätzliche native Zwischenkopie im Ziel erhalten."; }
+                            Button { text: "Für den Webclient exportieren"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-originals[root.export-selected-index - 1].web-path != "" && root.export-destination != ""; clicked => { root.export-web-archive(); } }
+                            Text { text: "Sitzung"; font-weight: 700; }
+                            ComboBox { min-width: 0px; min-height: 44px; model: root.export-session-labels; current-index <=> root.export-session-selected-index; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active; }
+                            if root.export-session-selected-index > 0: Hint { text: root.export-sessions[root.export-session-selected-index - 1].label + "\nAufnahme: " + root.export-sessions[root.export-session-selected-index - 1].recording-key; }
+                            Button { text: "Sitzung mit Roster und Teilnehmern exportieren"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-session-selected-index > 0 && root.export-destination != ""; clicked => { root.export-session(); } }
+                            Details { label: "Hinweise: Sitzungsexport"; text: "Erwartete Teilnehmer aus dem gespeicherten Sitzungsroster zusammenfassen. Fehlende, leere und unvollständige Bestände werden ausgewiesen, zusätzliche IDs nicht exportiert. Das Roster kann auch ohne Medien exportiert werden. Keine gemeinsame Schnitt-Timeline oder Originalfreigabe."; }
+                            if root.export-running: Button { text: root.export-cancelling ? "Abbruch wird abgewartet …" : "Vorgang abbrechen"; min-height: 44px; enabled: !root.export-cancelling; clicked => { root.cancel-export(); } }
+                            if root.export-status != "": Paragraph { text: root.export-status; }
+                            if root.export-detail != "": Hint { text: root.export-detail; }
+                            if root.export-output-directory != "": Hint { text: root.export-output-directory; }
+                            if root.export-error != "": Paragraph { text: root.export-error; color: Tone.danger; }
+                            more := Details { label: "Weitere Aktionen"; }
+                            if more.open: VerticalLayout {
+                                spacing: 8px;
+                                Button { text: "Audioexport starten"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-destination != ""; clicked => { root.export-audio(); } }
+                                Button { text: "Video-/Bildschirmexport starten"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-destination != ""; clicked => { root.export-video(); } }
+                                Hint { text: "Die separaten Audio-/Videoaktionen enthalten keine Zusatzdaten."; }
+                                Button { text: "Originale in zweites Archiv übernehmen"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-destination != ""; clicked => { root.import-originals(); } }
+                                Hint { text: "Originalübernahme: Der gewählte Aufnahmeordner ist die Quelle. Vollständige Rohoriginale des ausgewählten Bestands mit denselben IDs in ein zweites Archiv kopieren. Teilbestände und reine Webexporte werden auf diesem Weg nicht übernommen. Die Quelle bleibt erhalten."; }
+                                Button { text: "Bestätigten Teilbestand übernehmen"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-destination != ""; clicked => { root.import-partial-originals(); } }
+                                Hint { text: "Teilübernahme: Nur bestätigte Rohsegmente und gültige bekannte Metadaten eines Teilbestands übernehmen. Kein Aufnahmeabschluss wird kopiert. Unbestätigte Reste bleiben in der Quelle; Quelle und Ziel werden als Teilbestände ausgewiesen."; }
+                                Button { text: "Gesicherte Segmente wiederherstellen"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0; clicked => { root.repair-originals(); } }
+                                Hint { text: "Unterbrochener Bestand: Bereits vollständig geschriebene Segmente prüfen und deren Belege wiederherstellen. Unfertige oder widersprüchliche Dateien bleiben erhalten. Dies ergänzt keinen fehlenden Aufnahmeabschluss."; }
+                                Button { text: "Web-Export mit Originalen abgleichen"; min-height: 44px; enabled: root.export-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.export-selected-index > 0 && root.export-originals[root.export-selected-index - 1].web-path != "" && root.export-destination != ""; clicked => { root.check-web-originals(); } }
+                                Hint { text: "Vorhandenen Web-Export am angezeigten Pfad im gewählten Zielordner mit diesem Originalbestand abgleichen. Originale und Web-Dateien bleiben erhalten."; }
+                            }
+                            // Running work stays visible even with the actions folded.
+                            if root.repair-running: Button { text: root.repair-cancelling ? "Abbruch wird abgewartet …" : "Wiederherstellung abbrechen"; min-height: 44px; enabled: !root.repair-cancelling; clicked => { root.cancel-original-repair(); } }
+                            if root.repair-status != "": Paragraph { text: root.repair-status; }
+                            if root.repair-detail != "": Hint { text: root.repair-detail; }
+                            if root.repair-error != "": Paragraph { text: root.repair-error; color: Tone.danger; }
+                            if root.web-original-running: Button { text: root.web-original-cancelling ? "Abbruch wird abgewartet …" : "Originalabgleich abbrechen"; min-height: 44px; enabled: !root.web-original-cancelling; clicked => { root.cancel-web-original-check(); } }
+                            if root.web-original-status != "": Paragraph { text: root.web-original-status; }
+                            if root.web-original-detail != "": Hint { text: root.web-original-detail; }
+                            if root.web-original-error != "": Paragraph { text: root.web-original-error; color: Tone.danger; }
+                        
+                                    }
+                                    if root.library-section == 2: Card { title: "Web-Archivdateien prüfen"; has-icon: true; icon: @image-url("icons/check.svg");
+                            Hint { text: "Nach dem Trennen einen Archivbeleg auswählen: Inventarfingerprint und gelistete Dateigrößen/Hashes prüfen. Medienabdeckung und Originalfreigabe bleiben offen."; }
+                            ComboBox { model: root.web-check-labels; current-index <=> root.web-check-selected-index; min-width: 0px; min-height: 44px; enabled: root.web-check-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active; }
+                            if root.web-check-selected-index > 0: Hint { text: root.web-check-rows[root.web-check-selected-index - 1].label + "\n" + root.web-check-rows[root.web-check-selected-index - 1].room-key + "/" + root.web-check-rows[root.web-check-selected-index - 1].take-key + "/metadata/" + root.web-check-rows[root.web-check-selected-index - 1].catalog-key; }
+                            Button { text: "Gelistete Archivdateien prüfen"; min-height: 44px; enabled: root.web-check-enabled && !root.action-busy && !root.folder-picker-open && !root.document-export-active && root.web-check-selected-index > 0; clicked => { root.check-web-archive(); } }
+                            if root.web-check-running: Button { text: root.web-check-cancelling ? "Abbruch wird abgewartet …" : "Dateiprüfung abbrechen"; min-height: 44px; enabled: !root.web-check-cancelling; clicked => { root.cancel-web-check(); } }
+                            if root.web-check-status != "": Paragraph { text: root.web-check-status; }
+                            if root.web-check-detail != "": Hint { text: root.web-check-detail; }
+                            if root.web-check-error != "": Paragraph { text: root.web-check-error; color: Tone.danger; }
+                        
+                                    }
+                                    if root.library-section == 3 && root.ios-document-copy-supported: Card { title: "Exportdatei mit Dokument-App sichern"; has-icon: true; icon: @image-url("icons/folder-open.svg");
+                            Hint { text: "Zuerst einen fertigen Export im App-Exportordner erstellen. Eine Datei auswählen und als Kopie speichern. Weitere Dateien einzeln sichern; Originale und App-Export bleiben erhalten."; }
+                            Button { text: "Fertige Exportdateien anzeigen"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.export-running && !root.folder-picker-open && !root.document-export-active && root.export-output-directory != ""; clicked => { root.refresh-export-documents(); } }
+                            ComboBox { model: root.document-file-labels; current-index <=> root.document-file-index; min-width: 0px; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.document-export-active; }
+                            Button { text: "Dateikopie speichern unter …"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.export-running && !root.folder-picker-open && !root.document-export-active && root.document-file-index > 0; clicked => { root.save-export-document(); } }
+                            if root.document-export-active: Button { text: "Dokumentvorgang abbrechen"; min-height: 44px; clicked => { root.cancel-export-document(); } }
+                            Paragraph { text: root.document-export-status; }
+                        
+                                    }
+                                    if root.library-section == 3 && root.document-export-supported: Card { title: "Export mit Dokument-App sichern"; has-icon: true; icon: @image-url("icons/folder-open.svg");
+                            Hint { text: "Zuerst einen fertigen Medienexport im App-Exportordner erstellen, dann als ZIP speichern. Aufnahmeordner und Aufnahmen bleiben erhalten. Ein anderes Ziel über Speichern unter wählen."; }
+                            Button { text: "ZIP speichern unter …"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.export-running && !root.document-export-active && (root.export-output-directory != "" || root.document-export-has-source); clicked => { root.save-export-document(); } }
+                            Button { text: "Dokument prüfen / fortsetzen"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.document-export-active && root.document-export-has-document; clicked => { root.resume-export-document(); } }
+                            if root.document-export-active: Button { text: "Dokumentvorgang abbrechen"; min-height: 44px; clicked => { root.cancel-export-document(); } }
+                            if root.document-export-has-document: Button { text: "Dokumentzugriff freigeben"; min-height: 44px; enabled: !root.connected && !root.action-busy && !root.document-export-active; clicked => { root.forget-export-document(); } }
+                            Paragraph { text: root.document-export-status; }
+                            if root.document-export-progress != "": Hint { text: root.document-export-progress; }
+                        
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.application-closing: TouchArea { }
+        invite := PopupWindow {
+            x: parent.width - 384px;
+            y: 52px;
+            width: 372px;
+            close-policy: PopupClosePolicy.close-on-click-outside;
+            Rectangle {
+                background: Theme.surface;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #00000080;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    Paragraph { text: "Teilnehmer einladen"; font-weight: 700; }
+                    invite-field := LineEdit { text: root.invite-link; read-only: true; min-width: 0px; }
+                    ActionButton {
+                        kind: 1;
+                        icon: root.invite-copied ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
+                        text: root.invite-copied ? "Kopiert" : "Link kopieren";
+                        clicked => {
+                            invite-field.select-all();
+                            invite-field.copy();
+                            root.invite-copied = true;
+                        }
+                    }
+                    Hint { text: "Nur an gewünschte Teilnehmer weitergeben."; }
+                }
+            }
+        }
+        }
+    }
+
+    // Screen share steps (see screen-step); idle when nothing is pending.
+    Timer {
+        interval: 300ms;
+        running: root.screen-auto || root.screen-ending;
+        triggered => { root.screen-step(); }
+    }
+
+    // Default devices in the lobby (see auto-pick); idle once both are chosen.
+    Timer {
+        interval: 500ms;
+        running: !root.in-room && (!root.camera-auto-done || !root.microphone-auto-done);
+        triggered => { root.auto-pick(); }
+    }
+
+    Timer {
+        interval: 100ms;
+        running: root.refocus-pending;
+        triggered => {
+            root.refocus-pending = false;
+            root.keep-back-focus();
+        }
+    }
+
+    // Studio shortcuts (desktop): M microphone, V camera, 1 grid, 2 focus.
+    // Text fields keep their keys. Enabled in the whole room so a menu that
+    // restores focus here keeps Android back handled (TASK-0261).
+    studio-keys := FocusScope {
+        enabled: root.in-room && !root.application-closing;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        property <bool> back-pending;
+        key-pressed(event) => {
+            if event.text == Key.Back && (self.back-pending || root.handle-back()) {
+                self.back-pending = true;
+                return accept;
+            }
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if (event.text == "m" || event.text == "M") && root.audio-allowed {
+                root.toggle-audio();
+                return accept;
+            }
+            if (event.text == "v" || event.text == "V") && root.live-allowed {
+                root.toggle-live();
+                return accept;
+            }
+            if event.text == "1" {
+                root.stage-mode = 0;
+                return accept;
+            }
+            if event.text == "2" {
+                root.stage-mode = 1;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if self.back-pending && event.text == Key.Back {
+                self.back-pending = false;
+                return accept;
+            }
+            reject
+        }
+    }
+
+    about-focus := FocusScope {
+        enabled: root.inline-about && !root.application-closing;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        property <bool> back-pending;
+        capture-key-pressed(event) => {
+            if root.inline-about && (root.about-visible || self.back-pending) && event.text == Key.Back {
+                self.back-pending = true;
+                root.about-visible = false;
+                return accept;
+            }
+            reject
+        }
+        capture-key-released(event) => {
+            if self.back-pending && event.text == Key.Back {
+                self.back-pending = false;
+                self.clear-focus();
+                return accept;
+            }
+            reject
+        }
+        x: root.safe-area-insets.left;
+        y: root.safe-area-insets.top;
+        width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+        height: root.height - root.safe-area-insets.top - root.safe-area-insets.bottom;
+        Rectangle {
+            visible: root.inline-about && root.about-visible;
+            background: root.background;
+            ScrollView {
+                mouse-drag-pan-enabled: true;
+                content-width: self.visible-width;
+                VerticalBox {
+                    width: parent.visible-width;
+                    min-width: 0px;
+                    padding: 20px;
+                    Text { text: "LocalTake · native Entwicklungsvorschau"; wrap: word-wrap; font-weight: 700; }
+                    Text { text: "Rust und Slint. Gemeinsamer Raum-/Identitätskern; Medienadapter und vollständige Plattformparität in Arbeit."; wrap: word-wrap; }
+                    AboutSlint { }
+                    Button { text: "Zurück"; clicked => { root.about-visible = false; } }
+                }
+            }
+        }
+    }
+}
+
+export component AboutWindow inherits Window {
+    title: "Über LocalTake";
+    preferred-width: 440px;
+    preferred-height: 300px;
+    VerticalBox {
+        padding: 20px;
+        Text { text: "LocalTake · native Entwicklungsvorschau"; wrap: word-wrap; font-weight: 700; }
+        Text { text: "Rust und Slint. Gemeinsamer Raum-/Identitätskern; Medienadapter und vollständige Plattformparität in Arbeit."; wrap: word-wrap; }
+        AboutSlint { }
+    }
+}
+
+export component ErrorWindow inherits Window {
+    title: "LocalTake · Profil nicht geöffnet";
+    preferred-width: 480px;
+    preferred-height: 180px;
+    in property <string> message;
+    ScrollView {
+        x: root.safe-area-insets.left;
+        y: root.safe-area-insets.top;
+        width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+        height: root.height - root.safe-area-insets.top - root.safe-area-insets.bottom;
+        mouse-drag-pan-enabled: true;
+        content-width: self.visible-width;
+        VerticalBox { width: parent.visible-width; min-width: 0px; padding: 20px; Text { text: root.message; wrap: word-wrap; } }
+    }
+}

@@ -6,9 +6,17 @@ import {
   type ServerMessage,
 } from "../../../../packages/protocol/src/index.js";
 import { SessionClock } from "../core/clock.js";
-import { rememberRoom } from "./session-link.js";
+import { persistRoomAccess } from "./room-access.js";
+import type { SavedRoom } from "./session-link.js";
 
 export class RoomClient extends EventTarget {
+  constructor(
+    private readonly persistAccess: (
+      room: SavedRoom,
+    ) => Promise<void> = persistRoomAccess,
+  ) {
+    super();
+  }
   readonly clock = new SessionClock();
   state: RoomState | null = null;
   connected = false;
@@ -19,6 +27,10 @@ export class RoomClient extends EventTarget {
   private closed = true;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private clockTimer?: ReturnType<typeof setInterval>;
+  private connectTimer?: ReturnType<typeof setTimeout>;
+  private lastReplyAt = 0;
+  private releaseIdentity: (() => Promise<void>) | null = null;
+  private identityReleased: Promise<void> = Promise.resolve();
   private name = "";
   private requestRevision = 0;
   private lastMessageAt: string | null = null;
@@ -57,7 +69,7 @@ export class RoomClient extends EventTarget {
       revision,
     );
     this.checkRequest(revision);
-    this.join(credentials, name);
+    await this.join(credentials, name);
     return credentials;
   }
   async accept(inviteToken: string, name: string, expectedRoomId?: string) {
@@ -73,12 +85,17 @@ export class RoomClient extends EventTarget {
     this.checkRequest(revision);
     if (expectedRoomId && credentials.roomId !== expectedRoomId)
       throw new Error("Die Einladung gehört nicht zum Raum in diesem Link.");
-    this.join(credentials, name);
+    await this.join(credentials, name);
     return credentials;
   }
   private checkRequest(revision: number) {
     if (revision !== this.requestRevision)
       throw new DOMException("Raumwechsel wurde ersetzt.", "AbortError");
+  }
+  cancelPendingJoin() {
+    // A new navigation can need an asynchronous storage read before it joins.
+    // Cancel obsolete requests immediately while retaining an existing socket.
+    this.requestRevision++;
   }
   private async request(
     url: string,
@@ -108,14 +125,69 @@ export class RoomClient extends EventTarget {
       this.checkRequest(revision);
     }
   }
-  join(credentials: Credentials, name: string) {
+  async join(credentials: Credentials, name: string) {
     this.leave();
+    const revision = this.requestRevision;
+    await this.identityReleased;
+    this.checkRequest(revision);
+    // A reconnect retains this lease; a reload/crash releases it. A second tab
+    // must not replace the only socket able to stop an active local recorder.
+    let ownRelease: (() => Promise<void>) | null = null;
+    if (typeof navigator !== "undefined" && navigator.locks) {
+      const release = await new Promise<() => Promise<void>>(
+        (resolve, reject) => {
+          const request = navigator.locks.request(
+            `localtake-room-${credentials.roomId}-${credentials.participantId}`,
+            { ifAvailable: true },
+            (lock) => {
+              if (!lock) {
+                reject(
+                  new Error(
+                    "Dieser Raum ist mit deiner Identität bereits in einem anderen Tab geöffnet. Diesen Tab dort schließen und hier erneut öffnen. Gesicherte Originale bleiben erhalten.",
+                  ),
+                );
+                return;
+              }
+              return new Promise<void>((unlock) =>
+                resolve(async () => {
+                  unlock();
+                  await request;
+                }),
+              );
+            },
+          );
+          void request.catch(reject);
+        },
+      );
+      if (revision !== this.requestRevision) {
+        await release();
+        this.checkRequest(revision);
+      }
+      this.releaseIdentity = release;
+      ownRelease = release;
+    }
+    try {
+      // Do not connect under a new identity unless it has been persisted.
+      await this.persistAccess({ credentials, name });
+      this.checkRequest(revision);
+    } catch (error) {
+      // A superseded write must never release a newer join's identity lease.
+      if (this.releaseIdentity === ownRelease) {
+        this.identityReleased = ownRelease?.() ?? this.identityReleased;
+        this.releaseIdentity = null;
+        await this.identityReleased;
+      } else await ownRelease?.();
+      this.checkRequest(revision);
+      throw new Error(
+        "Raumidentität konnte nicht gespeichert werden. Browserspeicher prüfen; der bestehende Zugang wird nicht ersetzt.",
+        { cause: error },
+      );
+    }
     this.credentials = credentials;
     this.telemetryEnabled = credentials.telemetry?.enabled ?? false;
     this.name = name;
     this.closed = false;
     this.retry = 0;
-    rememberRoom({ credentials, name });
     this.connect();
   }
   private connect() {
@@ -125,6 +197,10 @@ export class RoomClient extends EventTarget {
     const socket = new WebSocket(url);
     const credentials = this.credentials;
     this.socket = socket;
+    this.lastReplyAt = performance.now();
+    this.connectTimer = setTimeout(() => {
+      if (this.socket === socket && !this.connected) this.reconnect();
+    }, 15_000);
     this.diagnostic("socket.connecting", { url: url.origin + url.pathname });
     socket.onopen = () => {
       if (this.socket !== socket) return;
@@ -146,7 +222,9 @@ export class RoomClient extends EventTarget {
         return;
       }
       this.lastMessageAt = new Date().toISOString();
+      this.lastReplyAt = performance.now();
       if (message.type === "welcome") {
+        clearTimeout(this.connectTimer);
         this.lastWelcomeAt = this.lastMessageAt;
         this.telemetryEnabled = message.telemetry?.enabled ?? false;
         this.diagnostic("authenticated", {
@@ -185,6 +263,7 @@ export class RoomClient extends EventTarget {
       this.lastClose = { at: new Date().toISOString(), code, reason, wasClean };
       this.diagnostic("socket.closed", this.lastClose);
       this.connected = false;
+      clearTimeout(this.connectTimer);
       clearInterval(this.clockTimer);
       this.notify();
       if (code === 1008 || code === 4001) {
@@ -212,7 +291,34 @@ export class RoomClient extends EventTarget {
     };
   }
   private probe() {
+    if (performance.now() - this.lastReplyAt >= 20_000) {
+      this.reconnect();
+      return;
+    }
     this.send({ type: "clock.probe", t1: performance.now() });
+  }
+  // Online/foreground can precede WebSocket's detection of a dead transport.
+  resume() {
+    if (this.closed || !this.credentials) return;
+    if (
+      !this.socket ||
+      this.socket.readyState > WebSocket.OPEN ||
+      performance.now() - this.lastReplyAt >= 20_000
+    )
+      this.reconnect();
+    else if (this.connected) this.probe();
+  }
+  private reconnect() {
+    if (this.closed || !this.credentials) return;
+    clearTimeout(this.reconnectTimer);
+    clearTimeout(this.connectTimer);
+    clearInterval(this.clockTimer);
+    const previous = this.socket;
+    this.socket = null;
+    this.connected = false;
+    previous?.close();
+    this.notify();
+    this.connect();
   }
   send(message: ClientMessage): boolean {
     if (this.socket?.readyState !== WebSocket.OPEN) {
@@ -229,6 +335,7 @@ export class RoomClient extends EventTarget {
     this.closed = true;
     clearTimeout(this.reconnectTimer);
     clearInterval(this.clockTimer);
+    clearTimeout(this.connectTimer);
     const socket = this.socket;
     this.socket = null;
     socket?.close();
@@ -236,6 +343,9 @@ export class RoomClient extends EventTarget {
     this.state = null;
     this.credentials = null;
     this.telemetryEnabled = false;
+    this.identityReleased = this.releaseIdentity?.() ?? this.identityReleased;
+    this.releaseIdentity = null;
+    void this.identityReleased.catch(() => undefined);
     this.notify();
   }
 }

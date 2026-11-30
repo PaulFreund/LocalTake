@@ -5,7 +5,6 @@ import {
   writeJson,
 } from "../apps/client/src/storage/store.js";
 import {
-  LOCAL_RETENTION_MS,
   safeFolderName,
   sessionStamp,
 } from "../apps/client/src/storage/layout.js";
@@ -14,6 +13,7 @@ import type { RecordingMeta } from "../packages/protocol/src/index.js";
 
 afterEach(() => vi.unstubAllGlobals());
 const now = Date.parse("2026-10-09T10:00:00Z");
+const WEEK_MS = 7 * 24 * 60 * 60_000;
 function meta(age = 0): RecordingMeta {
   return {
     formatVersion: 1,
@@ -32,10 +32,28 @@ function fixture() {
   return { root, handle, store: new LocalStore(handle) };
 }
 describe("output lifecycle", () => {
-  it("deletes stale local data exactly at seven days and leaves cutter folders and unknown files alone", async () => {
+  it.each(["NotFoundError", "NotAllowedError", "NotReadableError"])(
+    "handles concurrent temporary-check disappearance separately from %s failures",
+    async (name) => {
+      const f = fixture(),
+        check = { ...meta(), purpose: "check" as const };
+      const temp = new LocalStore(f.handle, "temp");
+      await temp.initialize(check);
+      const tempRoot = await f.root.getDirectoryHandle("temp"),
+        take = await tempRoot.getDirectoryHandle(check.recordingId);
+      take.values = async function* () {
+        throw new DOMException("Concurrent check cleanup", name);
+      };
+      if (name === "NotFoundError")
+        await expect(f.store.housekeeping()).resolves.toBe(false);
+      else await expect(f.store.housekeeping()).rejects.toMatchObject({ name });
+      expect(tempRoot.entries.has(check.recordingId)).toBe(true);
+    },
+  );
+  it("preserves unconfirmed originals at seven days and after a year, together with unknown files and cutter folders", async () => {
     const f = fixture();
-    const expired = meta(LOCAL_RETENTION_MS),
-      recent = meta(LOCAL_RETENTION_MS - 1);
+    const expired = meta(WEEK_MS),
+      recent = meta(365 * 24 * 60 * 60_000);
     await f.store.initialize(expired);
     await f.store.initialize(recent);
     const local = await f.root.getDirectoryHandle("local");
@@ -51,10 +69,10 @@ describe("output lifecycle", () => {
       { create: true },
     );
     await take.getFileHandle("video.mp4", { create: true });
-    await f.store.housekeeping(now);
-    await expect(
-      f.store.participant(expired.recordingId, expired.participantId),
-    ).rejects.toMatchObject({ name: "NotFoundError" });
+    await f.store.housekeeping();
+    expect(
+      await f.store.participant(expired.recordingId, expired.participantId),
+    ).toBeTruthy();
     expect(
       await f.store.participant(recent.recordingId, recent.participantId),
     ).toBeTruthy();
@@ -71,7 +89,7 @@ describe("output lifecycle", () => {
     expect(
       await temp.participant(check.recordingId, check.participantId),
     ).toBeTruthy();
-    await f.store.housekeeping(now);
+    await f.store.housekeeping();
     expect(
       await Array.fromAsync((await f.root.getDirectoryHandle("temp")).values()),
     ).toEqual([]);
@@ -104,14 +122,14 @@ describe("output lifecycle", () => {
       },
     });
     const f = fixture(),
-      old = meta(LOCAL_RETENTION_MS + 1),
+      old = meta(WEEK_MS + 1),
       check = { ...meta(), purpose: "check" as const };
     const temp = new LocalStore(f.handle, "temp");
     await f.store.initialize(old);
     await temp.initialize(check);
     const releaseOld = await holdOriginals(old),
       releaseCheck = await holdOriginals(check);
-    await f.store.housekeeping(now);
+    await f.store.housekeeping();
     expect(
       await f.store.participant(old.recordingId, old.participantId),
     ).toBeTruthy();
@@ -121,10 +139,10 @@ describe("output lifecycle", () => {
     releaseOld();
     releaseCheck();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    await f.store.housekeeping(now);
-    await expect(
-      f.store.participant(old.recordingId, old.participantId),
-    ).rejects.toMatchObject({ name: "NotFoundError" });
+    await f.store.housekeeping();
+    expect(
+      await f.store.participant(old.recordingId, old.participantId),
+    ).toBeTruthy();
     await expect(
       temp.participant(check.recordingId, check.participantId),
     ).rejects.toMatchObject({ name: "NotFoundError" });
@@ -140,7 +158,7 @@ describe("output lifecycle", () => {
     await writeJson(original, "completion.json", { preserved: true });
     f.root.entries.set("localtake", f.root.entries.get("local")!);
     f.root.entries.delete("local");
-    await f.store.housekeeping(now);
+    await f.store.housekeeping();
     expect([...f.root.entries.keys()]).toEqual(["local"]);
     const migrated = await f.store.participant(
       recording.recordingId,
@@ -169,7 +187,7 @@ describe("output lifecycle", () => {
       "completion.json",
       { other: true },
     );
-    await expect(f.store.housekeeping(now)).rejects.toThrow("Dateikonflikt");
+    await expect(f.store.housekeeping()).rejects.toThrow("Dateikonflikt");
     expect(
       await (
         await (await original.getFileHandle("completion.json")).getFile()

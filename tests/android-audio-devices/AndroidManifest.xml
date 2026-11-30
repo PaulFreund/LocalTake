@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.localtake.devicesprobe">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <application android:label="LocalTake audio inventory probe" android:debuggable="true"
+        android:testOnly="true" android:allowBackup="false">
+        <activity android:name="org.localtake.studio.InventoryProbe" android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

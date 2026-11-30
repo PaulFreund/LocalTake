@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useMediaQuery } from "@vueuse/core";
-import { Users, X } from "@lucide/vue";
+import { Settings, Users, X } from "@lucide/vue";
 import { Button } from "@/ui/components/button";
 import {
   Sheet,
@@ -14,17 +14,15 @@ import {
   Sidebar,
   SidebarInset,
   SidebarProvider,
-  SidebarTrigger,
 } from "@/ui/components/sidebar";
 import StatusBadge from "@/ui/patterns/StatusBadge.vue";
 import InviteButton from "./InviteButton.vue";
-import DiagnosticsPanel from "./DiagnosticsPanel.vue";
 import LibraryView from "./LibraryView.vue";
+import LobbyView from "./LobbyView.vue";
 import RoomPanel from "./RoomPanel.vue";
 import SetupPanel from "./SetupPanel.vue";
 import StorageGate from "./StorageGate.vue";
 import StudioView from "./StudioView.vue";
-import ThemeMenu from "./ThemeMenu.vue";
 import UploadStatus from "./UploadStatus.vue";
 import { studio } from "./state";
 
@@ -49,6 +47,10 @@ const wide = useMediaQuery("(min-width: 1280px)");
 const roomOpen = ref(false);
 watch(wide, (value) => value && (roomOpen.value = false));
 const inRoom = computed(() => !!studio.value.room.credentials);
+// In the room the stage gets the full width; settings open on demand.
+// Lobby and studio show what is needed; settings open on demand.
+watch(inRoom, () => (sidebarOpen.value = false), { immediate: true });
+const openSettings = () => (sidebarOpen.value = true);
 // Chat arriving while the room panel is out of view marks the panel button.
 const seen = ref(0);
 watch(
@@ -81,17 +83,16 @@ const tabClass =
     v-model:open="sidebarOpen"
     :style="{ '--sidebar-width': '20rem' }"
   >
-    <Sidebar id="setup" aria-label="Einrichtung">
+    <Sidebar id="setup" aria-label="Einstellungen">
       <SetupPanel :locked="locked" />
     </Sidebar>
     <SidebarInset class="h-svh min-w-0 overflow-hidden">
       <header
-        class="flex h-12 shrink-0 items-center gap-2 border-b bg-background px-3 md:px-4"
+        class="flex h-[calc(3rem+env(safe-area-inset-top))] shrink-0 items-center gap-2 border-b bg-background pt-[env(safe-area-inset-top)] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] md:pr-4 md:pl-4"
       >
-        <SidebarTrigger class="size-8" aria-controls="setup" />
         <span
           v-if="!sidebarOpen || mobile"
-          class="text-sm font-semibold tracking-tight max-sm:hidden"
+          class="px-1 text-sm font-semibold tracking-tight max-sm:hidden"
           >LocalTake</span
         >
         <nav role="tablist" class="flex h-full items-stretch">
@@ -126,6 +127,16 @@ const tabClass =
         />
         <InviteButton v-if="studio.isHost" />
         <Button
+          variant="ghost"
+          size="sm"
+          aria-controls="setup"
+          :aria-expanded="sidebarOpen"
+          @click="sidebarOpen = !sidebarOpen"
+          ><Settings aria-hidden="true" /><span class="max-sm:hidden"
+            >Einstellungen</span
+          ></Button
+        >
+        <Button
           v-if="inRoom && !wide"
           variant="ghost"
           size="icon-sm"
@@ -140,8 +151,6 @@ const tabClass =
             aria-label="Neue Nachrichten"
           />
         </Button>
-        <ThemeMenu />
-        <DiagnosticsPanel />
       </header>
       <UploadStatus />
       <p
@@ -186,7 +195,14 @@ const tabClass =
       <div class="flex min-h-0 flex-1">
         <div class="flex min-w-0 flex-1 flex-col overflow-y-auto">
           <!-- Stays mounted: remote audio plays through the studio's video elements. -->
-          <StudioView v-show="tab === 'studio'" />
+          <LobbyView
+            v-if="tab === 'studio' && !inRoom"
+            @settings="openSettings"
+          />
+          <StudioView
+            v-show="tab === 'studio' && inRoom"
+            @settings="openSettings"
+          />
           <LibraryView v-if="tab === 'library'" :locked="locked" />
         </div>
         <aside

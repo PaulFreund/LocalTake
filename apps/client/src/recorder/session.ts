@@ -23,6 +23,9 @@ import {
 
 const FINALIZE_IDLE_MS = 30_000;
 const FINALIZE_MAX_MS = 120_000;
+const FINALIZE_METADATA_MS = 30_000;
+const CAPTURE_IDLE_MS = 8_000;
+const CAPTURE_REPLY_MS = 2_000;
 
 type Runner = {
   sourceId: string;
@@ -50,6 +53,8 @@ export class RecordingSession extends EventTarget {
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private startedAtMs = performance.now();
   private lastClockAt = 0;
+  private clockWriting = false;
+  private readonly clockTracks: TrackMeta[] = [];
   private reportedErrors = new Set<string>();
   private metadataJobs = new Set<Promise<unknown>>();
   get elapsedSeconds() {
@@ -171,11 +176,22 @@ export class RecordingSession extends EventTarget {
       this.runners.forEach((r) => r.activate());
       this.statusTimer = setInterval(() => {
         this.publish();
-        if (performance.now() - this.lastClockAt >= 10_000) {
+        if (
+          !this.clockWriting &&
+          performance.now() - this.lastClockAt >= 10_000
+        ) {
           this.lastClockAt = performance.now();
+          this.clockWriting = true;
           void this.writeMetadata(
-            this.store.clock(this.meta, this.clock.snapshot()),
-          );
+            this.store.observeClock(
+              this.meta,
+              this.clockTracks.filter((t) => this.mediaStarts.has(t.trackId)),
+              this.clock.snapshot(),
+              performance.now(),
+            ),
+          ).finally(() => {
+            this.clockWriting = false;
+          });
         }
       }, 500);
       this.publish();
@@ -232,6 +248,7 @@ export class RecordingSession extends EventTarget {
       processor: MediaStreamTrackProcessor | undefined;
     let resolveFinished: (status: SourceStatus) => void;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let captureTimeout: ReturnType<typeof setTimeout> | undefined;
     let maximumTimeout: ReturnType<typeof setTimeout> | undefined;
     let readyTimeout: ReturnType<typeof setTimeout> | undefined;
     let resolveReady: () => void;
@@ -258,13 +275,21 @@ export class RecordingSession extends EventTarget {
     };
     let done = false,
       stopRequested = false,
+      cleaned = false,
+      activated = false,
+      mediaStarted = false,
+      healthRequest = 0,
+      awaitingHealth: number | undefined,
       forcedError: string | undefined;
     const clearDeadline = () => {
       clearTimeout(timeout);
       clearTimeout(maximumTimeout);
     };
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearDeadline();
+      clearTimeout(captureTimeout);
       clearTimeout(readyTimeout);
       const metrics = this.performance.get(source.id);
       if (
@@ -278,6 +303,7 @@ export class RecordingSession extends EventTarget {
       input?.disconnect();
       node?.disconnect();
       silent?.disconnect();
+      node?.port.postMessage({ type: "dispose" });
       node?.port.close();
       channel?.port1.close();
       channel?.port2.close();
@@ -297,6 +323,12 @@ export class RecordingSession extends EventTarget {
         status.segments > (previous?.segments || 0)
       )
         progress();
+      const advancing =
+        status.capturedSeconds > (previous?.capturedSeconds || 0) ||
+        status.savedSeconds > (previous?.savedSeconds || 0) ||
+        status.bytes > (previous?.bytes || 0) ||
+        status.segments > (previous?.segments || 0);
+      if (advancing) mediaProgress();
       if (index < 0) this.status.sources.push(status);
       else this.status.sources[index] = status;
       if (status.error && !this.reportedErrors.has(status.trackId)) {
@@ -308,6 +340,7 @@ export class RecordingSession extends EventTarget {
         );
       }
       this.publish();
+      return advancing;
     };
     const expire = () => {
       if (done) return;
@@ -323,12 +356,32 @@ export class RecordingSession extends EventTarget {
         segments: 0,
         ...current,
         state: "partial",
-        error:
+        error: [
+          forcedError || current?.error,
           "Abschlusszeit überschritten. Bestand über Wiederherstellung prüfen.",
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .slice(0, 300),
       };
       update(failed);
       cleanup();
       resolveFinished(failed);
+    };
+    const stop = (reason?: string) => {
+      if (done || stopRequested) return;
+      stopRequested = true;
+      clearTimeout(captureTimeout);
+      awaitingHealth = undefined;
+      forcedError = reason;
+      if (!ready)
+        rejectReady(
+          new DOMException("Aufnahmevorbereitung abgebrochen.", "AbortError"),
+        );
+      maximumTimeout = setTimeout(expire, FINALIZE_MAX_MS);
+      progress();
+      if (node) node.port.postMessage({ type: "stop" });
+      else worker.postMessage({ type: "stop" });
     };
     // A slow native provider may need more than 30s for all queued segments.
     // Extend only for actual I/O transitions or verified segments, never a
@@ -338,6 +391,44 @@ export class RecordingSession extends EventTarget {
       clearTimeout(timeout);
       timeout = setTimeout(expire, FINALIZE_IDLE_MS);
     };
+    // The worker's media-time guard cannot run when input itself falls silent.
+    // Keep this deadline independent of metadata I/O and repeated heartbeats.
+    const missingMedia = (error: string) => {
+      if (done || stopRequested) return;
+      stop(error);
+      const current = this.status.sources.find((s) => s.trackId === source.id);
+      update({
+        trackId: source.id,
+        label: source.label,
+        kind: source.kind,
+        savedSeconds: 0,
+        capturedSeconds: 0,
+        bytes: 0,
+        segments: 0,
+        ...current,
+        state: current?.segments ? "partial" : "failed",
+        error,
+      });
+    };
+    const mediaProgress = () => {
+      if (!activated || stopRequested || done) return;
+      awaitingHealth = undefined;
+      clearTimeout(captureTimeout);
+      captureTimeout = setTimeout(() => {
+        if (done || stopRequested) return;
+        awaitingHealth = ++healthRequest;
+        // Ask for a fresh snapshot before judging delayed main-thread messages.
+        // A blocked worker must also have a finite response deadline.
+        captureTimeout = setTimeout(
+          () =>
+            missingMedia(
+              "Aufnahmequelle antwortet nicht auf die Zustandsprüfung. Die Quelle wird beendet; gesicherte Segmente bleiben erhalten.",
+            ),
+          CAPTURE_REPLY_MS,
+        );
+        worker.postMessage({ type: "health", requestId: awaitingHealth });
+      }, CAPTURE_IDLE_MS);
+    };
     worker.onmessage = ({
       data,
     }: MessageEvent<{
@@ -345,14 +436,20 @@ export class RecordingSession extends EventTarget {
       status: SourceStatus;
       metrics?: RecorderPerformance;
       localStartMs?: number;
+      requestId?: number;
     }>) => {
       if (done) return;
       if (data.type === "media-start") {
         if (
           typeof data.localStartMs === "number" &&
           Number.isFinite(data.localStartMs)
-        )
+        ) {
           this.mediaStarts.set(source.id, data.localStartMs);
+          if (!mediaStarted) {
+            mediaStarted = true;
+            mediaProgress();
+          }
+        }
         return;
       }
       if (data.type === "performance") {
@@ -379,6 +476,22 @@ export class RecordingSession extends EventTarget {
         markReady();
         return;
       }
+      if (data.type === "health") {
+        if (
+          awaitingHealth === undefined ||
+          data.requestId !== awaitingHealth ||
+          stopRequested
+        )
+          return;
+        awaitingHealth = undefined;
+        if (data.status.error) stop(data.status.error);
+        if (!update(data.status))
+          missingMedia(
+            "Keine neuen Aufnahmedaten seit acht Sekunden. Die Quelle wird beendet; gesicherte Segmente bleiben erhalten.",
+          );
+        return;
+      }
+      if (data.status.error && ready) stop(data.status.error);
       if (forcedError) {
         data.status.error = forcedError;
         data.status.state = data.status.segments ? "partial" : "failed";
@@ -392,7 +505,7 @@ export class RecordingSession extends EventTarget {
             ),
           );
         done = true;
-        clearDeadline();
+        cleanup();
         resolveFinished(data.status);
       }
     };
@@ -416,7 +529,7 @@ export class RecordingSession extends EventTarget {
         error: event.message || "Recorder-Worker beendet.",
       };
       done = true;
-      clearDeadline();
+      cleanup();
       update(failed);
       resolveFinished(failed);
     };
@@ -466,12 +579,15 @@ export class RecordingSession extends EventTarget {
       cleanup();
       throw error;
     }
+    this.clockTracks.push(track);
     return {
       sourceId: source.id,
       worker,
       finished,
       ready: prepared,
       activate: () => {
+        activated = true;
+        mediaProgress();
         if (node) node.port.postMessage({ type: "start" });
         else {
           processor = new MediaStreamTrackProcessor({
@@ -484,19 +600,7 @@ export class RecordingSession extends EventTarget {
           );
         }
       },
-      stop: (reason) => {
-        if (done || stopRequested) return;
-        stopRequested = true;
-        forcedError = reason;
-        if (!ready)
-          rejectReady(
-            new DOMException("Aufnahmevorbereitung abgebrochen.", "AbortError"),
-          );
-        maximumTimeout = setTimeout(expire, FINALIZE_MAX_MS);
-        progress();
-        if (node) node.port.postMessage({ type: "stop" });
-        else worker.postMessage({ type: "stop" });
-      },
+      stop,
       cleanup,
     };
   }
@@ -537,7 +641,15 @@ export class RecordingSession extends EventTarget {
     this.publish();
     await this.preparation?.catch(() => undefined);
     const sources = await Promise.all(this.runners.map((r) => r.finished));
-    await Promise.all([...this.metadataJobs]);
+    try {
+      await storageDeadline(
+        () => Promise.all([...this.metadataJobs]),
+        "Aufnahmemetadaten abschließen",
+        FINALIZE_METADATA_MS,
+      );
+    } catch (error) {
+      this.metadataError(error);
+    }
     this.status.sources = sources;
     if (!this.active)
       this.issues.push("Aufnahme wurde vor dem Start abgebrochen.");
@@ -566,22 +678,28 @@ export class RecordingSession extends EventTarget {
           ).slice(0, 300);
         }
       }
-    this.status.state =
+    const finalState =
       !this.issues.length &&
       sources.length === this.sources.length &&
       sources.every((s) => s.state === "saved")
         ? "saved"
         : "partial";
     try {
-      await this.store.finish(this.meta, {
-        formatVersion: 1,
-        recordingId: this.meta.recordingId,
-        participantId: this.meta.participantId,
-        finishedAt: new Date().toISOString(),
-        sources,
-        issues: this.issues,
-        ...(this.timing ? { timing: this.timing } : {}),
-      });
+      await storageDeadline(
+        () =>
+          this.store.finish(this.meta, {
+            formatVersion: 1,
+            recordingId: this.meta.recordingId,
+            participantId: this.meta.participantId,
+            finishedAt: new Date().toISOString(),
+            sources,
+            issues: this.issues,
+            ...(this.timing ? { timing: this.timing } : {}),
+          }),
+        "Aufnahmeabschluss speichern",
+        FINALIZE_METADATA_MS,
+      );
+      this.status.state = finalState;
     } catch (error) {
       this.status.state = "partial";
       this.dispatchEvent(new CustomEvent("error", { detail: String(error) }));
@@ -628,6 +746,7 @@ async function prepareAudioClock(context: AudioContext) {
     });
   } finally {
     clearTimeout(timer);
+    node.port.postMessage({ type: "dispose" });
     node.port.close();
     node.disconnect();
     silent?.disconnect();

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import assert from "node:assert/strict";
+import { recoveryCases } from "./studio-recovery.mjs";
 
 const url = process.argv[2] || "http://localhost:43175/";
 const binary =
@@ -43,6 +44,7 @@ const requests = new Map();
 const diagnostics = [];
 const cspIssues = [];
 const loadedPages = new Set();
+const pages = new Map();
 let listener;
 const send = (method, params = {}, sessionId) =>
   new Promise((resolve, reject) => {
@@ -113,10 +115,16 @@ const bindStudio = async (page) => {
   }
   throw new Error(`Vue studio could not be loaded: ${String(lastError)}`);
 };
-const createPage = async () => {
-  const context = await send("Target.createBrowserContext");
+const createPage = async ({
+  contextId,
+  pageUrl = url,
+  expectStorage = true,
+} = {}) => {
+  const context = contextId
+    ? { browserContextId: contextId }
+    : await send("Target.createBrowserContext");
   const target = await send("Target.createTarget", {
-    url,
+    url: pageUrl,
     browserContextId: context.browserContextId,
   });
   const attached = await send("Target.attachToTarget", {
@@ -124,6 +132,10 @@ const createPage = async () => {
     flatten: true,
   });
   const page = attached.sessionId;
+  pages.set(page, {
+    targetId: target.targetId,
+    contextId: context.browserContextId,
+  });
   await send("Runtime.enable", {}, page);
   // Reports issues collected since the page started, e.g. blocked eval.
   await send("Audits.enable", {}, page);
@@ -134,13 +146,14 @@ const createPage = async () => {
     page,
   );
   await bindStudio(page);
-  // Without a remembered folder the studio opens with the mandatory folder dialog.
-  await wait(
-    page,
-    "/Aufnahmeordner wählen/.test(document.querySelector('[role=dialog]')?.textContent || '')",
-    "Storage dialog",
-    10_000,
-  );
+  // Without a remembered folder the studio opens in the lobby, which asks for it.
+  if (expectStorage)
+    await wait(
+      page,
+      "/Ordner wählen/.test(document.querySelector('[aria-label=\"Lobby\"]')?.textContent || '') && !document.querySelector('[role=dialog]')",
+      "Lobby asks for the recording folder",
+      10_000,
+    );
   return page;
 };
 const storageReady = (page) =>
@@ -209,7 +222,7 @@ try {
     listener?.(message);
   });
   console.log(`Browser: ${metadata.Browser}`);
-  if (process.argv[3] !== "transfer") {
+  if (!["transfer", "recovery"].includes(process.argv[3])) {
     // Independent 4K encoder/file check, repeated to exercise initialization races.
     const fourK = await createPage();
     await evaluate(
@@ -269,7 +282,7 @@ try {
     }
     await send("Page.close", {}, fourK);
   }
-  const host = await createPage(),
+  let host = await createPage(),
     guest = await createPage();
   console.log("Browser pages ready");
   for (const [page, name] of [
@@ -289,7 +302,7 @@ try {
     await storageReady(page);
     await wait(
       page,
-      "s.probePassed && s.armed && !s.probing",
+      "s.probePassed && !s.probing && (s.armed||(s.arm(true),s.armed))",
       "Automatic source check",
     );
     assert.equal(
@@ -376,7 +389,7 @@ try {
   );
   await wait(
     guest,
-    "/nicht\\s+schließen/.test(document.querySelector('[role=dialog]')?.textContent || '')",
+    "/nicht\\s+schließen/.test(document.querySelector('[aria-label=\"Übertragung der Originale\"]')?.textContent || '')",
     "Visible upload close warning",
   );
   loadedPages.delete(guest);
@@ -451,6 +464,19 @@ try {
       guest: await evaluate(guest, "s.sync.status"),
     }),
   );
+  if (process.argv[3] === "recovery") {
+    ({ host, guest } = await recoveryCases({
+      host,
+      guest,
+      pages,
+      createPage,
+      send,
+      evaluate,
+      wait,
+      bindStudio,
+      delay,
+    }));
+  }
   await mkdir("work", { recursive: true });
   await evaluate(host, "s.syncDialog=false;s.changed();true");
   const tile = await evaluate(

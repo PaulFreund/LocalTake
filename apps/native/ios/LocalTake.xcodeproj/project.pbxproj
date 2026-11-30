@@ -1,0 +1,159 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXFileReference section */
+		155366000000000000000001 /* LocalTake.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LocalTake.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		155366000000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		155366000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				155366000000000000000002 /* Info.plist */,
+				155366000000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		155366000000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (155366000000000000000001 /* LocalTake.app */);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		155366000000000000000005 /* LocalTake */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 15536600000000000000000A /* Build configuration list for PBXNativeTarget "LocalTake" */;
+			buildPhases = (
+				155366000000000000000007 /* Build unsigned Rust client */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = LocalTake;
+			productName = LocalTake;
+			productReference = 155366000000000000000001 /* LocalTake.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		155366000000000000000006 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 0;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 155366000000000000000009 /* Build configuration list for PBXProject "LocalTake" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = de;
+			hasScannedForEncodings = 0;
+			knownRegions = (de, en, Base);
+			mainGroup = 155366000000000000000003;
+			productRefGroup = 155366000000000000000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (155366000000000000000005 /* LocalTake */);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		155366000000000000000007 /* Build unsigned Rust client */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/../../../scripts/native-ios-build.bash");
+			name = "Build unsigned Rust client";
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "/bin/bash \"$SRCROOT/../../../scripts/native-ios-build.bash\"\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		15536600000000000000000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		15536600000000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SDKROOT = iphoneos;
+			};
+			name = Release;
+		};
+		15536600000000000000000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				GENERATE_PKGINFO_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.localtake.studio.dev;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		15536600000000000000000E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				GENERATE_PKGINFO_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.localtake.studio.dev;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		155366000000000000000009 /* Build configuration list for PBXProject "LocalTake" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (15536600000000000000000B /* Debug */, 15536600000000000000000C /* Release */);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		15536600000000000000000A /* Build configuration list for PBXNativeTarget "LocalTake" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (15536600000000000000000D /* Debug */, 15536600000000000000000E /* Release */);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 155366000000000000000006 /* Project object */;
+}

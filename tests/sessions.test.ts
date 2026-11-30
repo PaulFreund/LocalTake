@@ -370,6 +370,7 @@ describe("sessions as takes", () => {
       ["Gast", "waiting"],
     ]);
     expect(session.total).toBe(60);
+    expect(session.participants[1].detail).toContain("Originale fehlen");
   });
   it("shows a guest its own sending progress only", () => {
     const own = inventory(take, guestId, [700, 300]);

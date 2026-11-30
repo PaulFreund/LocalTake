@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RoomClient } from "../apps/client/src/room/client.js";
-import { savedRooms } from "../apps/client/src/room/session-link.js";
+import {
+  rememberRoom,
+  savedRooms,
+  type SavedRoom,
+} from "../apps/client/src/room/session-link.js";
 import type { Credentials } from "../packages/protocol/src/index.js";
 
 class Socket {
@@ -35,6 +39,11 @@ class Socket {
 }
 
 let room: RoomClient;
+// These protocol tests inject persistence; actual IndexedDB is exercised in the
+// browser restart fixture, including commit failure and a hard process abort.
+const persist = async (value: SavedRoom) => {
+  rememberRoom(value);
+};
 const credentials = (): Credentials => ({
   roomId: crypto.randomUUID(),
   participantId: crypto.randomUUID(),
@@ -62,7 +71,7 @@ beforeEach(() => {
   });
   vi.stubGlobal("WebSocket", Socket);
   Socket.instances = [];
-  room = new RoomClient();
+  room = new RoomClient(persist);
 });
 afterEach(() => {
   room.leave();
@@ -70,14 +79,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("disconnects the old room and remembers each identity under its own room", () => {
+it("disconnects the old room and remembers each identity under its own room", async () => {
   const old = credentials(),
     next = credentials();
-  room.join(old, "Guest");
+  await room.join(old, "Guest");
   const oldSocket = Socket.instances[0];
   oldSocket.open();
   oldSocket.message(welcome(old));
-  room.join(next, "Guest");
+  await room.join(next, "Guest");
   const nextSocket = Socket.instances[1];
   nextSocket.open();
   nextSocket.message(welcome(next));
@@ -87,12 +96,12 @@ it("disconnects the old room and remembers each identity under its own room", ()
   expect(savedRooms()[next.roomId].credentials).toEqual(next);
 });
 
-it("ignores late events from the previous room after a link switch", () => {
+it("ignores late events from the previous room after a link switch", async () => {
   const old = credentials(),
     next = credentials();
-  room.join(old, "Guest");
+  await room.join(old, "Guest");
   const oldSocket = Socket.instances[0];
-  room.join(next, "Guest");
+  await room.join(next, "Guest");
   const nextSocket = Socket.instances[1];
   nextSocket.open();
   nextSocket.message(welcome(next));
@@ -195,3 +204,275 @@ it("discards a failed old request instead of reporting it for the new room", asy
   await cancelled;
   expect(room.credentials).toEqual(next);
 });
+
+it("keeps an active identity in its original tab and releases it on leave", async () => {
+  const held = new Set<string>();
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: async (
+        key: string,
+        _options: unknown,
+        callback: (lock: unknown) => unknown,
+      ) => {
+        if (held.has(key)) return callback(null);
+        held.add(key);
+        try {
+          return await callback({ name: key });
+        } finally {
+          held.delete(key);
+        }
+      },
+    },
+  });
+  const value = credentials();
+  const other = new RoomClient(persist);
+  try {
+    await room.join(value, "Guest");
+    const first = Socket.instances[0];
+    first.open();
+    first.message(welcome(value));
+    await expect(other.join(value, "Guest")).rejects.toThrow("anderen Tab");
+    expect(room.connected).toBe(true);
+    expect(Socket.instances).toHaveLength(1);
+    expect(other.credentials).toBeNull();
+    room.leave();
+    await Promise.resolve();
+    await other.join(value, "Guest");
+    expect(other.credentials).toEqual(value);
+    expect(Socket.instances).toHaveLength(2);
+  } finally {
+    other.leave();
+  }
+});
+
+it("replaces a silent socket after suspend without changing the saved identity", async () => {
+  const value = credentials();
+  await room.join(value, "Guest");
+  const first = Socket.instances[0];
+  first.open();
+  first.message(welcome(value));
+  // The socket remains OPEN even though no clock reply or close arrives.
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(Socket.instances).toHaveLength(2);
+  expect(first.readyState).toBe(3);
+  const next = Socket.instances[1];
+  next.open();
+  next.message(welcome(value));
+  expect(next.sent[0]).toMatchObject({ type: "auth", token: value.token });
+  expect(savedRooms()[value.roomId].credentials).toEqual(value);
+  expect(room.connected).toBe(true);
+});
+
+it.each([false, true])(
+  "waits for the native identity release before rejoining (leave cancels: %s)",
+  async (cancel) => {
+    const held = new Set<string>();
+    const releases: (() => void)[] = [];
+    const request = vi.fn(
+      async (
+        key: string,
+        _options: unknown,
+        callback: (lock: unknown) => unknown,
+      ) => {
+        if (held.has(key)) return callback(null);
+        held.add(key);
+        try {
+          return await callback({ name: key });
+        } finally {
+          await new Promise<void>((resolve) =>
+            releases.push(() => {
+              held.delete(key);
+              resolve();
+            }),
+          );
+        }
+      },
+    );
+    vi.stubGlobal("navigator", { locks: { request } });
+    const value = credentials();
+    await room.join(value, "Guest");
+    const pending = room.join(value, "Renamed guest");
+    const outcome = cancel
+      ? expect(pending).rejects.toMatchObject({ name: "AbortError" })
+      : expect(pending).resolves.toBeUndefined();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(releases).toHaveLength(1);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(Socket.instances).toHaveLength(1);
+    if (cancel) room.leave();
+    releases.shift()!();
+    await outcome;
+    expect(Socket.instances).toHaveLength(cancel ? 1 : 2);
+    expect(room.credentials).toEqual(cancel ? null : value);
+    room.leave();
+    await Promise.resolve();
+    await Promise.resolve();
+    for (const release of releases) release();
+  },
+);
+
+it("retries a hung initial connection and ignores its late welcome", async () => {
+  const value = credentials();
+  await room.join(value, "Guest");
+  const first = Socket.instances[0];
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(Socket.instances).toHaveLength(2);
+  first.message(welcome(value));
+  expect(room.connected).toBe(false);
+  expect(room.state).toBeNull();
+  const next = Socket.instances[1];
+  next.open();
+  next.message(welcome(value));
+  expect(room.connected).toBe(true);
+});
+
+it("reconnects a closed transport on online/foreground without waiting for backoff", async () => {
+  const value = credentials();
+  await room.join(value, "Guest");
+  const first = Socket.instances[0];
+  first.open();
+  first.message(welcome(value));
+  first.readyState = 3;
+  first.onclose?.({ code: 1006, reason: "network changed", wasClean: false });
+  room.resume();
+  expect(Socket.instances).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(Socket.instances).toHaveLength(2);
+});
+
+it("does not start a connection when the identity cannot be persisted", async () => {
+  vi.stubGlobal("localStorage", {
+    getItem: () => null,
+    setItem: () => {
+      throw new DOMException("Full", "QuotaExceededError");
+    },
+  });
+  await expect(room.join(credentials(), "Guest")).rejects.toThrow(
+    "nicht gespeichert",
+  );
+  expect(room.credentials).toBeNull();
+  expect(Socket.instances).toHaveLength(0);
+});
+
+it("cancels an obsolete invitation during a storage lookup while retaining the current socket", async () => {
+  const current = credentials();
+  await room.join(current, "Current guest");
+  Socket.instances[0].open();
+  Socket.instances[0].message(welcome(current));
+  let finish!: (value: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    ),
+  );
+  const pending = room.accept("obsolete-invitation", "Old guest");
+  const cancelled = expect(pending).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  room.cancelPendingJoin();
+  finish(response(credentials()));
+  await cancelled;
+  expect(room.credentials).toEqual(current);
+  expect(room.connected).toBe(true);
+  expect(Socket.instances).toHaveLength(1);
+  expect(Socket.instances[0].readyState).toBe(1);
+});
+
+it("does not connect when navigation cancels an identity write that later commits", async () => {
+  let commit!: () => void;
+  const write = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        commit = resolve;
+      }),
+  );
+  room = new RoomClient(write);
+  const pending = room.join(credentials(), "Guest");
+  const cancelled = expect(pending).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+  room.cancelPendingJoin();
+  commit();
+  await cancelled;
+  expect(room.credentials).toBeNull();
+  expect(Socket.instances).toHaveLength(0);
+});
+
+it("waits for the durable identity commit before constructing a socket", async () => {
+  let commit!: () => void;
+  const write = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        commit = resolve;
+      }),
+  );
+  room = new RoomClient(write);
+  const value = credentials(),
+    pending = room.join(value, "Guest");
+  await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+  expect(room.credentials).toBeNull();
+  expect(Socket.instances).toHaveLength(0);
+  commit();
+  await pending;
+  expect(room.credentials).toEqual(value);
+  expect(Socket.instances).toHaveLength(1);
+});
+
+it.each([false, true])(
+  "keeps a newer identity lease when an old write settles (failure: %s)",
+  async (fail) => {
+    const held = new Set<string>();
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: async (
+          key: string,
+          _options: unknown,
+          callback: (lock: unknown) => unknown,
+        ) => {
+          if (held.has(key)) return callback(null);
+          held.add(key);
+          try {
+            return await callback({ name: key });
+          } finally {
+            held.delete(key);
+          }
+        },
+      },
+    });
+    let finish!: () => void;
+    const write = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            finish = () =>
+              fail ? reject(new Error("Write aborted")) : resolve();
+          }),
+      )
+      .mockResolvedValue(undefined);
+    room = new RoomClient(write);
+    const old = credentials(),
+      next = credentials();
+    const pending = room.join(old, "Old guest");
+    const cancelled = expect(pending).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    await room.join(next, "New guest");
+    finish();
+    await cancelled;
+    expect(room.credentials).toEqual(next);
+    expect(Socket.instances).toHaveLength(1);
+    expect([...held]).toEqual([
+      `localtake-room-${next.roomId}-${next.participantId}`,
+    ]);
+    room.leave();
+    await vi.waitFor(() => expect(held.size).toBe(0));
+  },
+);

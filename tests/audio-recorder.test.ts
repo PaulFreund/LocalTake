@@ -53,10 +53,12 @@ async function record(clocks: number[]) {
   const finished = new Promise<SourceStatus>((resolve) => {
     resolveFinished = resolve;
   });
+  const healthReplies: any[] = [];
   const host = {
     onmessage: null as any,
     postMessage(message: any) {
       if (message.type === "finished") resolveFinished(message.status);
+      if (message.type === "health") healthReplies.push(message);
     },
   };
   vi.stubGlobal("self", host);
@@ -153,7 +155,18 @@ async function record(clocks: number[]) {
   const exportedPcm: number[] = [];
   for (const wav of wavs)
     exportedPcm.push(...new Float32Array(await wav.arrayBuffer(), 56));
-  return { status, inventory, events, wavs, exportedPcm, expected };
+  return {
+    status,
+    inventory,
+    events,
+    wavs,
+    exportedPcm,
+    expected,
+    health(requestId: number) {
+      host.onmessage({ data: { type: "health", requestId } });
+      return healthReplies.at(-1);
+    },
+  };
 }
 
 it("writes and exports all PCM across a stale clock tick without an audio gap warning", async () => {
@@ -212,4 +225,21 @@ it("warns about synchronization if a delayed clock has not recovered when stoppe
     clockCorrections: 1,
     unrecoveredClockLagFrames: 128,
   });
+});
+
+it("answers a fresh health request from the actual audio worker without changing saved PCM", async () => {
+  const result = await record([480_000, 480_128, 480_128, 480_384]);
+  const first = result.health(71);
+  expect(first).toMatchObject({
+    type: "health",
+    requestId: 71,
+    status: result.status,
+  });
+  first.status.savedSeconds = 999;
+  const second = result.health(72);
+  expect(second.requestId).toBe(72);
+  expect(second.status).toEqual(result.status);
+  expect(second.status.savedSeconds).not.toBe(999);
+  expect(result.exportedPcm).toEqual(result.expected);
+  expect(result.inventory.complete).toBe(true);
 });

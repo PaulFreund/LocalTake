@@ -16,7 +16,7 @@ const state = (peer: (typeof peers.value)[number]) =>
         ["recording", "finalizing"].includes(peer.recording.state)
       ? statusLabel(peer.recording.state)
       : peer.ready
-        ? "Freigegeben"
+        ? "Bereit"
         : peer.readyReason || "Richtet ein";
 const send = () => {
   const text = draft.value.trim();

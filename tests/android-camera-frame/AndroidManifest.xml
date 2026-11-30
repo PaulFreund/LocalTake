@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.localtake.cameraframeprobe">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <application android:label="LocalTake synthetic camera frame probe" android:debuggable="true"
+        android:testOnly="true" android:allowBackup="false">
+        <activity android:name="org.localtake.studio.CameraFrameProbe" android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

@@ -1,0 +1,237 @@
+use crate::{
+    original_tests::{audio, epoch, fixture},
+    originals::*,
+};
+use std::fs;
+
+pub(crate) fn completion(r: &Recording, t: &Track, segments: &[Segment], stop: f64) -> Completion {
+    let duration = segments.iter().map(|s| s.media_duration_us).sum::<u64>() as f64 / 1e6;
+    Completion {
+        format_version: 1,
+        recording_id: r.recording_id,
+        participant_id: r.participant_id,
+        finished_at: "2026-11-03T02:00:00.000Z".into(),
+        sources: vec![SourceStatus {
+            track_id: t.track_id,
+            label: t.label.clone(),
+            kind: t.kind,
+            state: SourceState::Saved,
+            saved_seconds: duration,
+            captured_seconds: duration,
+            bytes: segments.iter().map(|s| s.byte_length).sum(),
+            segments: segments.len() as u32,
+            error: None,
+            warning: None,
+        }],
+        issues: Vec::new(),
+        timing: Some(CaptureWindow {
+            start_ms: 0.0,
+            stop_ms: stop,
+        }),
+    }
+}
+pub(crate) fn one_second(archive: &Archive) -> (Recording, Track, Segment, Completion) {
+    let (r, mut t) = fixture();
+    t.sample_rate = Some(1000);
+    let segment = audio(archive, &r, &t, 0, 0, &[0.25, 0.5].repeat(1000)).unwrap();
+    let c = completion(&r, &t, std::slice::from_ref(&segment), 1000.0);
+    (r, t, segment, c)
+}
+#[test]
+fn a_complete_stop_is_immutable_reopens_and_blocks_new_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, t, _, c) = one_second(&archive);
+    assert!(
+        !archive
+            .scan(r.recording_id, r.participant_id)
+            .unwrap()
+            .complete
+    );
+    let report = archive.finish(&r, &c).unwrap();
+    assert!(report.complete, "{:?}", report.issues);
+    assert!(report.coverage_verified);
+    assert!(archive.finish(&r, &c).unwrap().complete);
+    assert_eq!(
+        archive.audio(&r, &t, 1, 1000).err(),
+        Some(OriginalError::Conflict)
+    );
+    let mut changed = c.clone();
+    changed.finished_at = "2026-11-03T02:00:01.000Z".into();
+    assert_eq!(
+        archive.finish(&r, &changed).err(),
+        Some(OriginalError::Conflict)
+    );
+    drop(archive);
+    let archive = Archive::open(dir.path()).unwrap();
+    assert!(
+        archive
+            .scan(r.recording_id, r.participant_id)
+            .unwrap()
+            .complete
+    );
+}
+#[test]
+fn stop_cannot_overtake_an_active_writer_or_create_its_completion_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, t, first, mut c) = one_second(&archive);
+    let mut writer = archive.audio(&r, &t, 1, 1000).unwrap();
+    writer.samples(&[0.25, 0.5].repeat(1000)).unwrap();
+    assert_eq!(archive.finish(&r, &c).err(), Some(OriginalError::Busy));
+    assert!(
+        !epoch(dir.path(), &r, &t)
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("completion.json")
+            .exists()
+    );
+    let second = writer.finish(|_| {}).unwrap();
+    c = completion(&r, &t, &[first, second], 2000.0);
+    assert!(archive.finish(&r, &c).unwrap().complete);
+}
+#[test]
+fn capture_owner_blocks_finalization_between_writers_and_cannot_reopen_a_completed_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, _, _, completion) = one_second(&archive);
+    let capture = archive.capture_lease(&r).unwrap();
+    assert_eq!(
+        archive.finish(&r, &completion).err(),
+        Some(OriginalError::Busy)
+    );
+    assert!(
+        !archive
+            .scan(r.recording_id, r.participant_id)
+            .unwrap()
+            .complete
+    );
+    drop(capture);
+    assert!(archive.finish(&r, &completion).unwrap().complete);
+    assert_eq!(
+        archive.capture_lease(&r).err(),
+        Some(OriginalError::Conflict)
+    );
+}
+#[test]
+fn wrong_source_counts_bytes_duration_kind_or_error_keep_a_stop_partial() {
+    for case in 0..7 {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let (r, _t, _, mut c) = one_second(&archive);
+        match case {
+            0 => c.sources[0].segments += 1,
+            1 => c.sources[0].bytes += 1,
+            2 => c.sources[0].saved_seconds += 0.1,
+            3 => c.sources[0].kind = Kind::Video,
+            4 => c.sources[0].error = Some("synthetic source failure".into()),
+            5 => c.sources.clear(),
+            _ => c.sources[0].captured_seconds = 0.0,
+        }
+        let report = archive.finish(&r, &c).unwrap();
+        assert!(!report.complete, "case {case}");
+        assert!(!report.issues.is_empty());
+    }
+}
+#[test]
+fn unknown_or_nonfinite_completion_data_is_rejected_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, _t, _, mut c) = one_second(&archive);
+    c.participant_id = uuid::Uuid::new_v4();
+    assert_eq!(archive.finish(&r, &c).err(), Some(OriginalError::Invalid));
+    c.participant_id = r.participant_id;
+    c.sources.push(c.sources[0].clone());
+    assert_eq!(archive.finish(&r, &c).err(), Some(OriginalError::Invalid));
+    c.sources.pop();
+    c.timing.as_mut().unwrap().stop_ms = f64::NAN;
+    assert_eq!(archive.finish(&r, &c).err(), Some(OriginalError::Invalid));
+}
+#[test]
+fn old_completion_without_a_time_window_stays_unverified_and_warning_alone_does_not_fail() {
+    for timing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let (r, _t, _, mut c) = one_second(&archive);
+        c.sources[0].warning = Some("synthetic timing note".into());
+        if !timing {
+            c.timing = None;
+        }
+        let report = archive.finish(&r, &c).unwrap();
+        assert_eq!(report.complete, timing);
+        assert_eq!(report.coverage_verified, timing);
+        if timing {
+            assert_eq!(report.warnings.len(), 1);
+        }
+    }
+}
+#[test]
+fn epoch_overlap_cannot_disguise_missing_recording_time() {
+    for offset in [0.0, 1000.0, 1500.0] {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let (r, mut t, first, _) = one_second(&archive);
+        t.epoch_id = uuid::Uuid::new_v4();
+        t.clock.id = uuid::Uuid::new_v4();
+        t.local_start_ms = offset;
+        let second = audio(&archive, &r, &t, 0, 0, &[0.25, 0.5].repeat(1000)).unwrap();
+        let c = completion(&r, &t, &[first, second], 2000.0);
+        let report = archive.finish(&r, &c).unwrap();
+        assert_eq!(
+            report.complete,
+            offset == 1000.0,
+            "offset {offset}: {:?}",
+            report.issues
+        );
+    }
+}
+#[test]
+fn a_valid_stop_is_invalidated_by_later_media_or_auxiliary_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, t, segment, c) = one_second(&archive);
+    assert!(archive.finish(&r, &c).unwrap().complete);
+    let base = epoch(dir.path(), &r, &t)
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .to_path_buf();
+    let aux = base
+        .join("clocks")
+        .join(format!("{}.json", uuid::Uuid::new_v4()));
+    fs::write(&aux, b"{}").unwrap();
+    assert!(
+        !archive
+            .scan(r.recording_id, r.participant_id)
+            .unwrap()
+            .complete
+    );
+    fs::remove_file(aux).unwrap();
+    let path = epoch(dir.path(), &r, &t).join(&segment.file_name);
+    let mut changed = fs::read(&path).unwrap();
+    changed[56] ^= 1;
+    fs::write(&path, &changed).unwrap();
+    assert!(
+        !archive
+            .scan(r.recording_id, r.participant_id)
+            .unwrap()
+            .complete
+    );
+    assert_eq!(fs::read(path).unwrap(), changed);
+}
+#[test]
+fn different_clock_epochs_cannot_certify_one_continuous_recording_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, mut t, first, _) = one_second(&archive);
+    t.epoch_id = uuid::Uuid::new_v4();
+    t.clock.id = uuid::Uuid::new_v4();
+    t.clock.epoch = "different-clock-origin".into();
+    t.local_start_ms = 1000.0;
+    let second = audio(&archive, &r, &t, 0, 0, &[0.25, 0.5].repeat(1000)).unwrap();
+    let c = completion(&r, &t, &[first, second], 2000.0);
+    let report = archive.finish(&r, &c).unwrap();
+    assert!(!report.complete);
+    assert!(report.issues.iter().any(|s| s.contains("Zeitbasenwechsel")));
+}

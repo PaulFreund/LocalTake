@@ -1,0 +1,71 @@
+use super::{StudioWindow, playback::Controls};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+pub(crate) fn bind(app: &StudioWindow, controls: Controls) {
+    #[cfg(target_os = "android")]
+    app.set_playback_device_hint(controls.output_hint().into());
+    #[cfg(not(target_os = "android"))]
+    app.set_playback_device_hint(
+        if cfg!(windows) {
+            "Windows-Standardausgabe"
+        } else if cfg!(target_os = "macos") {
+            "Ausgabe über den Mac-Systemausgang. Ein erkannter Gerätewechsel schaltet stumm."
+        } else if cfg!(target_os = "android") {
+            "Ausgabe über die Android-Standardausgabe für Medien."
+        } else {
+            "Audioausgabe auf dieser Plattform noch nicht verfügbar."
+        }
+        .into(),
+    );
+    app.on_toggle_playback(move || controls.toggle());
+}
+pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
+    if app.get_ios_audio_candidate() {
+        app.invoke_ios_audio_selection_changed();
+        app.set_playback_device_hint("iOS-Systemausgabe beim Einschalten. Routenwechsel schaltet stumm; danach erneut einschalten.".into());
+    }
+    #[cfg(target_os = "android")]
+    app.set_playback_device_hint(controls.output_hint().into());
+    let state = controls.state();
+    let available = if app.get_ios_audio_candidate() {
+        #[cfg(any(target_os = "ios", test))]
+        let granted = controls.ios_granted();
+        #[cfg(not(any(target_os = "ios", test)))]
+        let granted = false;
+        granted && app.get_source_choice_locked()
+    } else {
+        cfg!(any(windows, target_os = "android", target_os = "macos"))
+    };
+    app.set_playback_available(available && state.as_ref().is_some_and(|s| !s.closed));
+    app.set_playback_enabled(state.as_ref().is_some_and(|s| s.enabled));
+    app.set_playback_status(match state {
+        None => "Raum öffnen, um Audioempfang zu nutzen.".into(),
+        Some(s) if !s.error.is_empty() => s.error.into(),
+        Some(s) if s.ready => {
+            format!("Audioausgabe aktiv · {} Audioquellen im Raum.", s.peers).into()
+        }
+        Some(s) if s.enabled => "Audioausgabe wird geöffnet …".into(),
+        _ => "Raumaudio stumm. Ausgabe wird erst nach deinem Einschalten geöffnet.".into(),
+    });
+}
+pub(crate) async fn forward(app: slint::Weak<StudioWindow>, controls: Controls) {
+    let queued = Arc::new(AtomicBool::new(false));
+    loop {
+        if !queued.swap(true, Ordering::AcqRel) {
+            let latest = controls.clone();
+            let pending = queued.clone();
+            if app
+                .upgrade_in_event_loop(move |app| {
+                    pending.store(false, Ordering::Release);
+                    render(&app, &latest);
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        controls.changed().await;
+    }
+}

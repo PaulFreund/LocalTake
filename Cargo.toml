@@ -1,6 +1,39 @@
 [workspace]
-members = ["apps/server"]
+members = ["apps/server", "apps/native", "packages/native-core"]
+default-members = ["apps/server"]
+exclude = ["third_party/i-slint-backend-android-activity"]
 resolver = "2"
+
+[patch.crates-io]
+# Pinned upstream backend with a narrow Android hardware character-map correction.
+i-slint-backend-android-activity = { path = "third_party/i-slint-backend-android-activity" }
+
+# Normal native app builds use the dev profile with debug assertions. Slint's
+# software renderer, text stack and window copy must still be optimized: built
+# unoptimized, one 1100x820 studio repaint took about 130 ms on ENVY (TASK-0218,
+# work/task218-perf). Pure Rust crates only; no C dependency is rebuilt.
+[profile.dev.package]
+slint.opt-level = 3
+i-slint-core.opt-level = 3
+i-slint-common.opt-level = 3
+i-slint-renderer-software.opt-level = 3
+i-slint-backend-winit.opt-level = 3
+i-slint-backend-selector.opt-level = 3
+i-slint-backend-android-activity.opt-level = 3
+softbuffer.opt-level = 3
+parley.opt-level = 3
+harfrust.opt-level = 3
+skrifa.opt-level = 3
+read-fonts.opt-level = 3
+swash.opt-level = 3
+zeno.opt-level = 3
+fontique.opt-level = 3
+fontdb.opt-level = 3
+unicode-linebreak.opt-level = 3
+unicode-segmentation.opt-level = 3
+zune-core.opt-level = 3
+zune-jpeg.opt-level = 3
+png.opt-level = 3
 
 [profile.release]
 opt-level = "s"

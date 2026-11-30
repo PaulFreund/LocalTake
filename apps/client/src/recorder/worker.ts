@@ -340,7 +340,7 @@ async function video() {
         status.capturedSeconds = (timestamp + 1e6 / fps) / 1e6;
         if (status.capturedSeconds - savedThroughSeconds > 8)
           throw new Error(
-            "Video kann seit acht Sekunden nicht gesichert werden. Speicherzugriff und Encoderlast prüfen.",
+            "Videoaufnahme hat mehr als acht Sekunden Rückstand beim Sichern. Diese Quelle wird beendet; gesicherte Segmente bleiben erhalten. Speicherzugriff und Encoderlast prüfen.",
           );
       } finally {
         frame.close();
@@ -486,7 +486,7 @@ function audio() {
     if (status.capturedSeconds - savedThroughSeconds > 8)
       fail(
         new Error(
-          "Audio kann seit acht Sekunden nicht gesichert werden. Speicherzugriff prüfen.",
+          "Audioaufnahme hat mehr als acht Sekunden Rückstand beim Sichern. Diese Quelle wird beendet; gesicherte Segmente bleiben erhalten. Speicherzugriff prüfen.",
         ),
       );
   };
@@ -505,8 +505,18 @@ host.onmessage = ({
 }: MessageEvent<
   | Init
   | { type: "stop" }
+  | { type: "health"; requestId: number }
   | { type: "capture"; readable: ReadableStream<VideoFrame> }
 >) => {
+  if (data.type === "health") {
+    if (status && Number.isSafeInteger(data.requestId))
+      host.postMessage({
+        type: "health",
+        requestId: data.requestId,
+        status: { ...status },
+      });
+    return;
+  }
   if (data.type === "capture") {
     connectStream?.(data.readable);
     connectStream = undefined;

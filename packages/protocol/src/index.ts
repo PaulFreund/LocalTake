@@ -206,6 +206,23 @@ export const clockMappingSchema = z.object({
   samples: z.number().int().nonnegative(),
 });
 export type ClockMapping = z.infer<typeof clockMappingSchema>;
+// The immutable track-start mapping identifies the recorder's local origin.
+// An auxiliary clock alone does not establish this association after restart.
+export const clockObservationSchema = z.strictObject({
+  type: z.literal("clock-observation"),
+  formatVersion: z.literal(1),
+  localMs: z.number().finite().nonnegative(),
+  recordingId: idSchema,
+  participantId: idSchema,
+  trackId: idSchema,
+  epochId: idSchema,
+  anchorClockId: idSchema,
+  mappingId: idSchema,
+});
+export type ClockObservation = z.infer<typeof clockObservationSchema>;
+export const recordingEventSchema = z
+  .object({ type: z.string().min(1).max(100), localMs: z.number().finite() })
+  .catchall(z.unknown());
 export const trackMetaSchema = z.object({
   formatVersion: z.literal(1),
   trackId: idSchema,

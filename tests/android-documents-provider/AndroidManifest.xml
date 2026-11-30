@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.localtake.documentsprobe">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <application android:label="LocalTake SAF probe" android:allowBackup="false" android:debuggable="true" android:testOnly="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name="org.localtake.studio.ProviderProbe" android:exported="true" android:permission="android.permission.DUMP" />
+        <receiver android:name="org.localtake.studio.ProviderProbe$Control" android:exported="true" android:permission="android.permission.DUMP" />
+        <provider android:name="org.localtake.studio.ProviderProbe$Documents" android:authorities="org.localtake.documentsprobe.documents" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
+        </provider>
+    </application>
+</manifest>

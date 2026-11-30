@@ -5,8 +5,8 @@ import {
   retrying,
   type StoredInventory,
 } from "../storage/store.js";
-import { LOCAL_RETENTION_MS } from "../storage/layout.js";
 import { storageDeadline } from "../storage/deadline.js";
+import { backgroundStorage, storageBusy } from "../storage/activity.js";
 import {
   BROWSER_STORAGE_ENABLED,
   savedStorage,
@@ -20,13 +20,18 @@ import {
 import { RecordingSession } from "../recorder/session.js";
 import { takeCoverage } from "../../../../packages/protocol/src/coverage.js";
 // Keep export code with the loaded release, including in long-lived tabs.
-import { exportSession } from "../export/exporter.js";
+import { exportSession, exportScreenPreviews } from "../export/exporter.js";
+import type { ScreenPreviewSource } from "../export/screen-preview-color.js";
 import { RoomClient } from "../room/client.js";
-import { reconnectedRecordingStatus } from "../room/recovery.js";
+import {
+  lostCoordinatedTake,
+  reconnectedRecordingStatus,
+} from "../room/recovery.js";
 import { LiveMesh } from "../live/mesh.js";
 import { TransferManager } from "../transfer/manager.js";
 import { AutomaticSync } from "../transfer/sync.js";
 import { roomFromLink, savedRooms, sessionLink } from "../room/session-link.js";
+import { readRoomAccess } from "../room/room-access.js";
 import {
   buildSessions,
   hostUploadPending,
@@ -45,6 +50,10 @@ import {
 // Sources and storage are checked again after every change; a passing setup is
 // re-verified rarely, because each check records a few seconds to disk.
 const RECHECK_MS = 5 * 60_000;
+// Draining after stop proves durability, but hides an accumulating write queue.
+// Require two independently confirmed segments from every source while capture
+// is still running. A late catch-up alone must never arm a slow configuration.
+const PROBE_MIN_LIVE_SEGMENTS = 2;
 // getUserMedia reports causes as bare DOMException names; say what to do.
 const mediaError = (error: unknown) => {
   const name = (error as DOMException)?.name;
@@ -77,6 +86,8 @@ export class StudioRuntime extends EventTarget {
   readonly transfer = new TransferManager(
     this.mesh,
     (peerId) =>
+      this.storageWritable &&
+      !this.directoryToReconnect &&
       !this.recording &&
       !this.pendingStart &&
       !this.probing &&
@@ -94,12 +105,15 @@ export class StudioRuntime extends EventTarget {
     store: this.store,
     library: this.library,
     canWork:
+      this.storageWritable &&
+      !this.directoryToReconnect &&
       !this.recording &&
       !this.pendingStart &&
       !this.probing &&
       !this.groupRecording &&
       !this.busy &&
-      !this.storageChoosing,
+      !this.storageChoosing &&
+      !this.store?.pendingError,
     destinationReady: Boolean(
       this.archiveDestination?.connected &&
       this.archiveDestination.archiveReady &&
@@ -144,12 +158,18 @@ export class StudioRuntime extends EventTarget {
   error = "";
   testStorage = false;
   testFolders: FileSystemDirectoryHandle[] = [];
-  exported: { name: string; url: string; size: number }[] = [];
+  exported: {
+    name: string;
+    url: string;
+    size: number;
+    screenPreview?: ScreenPreviewSource;
+  }[] = [];
   pendingStart = false;
   chat: { id: string; name: string; text: string }[] = [];
   invite = new URLSearchParams(location.hash.slice(1)).get("invite") || "";
   private roomLinkPending = false;
-  private restoringRoomLink: string | null = null;
+  private restoringRoomLink: { hash: string } | null = null;
+  private roomAccessRevision = 0;
   private startTimer?: ReturnType<typeof setTimeout>;
   private started = new Set<string>();
   private wakeLock: WakeLockSentinel | null = null;
@@ -176,6 +196,8 @@ export class StudioRuntime extends EventTarget {
   private exportPending = false;
   private archiveWriting = false;
   private maintenanceRunning = false;
+  private maintenanceStage = "";
+  private maintenanceStartedAt = 0;
   private lastHousekeepingAt = 0;
   private storageWritable = false;
   private lastPermissionCheck = 0;
@@ -222,10 +244,13 @@ export class StudioRuntime extends EventTarget {
       }),
     );
     for (const name of ["online", "offline"])
-      window.addEventListener(name, () =>
-        this.diagnostics.record("browser", name),
-      );
+      window.addEventListener(name, () => {
+        this.diagnostics.record("browser", name);
+        if (name === "online") this.room.resume();
+      });
+    window.addEventListener("pageshow", () => this.room.resume());
     window.addEventListener("hashchange", () => {
+      this.room.cancelPendingJoin();
       this.invite =
         new URLSearchParams(location.hash.slice(1)).get("invite") || "";
       this.changed();
@@ -281,6 +306,7 @@ export class StudioRuntime extends EventTarget {
         state: document.visibilityState,
       });
       if (!document.hidden) {
+        this.room.resume();
         if (this.recording) void this.wake();
         else this.nextCheckAt = 0;
       }
@@ -583,15 +609,52 @@ export class StudioRuntime extends EventTarget {
       )
     );
   }
+  private get probeArchiveReason() {
+    if (this.archiveWriting || this.exportPending)
+      return "Geräteprüfung wartet auf den Archivexport.";
+    if (
+      [...this.transfer.transfers.values()].some(
+        (transfer) => !["done", "error"].includes(transfer.state),
+      ) ||
+      this.sync.items.some((item) => item.state === "uploading")
+    )
+      return "Geräteprüfung wartet auf eine laufende Übertragung.";
+    // Missing originals and an idle/error upload queue remain visible in the
+    // archive and the leave warning. They do not own media or file I/O and
+    // must not prevent the initial device check from ever starting.
+    return "";
+  }
+  preparationStatus() {
+    return {
+      armed: this.armed,
+      probePassed: this.probePassed,
+      probe: this.probeSnapshot(),
+      reason: this.readinessReason,
+      pendingOriginals: this.uploadPending,
+      archiveWork: this.probeArchiveReason,
+      busy: this.busy,
+      storageWritable: this.storageWritable,
+      storageBusy: !!this.store && storageBusy(this.store.root),
+      sourcesChanging: this.sourcesChanging,
+      groupActive: this.groupActive,
+      maintenance: this.maintenanceRunning
+        ? {
+            stage: this.maintenanceStage,
+            elapsedMs: Math.max(0, Date.now() - this.maintenanceStartedAt),
+          }
+        : null,
+      nextCheckInMs: Math.max(0, this.nextCheckAt - Date.now()),
+    };
+  }
   get readinessReason() {
-    if (this.storageChoosing) return "Speicherordner wird gewählt.";
+    if (this.storageChoosing) return "Aufnahmeordner wird gewählt.";
     if (this.directoryToReconnect)
-      return `Speicherordner „${this.directoryToReconnect.name}“ freigeben.`;
+      return `Aufnahmeordner „${this.directoryToReconnect.name}“ erneut freigeben.`;
     if (!this.store)
       return "Aufnahmeordner wählen und Schreibzugriff freigeben.";
+    if (this.store.pendingError) return this.store.pendingError.message;
     if (this.sourcesChanging) return "Kamera und Mikrofon werden eingerichtet.";
-    if (!this.sources.length)
-      return "Mindestens eine Kamera oder ein Mikrofon hinzufügen.";
+    if (!this.sources.length) return "Kamera oder Mikrofon wählen.";
     if (this.readinessError) return this.readinessError;
     if (this.probing && !this.probePassed)
       return this.probePhase === "stopping"
@@ -599,12 +662,28 @@ export class StudioRuntime extends EventTarget {
         : this.probePhase === "recording"
           ? "Kurze Kamera-/Mikrofon-Prüfaufnahme läuft."
           : "Quellen und Speicher werden automatisch geprüft.";
-    if (!this.probePassed) return "Automatische Prüfung wird vorbereitet.";
-    if (!this.armed) return "Aufnahmefreigabe ist ausgeschaltet.";
-    return "Aufnahmebereit – Quellen und Speicher geprüft.";
+    if (!this.probePassed) {
+      if (this.busy) return this.busy;
+      if (this.probeArchiveReason) return this.probeArchiveReason;
+      if (this.groupRecording)
+        return "Geräteprüfung wartet auf das Ende der gemeinsamen Aufnahme.";
+      if (this.store && storageBusy(this.store.root))
+        return "Geräteprüfung wartet auf den Abschluss der laufenden Dateioperation.";
+      if (
+        this.maintenanceRunning &&
+        this.maintenanceStage &&
+        Date.now() - this.maintenanceStartedAt >= 3000
+      )
+        return `Automatische Prüfung wartet: ${this.maintenanceStage}.`;
+      return "Automatische Prüfung wird vorbereitet.";
+    }
+    if (!this.armed)
+      return "Geräte geprüft. Zum Aufnehmen „Aufnahme freigeben“ einschalten.";
+    return "Bereit zur Aufnahme – Geräte und Aufnahmeordner geprüft.";
   }
   get startBlocked() {
     if (this.recording || this.pendingStart || this.groupActive) return "";
+    if (this.store?.pendingError) return this.store.pendingError.message;
     if (this.room.state && !this.isHost)
       return "Der Host startet die Aufnahme.";
     if (!this.armed || !this.probePassed) return this.readinessReason;
@@ -639,7 +718,8 @@ export class StudioRuntime extends EventTarget {
     this.nextCheckAt = Date.now() + 1200;
     this.readinessError = "";
     this.probePassed = false;
-    this.armed = false;
+    // Consent is the person's decision and survives technical rechecks;
+    // readiness still needs the new check to pass.
     this.publishPresence();
     this.changed();
   }
@@ -951,19 +1031,24 @@ export class StudioRuntime extends EventTarget {
     };
     const timer = setInterval(show, 1000);
     try {
-      await store.preflight((stage, progress) => {
-        this.diagnostics.record("storage", "check.step", {
-          stage,
-          ...progress,
-        });
-        if (progress.status === "started") {
-          current = progress.check
-            ? `${stage} (Test ${progress.check}/2)`
-            : stage;
-          stepStarted = performance.now();
-          show();
-        }
-      });
+      await backgroundStorage(
+        [store.root],
+        "Aufnahmeordner prüfen",
+        (activity) =>
+          store.withActivity(activity).preflight((stage, progress) => {
+            this.diagnostics.record("storage", "check.step", {
+              stage,
+              ...progress,
+            });
+            if (progress.status === "started") {
+              current = progress.check
+                ? `${stage} (Test ${progress.check}/2)`
+                : stage;
+              stepStarted = performance.now();
+              show();
+            }
+          }),
+      );
       this.diagnostics.record("storage", "check.verified", {
         cleanupError: store.cleanupError,
       });
@@ -1094,7 +1179,8 @@ export class StudioRuntime extends EventTarget {
       !this.storageChoosing &&
       !this.sourcesChanging &&
       !this.busy &&
-      !this.uploadPending
+      !this.probeArchiveReason &&
+      !storageBusy(this.store.root)
     );
   }
   retryProbe(): Promise<void> {
@@ -1161,7 +1247,13 @@ export class StudioRuntime extends EventTarget {
   }
   private async backgroundProbe() {
     this.validate();
-    if (this.groupRecording || this.busy || this.uploadPending) return;
+    if (
+      this.groupRecording ||
+      this.busy ||
+      this.probeArchiveReason ||
+      storageBusy(this.store!.root)
+    )
+      return;
     const revision = this.checkRevision;
     const io = (stage?: string) => {
       this.probeIo = stage ? { stage, started: performance.now() } : null;
@@ -1169,7 +1261,6 @@ export class StudioRuntime extends EventTarget {
     const store = new LocalStore(this.store!.root, "temp", {
       onWriteProgress: io,
     });
-    const wasReady = this.probePassed;
     this.probing = true;
     this.currentProbe = null;
     this.lastProbeSnapshot = null;
@@ -1187,9 +1278,14 @@ export class StudioRuntime extends EventTarget {
     let session: RecordingSession | null = null;
     try {
       try {
-        await store.preflight((stage, progress) => {
-          if (progress.status === "started") io(stage);
-        });
+        await backgroundStorage(
+          [store.root],
+          "Gerätecheck: Speicher prüfen",
+          (activity) =>
+            store.withActivity(activity).preflight((stage, progress) => {
+              if (progress.status === "started") io(stage);
+            }),
+        );
         io();
       } catch (error) {
         this.storageWritable = false;
@@ -1221,14 +1317,24 @@ export class StudioRuntime extends EventTarget {
           };
         });
       }
+      const confirmedWhileRecording = new Set(
+        session.status.sources
+          .filter((source) => source.segments >= PROBE_MIN_LIVE_SEGMENTS)
+          .map((source) => source.trackId),
+      );
       this.probePhase = "stopping";
       this.changed();
       await session.stop();
       if (revision !== this.checkRevision) return;
       this.probePhase = "verifying";
-      const inventory = await store.scan(
-        session.meta.recordingId,
-        session.meta.participantId,
+      const recorded = session.meta;
+      const inventory = await backgroundStorage(
+        [store.root],
+        "Gerätecheck: Prüfsummen prüfen",
+        (activity) =>
+          store
+            .withActivity(activity)
+            .scan(recorded.recordingId, recorded.participantId),
       );
       if (session.status.state !== "saved" || !inventory.complete) {
         const reason =
@@ -1240,6 +1346,13 @@ export class StudioRuntime extends EventTarget {
           `Gerätecheck fehlgeschlagen: ${reason || "Keine vollständigen Medien empfangen."}`,
         );
       }
+      const delayed = inventory.tracks.filter(
+        (track) => !confirmedWhileRecording.has(track.trackId),
+      );
+      if (delayed.length)
+        throw new Error(
+          `Gerätecheck fehlgeschlagen: Laufende Sicherung konnte nicht rechtzeitig bestätigt werden (${delayed.map((track) => track.label).join(" · ")}). Aufnahmeordner und gewählte Qualität prüfen und Gerätecheck erneut starten.`,
+        );
       this.probePassed = true;
       for (const track of inventory.tracks) {
         const preference = track.settings.encoderAccelerationPreference;
@@ -1250,24 +1363,32 @@ export class StudioRuntime extends EventTarget {
         )
           source.encoderPreference = preference;
       }
-      if (!wasReady) this.armed = true;
+      // A passed check is no consent: recording stays off until the person
+      // turns on "Aufnahme freigeben" (also after an auto-accepted invitation).
       this.readinessError = "";
       this.lastProbeAt = Date.now();
       this.nextCheckAt = Date.now() + RECHECK_MS;
       outcome = "passed";
     } catch (error) {
       if (revision === this.checkRevision) {
+        // Not ready until a check passes again; the consent itself stays.
         this.probePassed = false;
-        this.armed = false;
         this.readinessError =
           error instanceof Error ? error.message : String(error);
         this.nextCheckAt = Date.now() + 15_000;
         if (
           this.storageKind === "folder" &&
+          !storageBusy(store.root) &&
           store.root.queryPermission &&
-          (await store.root
-            .queryPermission({ mode: "readwrite" })
-            .catch(() => "denied")) !== "granted"
+          (await backgroundStorage(
+            [store.root],
+            "Ordnerfreigabe prüfen",
+            (activity) =>
+              activity
+                .directory(store.root)
+                .queryPermission({ mode: "readwrite" }),
+            3000,
+          ).catch(() => "denied")) !== "granted"
         )
           this.directoryToReconnect = store.root;
       }
@@ -1326,6 +1447,7 @@ export class StudioRuntime extends EventTarget {
       ready:
         this.armed &&
         this.probePassed &&
+        !this.store?.pendingError &&
         !this.recording &&
         !this.pendingStart &&
         !this.storageChoosing,
@@ -1335,6 +1457,7 @@ export class StudioRuntime extends EventTarget {
         !this.directoryToReconnect &&
         !this.storageChoosing &&
         this.storageWritable &&
+        !this.store.pendingError &&
         !this.recording &&
         !this.pendingStart &&
         !this.probing,
@@ -1367,16 +1490,29 @@ export class StudioRuntime extends EventTarget {
   }
   async joinRoom() {
     if (!this.name.trim()) throw new Error("Bitte einen Namen eingeben.");
+    const hash = location.hash,
+      invite = this.invite;
+    const revision = ++this.roomAccessRevision;
     const linked = roomFromLink(
       this.invite === roomFromLink(location.hash).invite
         ? location.hash
         : new URLSearchParams({ invite: this.invite }).toString(),
     );
     if (linked.error) throw new Error(linked.error);
-    const previous = linked.roomId ? savedRooms()[linked.roomId] : undefined;
+    this.assertRoomChange();
+    this.room.cancelPendingJoin();
+    const previous = linked.roomId
+      ? await readRoomAccess(linked.roomId)
+      : undefined;
+    if (
+      revision !== this.roomAccessRevision ||
+      location.hash !== hash ||
+      this.invite !== invite
+    )
+      throw new DOMException("Raumwechsel wurde ersetzt.", "AbortError");
     this.assertRoomChange();
     this.resetRoomContext();
-    if (previous) this.room.join(previous.credentials, this.name.trim());
+    if (previous) await this.room.join(previous.credentials, this.name.trim());
     else
       await this.room.accept(
         linked.invite,
@@ -1388,7 +1524,8 @@ export class StudioRuntime extends EventTarget {
   }
   invitation() {
     return this.room.credentials
-      ? sessionLink(location.origin, location.pathname, this.room.credentials)
+      ? // /join: the Android app claims exactly these links (App Links).
+        sessionLink(location.origin, "/join", this.room.credentials)
       : location.href;
   }
   private updateRoomLink() {
@@ -1411,6 +1548,7 @@ export class StudioRuntime extends EventTarget {
       );
   }
   private resetRoomContext() {
+    this.roomAccessRevision++;
     this.room.leave();
     for (const transfer of this.transfer.transfers.values())
       if (!["done", "error"].includes(transfer.state))
@@ -1432,7 +1570,8 @@ export class StudioRuntime extends EventTarget {
   }
   private async restoreLinkedRoom() {
     const hash = location.hash;
-    if (this.restoringRoomLink === hash) return;
+    if (this.restoringRoomLink?.hash === hash) return;
+    const attempt = { hash };
     const linked = roomFromLink(location.hash);
     if (!linked.error && this.room.credentials?.roomId === linked.roomId) {
       this.roomLinkPending = false;
@@ -1448,15 +1587,26 @@ export class StudioRuntime extends EventTarget {
       return;
     }
     this.roomLinkPending = false;
-    this.restoringRoomLink = hash;
+    this.restoringRoomLink = attempt;
+    const revision = ++this.roomAccessRevision;
     try {
+      this.room.cancelPendingJoin();
+      if (linked.error) throw new Error(linked.error);
+      const saved = linked.roomId
+        ? await readRoomAccess(linked.roomId)
+        : undefined;
+      if (
+        revision !== this.roomAccessRevision ||
+        location.hash !== hash ||
+        this.restoringRoomLink !== attempt
+      )
+        throw new DOMException("Raumwechsel wurde ersetzt.", "AbortError");
+      this.assertRoomChange();
       this.resetRoomContext();
       this.invite = linked.invite;
-      if (linked.error) throw new Error(linked.error);
-      const saved = linked.roomId ? savedRooms()[linked.roomId] : undefined;
       if (saved) {
         this.name = this.name.trim() || saved.name;
-        this.room.join(saved.credentials, this.name);
+        await this.room.join(saved.credentials, this.name);
       } else if (linked.invite && this.name.trim()) {
         await this.room.accept(
           linked.invite,
@@ -1473,7 +1623,7 @@ export class StudioRuntime extends EventTarget {
     } catch (error) {
       if ((error as DOMException)?.name !== "AbortError") this.report(error);
     } finally {
-      if (this.restoringRoomLink === hash) this.restoringRoomLink = null;
+      if (this.restoringRoomLink === attempt) this.restoringRoomLink = null;
       this.changed();
     }
   }
@@ -1489,6 +1639,7 @@ export class StudioRuntime extends EventTarget {
       this.changed();
       return;
     }
+    this.roomAccessRevision++;
     await this.stopProbe();
     if (this.recording) await this.stopLocal();
     if (this.uploadPending && !force) {
@@ -1506,7 +1657,7 @@ export class StudioRuntime extends EventTarget {
     this.roomLinkPending = false;
     this.leaveRequested = false;
     this.syncDialog = false;
-    history.replaceState(null, "", location.pathname);
+    history.replaceState(null, "", "/");
     await this.refreshSync();
     this.changed();
   }
@@ -1559,6 +1710,14 @@ export class StudioRuntime extends EventTarget {
   private async message(message: ServerMessage) {
     if (message.type === "error") this.report(message.message);
     if (message.type === "welcome") {
+      if (lostCoordinatedTake(this.recording?.meta, message.state)) {
+        this.diagnostics.record("recorder", "coordinator_take_lost", {
+          recordingId: this.recording!.meta.recordingId,
+        });
+        await this.stopLocal();
+        this.notice =
+          "Der Koordinationsdienst kennt den laufenden Take nicht mehr. Die lokale Aufnahme wurde abgeschlossen; gesicherte Originale werden unter derselben Take-ID gesammelt. Für weitere Aufnahmen einen neuen Take starten.";
+      }
       this.presenceSent = "";
       this.uploadSent = "";
       this.publishPresence();
@@ -1738,6 +1897,8 @@ export class StudioRuntime extends EventTarget {
       !take ||
       !self ||
       !this.store ||
+      !this.storageWritable ||
+      this.directoryToReconnect ||
       this.storageChoosing ||
       state.archiveDestinationId !== self ||
       !take.participants.includes(self) ||
@@ -1790,12 +1951,29 @@ export class StudioRuntime extends EventTarget {
     ];
     const store = this.store;
     this.manifestWrites = this.manifestWrites
-      .then(() => store.writeSession(manifest))
-      .catch((error) =>
+      .then(async () => {
+        if (
+          this.store !== store ||
+          !this.storageWritable ||
+          this.directoryToReconnect
+        ) {
+          if (this.manifestKeys.get(take.id) === key)
+            this.manifestKeys.delete(take.id);
+          return;
+        }
+        await backgroundStorage(
+          [store.root],
+          "Sitzungsübersicht speichern",
+          (activity) => store.withActivity(activity).writeSession(manifest),
+        );
+      })
+      .catch((error) => {
+        if (this.manifestKeys.get(take.id) === key)
+          this.manifestKeys.delete(take.id);
         this.report(
           `Sitzungsübersicht konnte nicht gespeichert werden: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
+        );
+      });
     this.changed();
   }
   private async wake() {
@@ -1962,6 +2140,23 @@ export class StudioRuntime extends EventTarget {
     this.publishPresence();
     this.changed();
   }
+  private coveredLibrary(
+    library: StoredInventory[],
+    manifests: SessionManifest[],
+  ) {
+    const takes = new Map<string, StoredInventory[]>();
+    for (const inventory of library) {
+      const id = inventory.recording.recordingId;
+      if (!takes.has(id)) takes.set(id, []);
+      takes.get(id)!.push(inventory);
+    }
+    return [...takes].flatMap(([id, items]) =>
+      takeCoverage(
+        items,
+        manifests.find((m) => m.recordingId === id)?.durationMs,
+      ),
+    );
+  }
   async scan() {
     if (this.storageChoosing)
       throw new Error("Speicherwahl zuerst abschließen.");
@@ -1972,23 +2167,25 @@ export class StudioRuntime extends EventTarget {
     this.busy = "Archiv und Prüfsummen prüfen …";
     this.changed();
     try {
-      await store.housekeeping();
+      const { library, manifests, browser } = await backgroundStorage(
+        [store.root],
+        "Archiv und Prüfsummen prüfen",
+        async (activity) => {
+          const scoped = store.withActivity(activity);
+          await scoped.housekeeping();
+          const library = await scoped.list();
+          const manifests = await scoped.sessions();
+          const browser =
+            this.storageKind === "browser"
+              ? await browserStorageStatus()
+              : undefined;
+          activity.check();
+          return { library, manifests, browser };
+        },
+      );
       this.lastHousekeepingAt = Date.now();
-      const library = await store.list();
-      const manifests = await store.sessions();
       if (this.store === store) {
-        const takes = new Map<string, StoredInventory[]>();
-        for (const inventory of library) {
-          const id = inventory.recording.recordingId;
-          if (!takes.has(id)) takes.set(id, []);
-          takes.get(id)!.push(inventory);
-        }
-        this.library = [...takes].flatMap(([id, items]) =>
-          takeCoverage(
-            items,
-            manifests.find((m) => m.recordingId === id)?.durationMs,
-          ),
-        );
+        this.library = this.coveredLibrary(library, manifests);
         if (
           this.isDestination &&
           library.some(
@@ -2003,13 +2200,10 @@ export class StudioRuntime extends EventTarget {
         this.manifests = [
           ...manifests,
           ...this.manifests.filter(
-            (m) =>
-              Date.now() - Date.parse(m.startedAt) < LOCAL_RETENTION_MS &&
-              !manifests.some((n) => n.recordingId === m.recordingId),
+            (m) => !manifests.some((n) => n.recordingId === m.recordingId),
           ),
         ];
-        if (this.storageKind === "browser")
-          this.browserStorage = await browserStorageStatus();
+        if (browser) this.browserStorage = browser;
         if (store.scanIssues.length) this.report(store.scanIssues.join("\n"));
         await this.refreshSync(true);
       }
@@ -2040,26 +2234,46 @@ export class StudioRuntime extends EventTarget {
     }
   }
   private async maintain() {
-    if (this.maintenanceRunning) return;
+    if (this.maintenanceRunning) {
+      // Reuse the existing heartbeat to expose a slow awaited step. Starting a
+      // second maintenance operation would only hide its actual owner.
+      if (this.store && this.sources.length && !this.probePassed)
+        this.changed();
+      return;
+    }
     this.maintenanceRunning = true;
+    this.maintenanceStartedAt = Date.now();
     try {
       if (this.store && !this.storageChoosing && !this.recording)
         void this.ensureDefaultSources().catch((error) => this.report(error));
       if (
         this.store &&
+        !storageBusy(this.store.root) &&
         !this.recording &&
         !this.probing &&
         !this.busy &&
         Date.now() - this.lastPermissionCheck > 10_000
       ) {
+        const selected = this.store;
         this.lastPermissionCheck = Date.now();
-        if (
-          this.storageKind === "folder" &&
-          this.store.root.queryPermission &&
-          (await this.store.root
-            .queryPermission({ mode: "readwrite" })
-            .catch(() => "denied")) !== "granted"
-        ) {
+        this.maintenanceStage = "Ordnerfreigabe prüfen";
+        const permission =
+          this.storageKind === "folder"
+            ? await backgroundStorage(
+                [selected.root],
+                "Ordnerfreigabe prüfen",
+                (activity) =>
+                  activity
+                    .directory(selected.root)
+                    .queryPermission({ mode: "readwrite" }),
+                3000,
+              ).catch((error) => {
+                if (this.store === selected) throw error;
+                return "prompt";
+              })
+            : "granted";
+        if (this.store !== selected) return;
+        if (permission !== "granted") {
           this.storageWritable = false;
           this.directoryToReconnect = this.store.root;
           this.probePassed = false;
@@ -2068,7 +2282,11 @@ export class StudioRuntime extends EventTarget {
           this.changed();
         } else if (!this.storageWritable && !this.directoryToReconnect) {
           try {
-            await this.store.preflight();
+            await backgroundStorage(
+              [selected.root],
+              "Aufnahmeordner prüfen",
+              (activity) => selected.withActivity(activity).preflight(),
+            );
             this.storageWritable = true;
             this.nextCheckAt = 0;
           } catch (error) {
@@ -2077,17 +2295,22 @@ export class StudioRuntime extends EventTarget {
           }
         }
       }
+      this.maintenanceStage = "Ausstehende Übertragungen abgleichen";
       await this.sync.tick();
       if (
         this.store &&
+        this.storageWritable &&
+        !this.directoryToReconnect &&
         !this.recording &&
         !this.pendingStart &&
         !this.probing &&
         !this.groupRecording &&
         !this.busy &&
         !this.storageChoosing &&
+        !storageBusy(this.store.root) &&
         Date.now() - this.lastHousekeepingAt > 60_000
       ) {
+        this.maintenanceStage = "Temporäre Prüfdateien aufräumen";
         const changed = await this.store.housekeeping();
         this.lastHousekeepingAt = Date.now();
         if (changed) await this.scan();
@@ -2095,6 +2318,8 @@ export class StudioRuntime extends EventTarget {
       if (
         this.exportPending &&
         this.store &&
+        this.storageWritable &&
+        !this.directoryToReconnect &&
         !this.recording &&
         !this.pendingStart &&
         !this.groupRecording &&
@@ -2109,6 +2334,7 @@ export class StudioRuntime extends EventTarget {
       ) {
         if (this.isDestination) {
           this.archiveWriting = true;
+          this.maintenanceStage = "Archivexport abschließen";
           try {
             await this.exportAll(
               { roomId: this.room.credentials!.roomId },
@@ -2127,6 +2353,7 @@ export class StudioRuntime extends EventTarget {
       if (
         this.store &&
         this.storageWritable &&
+        !storageBusy(this.store.root) &&
         this.sources.length &&
         !this.directoryToReconnect &&
         !this.recording &&
@@ -2136,7 +2363,7 @@ export class StudioRuntime extends EventTarget {
         !this.busy &&
         !this.storageChoosing &&
         !this.sourcesChanging &&
-        !this.uploadPending &&
+        !this.probeArchiveReason &&
         !document.hidden &&
         (!this.store.cleanupPaused ||
           this.cleanupLimitedProbeRevision !== this.checkRevision) &&
@@ -2172,6 +2399,8 @@ export class StudioRuntime extends EventTarget {
       this.report(error);
     } finally {
       this.maintenanceRunning = false;
+      this.maintenanceStage = "";
+      this.publishPresence();
     }
   }
   // One folder per session (take), collecting every participant's originals.
@@ -2206,6 +2435,9 @@ export class StudioRuntime extends EventTarget {
       }
       const folders = [];
       for (const group of groups.values()) {
+        const role = this.sessions.find(
+          (session) => session.id === group[0].recording.recordingId,
+        )?.role;
         const folder = await exportSession(
           this.store,
           group,
@@ -2214,18 +2446,31 @@ export class StudioRuntime extends EventTarget {
             this.busy = text;
             this.changed();
           },
-          true,
+          role === "master" || role === "solo",
           group[0].recording.roomId === this.room.state?.roomId
             ? this.room.state?.name
             : undefined,
         );
         folders.push(folder.name);
-        if (!automatic) await this.collectExportFiles(folder, folder.name);
+        if (!automatic)
+          await backgroundStorage(
+            [this.store.root, folder],
+            "Exportdateien auflisten",
+            (activity) =>
+              this.collectExportFiles(activity.directory(folder), folder.name),
+          );
       }
-      this.notice = `Sitzung${folders.length > 1 ? "en" : ""} im Aufnahmeordner gesichert: ${folders.join(", ")}. Alle MP4- und WAV-Spuren liegen gemeinsam im Raum/Aufnahme-Ordner, Metadaten unter „metadata“.`;
+      // Short notice; folders and files are shown under "Aufnahmen".
+      this.notice = `Sitzung${folders.length > 1 ? "en" : ""} im Aufnahmeordner gesichert: ${folders.join(", ")}.`;
       if (this.error === this.archiveError) this.error = "";
       this.archiveError = "";
-      this.library = await this.store.list(false);
+      // Keep the same coverage diagnostics as scan(). Dropping them here
+      // changes the inventory fingerprint and needlessly remuxes a partial
+      // recording on its next export, even though its originals did not change.
+      this.library = this.coveredLibrary(
+        await this.store.list(false),
+        this.manifests,
+      );
       await this.refreshSync(true);
     } finally {
       this.busy = "";
@@ -2242,6 +2487,7 @@ export class StudioRuntime extends EventTarget {
     folder: FileSystemDirectoryHandle,
     prefix = "",
   ) {
+    const previews = await exportScreenPreviews(folder);
     for await (const entry of folder.values()) {
       const name = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.kind === "directory")
@@ -2255,6 +2501,7 @@ export class StudioRuntime extends EventTarget {
           name,
           url: URL.createObjectURL(file),
           size: file.size,
+          screenPreview: previews.get(entry.name),
         });
       }
     }

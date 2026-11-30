@@ -338,6 +338,7 @@ export async function collectDiagnostics(studio: StudioRuntime) {
       pendingStart: studio.pendingStart,
       probing: studio.probing,
       readinessError: studio.readinessError,
+      preparation: studio.preparationStatus(),
       status: studio.recording?.status ?? studio.lastRecording?.status ?? null,
     },
     storage: {

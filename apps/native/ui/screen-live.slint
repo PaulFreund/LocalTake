@@ -1,0 +1,35 @@
+import { Button, CheckBox, VerticalBox } from "std-widgets.slint";
+
+// The same volatile consent controls are used by the studio and input tests.
+export component ScreenLiveControls inherits VerticalBox {
+    padding: 0px;
+    spacing: 8px;
+    in property <bool> can-request;
+    in property <bool> requested;
+    in property <bool> locked;
+    in property <bool> closing;
+    in property <bool> busy;
+    in property <bool> allowed;
+    in property <bool> live-enabled;
+    in property <string> status;
+    in property <string> error;
+    callback choose(bool);
+    callback toggle();
+    private property <bool> choose-enabled: root.can-request && !root.locked && !root.closing && !root.busy;
+    private property <bool> toggle-enabled: root.allowed && !root.closing;
+
+    CheckBox {
+        text: "Diese SDR-Auswahl live senden";
+        checked: root.requested;
+        enabled: root.choose-enabled;
+        toggled => { if root.choose-enabled { root.choose(self.checked); } }
+    }
+    Text { text: "Livebild: 15 Bilder/s, startet mit 1280 × 720 und passt sich der Verbindung an – bei stabiler Leitung stufenweise bis zur Quellgröße (höchstens 3840 × 2160), bei Verlusten sofort zurück. Statische Bilder werden wiederholt. Die Aufnahme bleibt unverändert in Originalqualität."; wrap: word-wrap; }
+    Text { text: root.status; wrap: word-wrap; }
+    if root.error != "": Text { text: root.error; color: #c43832; wrap: word-wrap; }
+    Button {
+        text: root.live-enabled ? "Screen live pausieren" : "Screen live fortsetzen";
+        enabled: root.toggle-enabled;
+        clicked => { if root.toggle-enabled { root.toggle(); } }
+    }
+}

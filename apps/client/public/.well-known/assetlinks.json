@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "org.localtake.studio",
+      "sha256_cert_fingerprints": [
+        "B2:B8:8E:FD:03:AF:76:53:98:CC:0B:28:43:80:3A:30:D1:E1:6E:32:74:68:24:05:27:A6:85:56:CE:82:A7:D2"
+      ]
+    }
+  }
+]

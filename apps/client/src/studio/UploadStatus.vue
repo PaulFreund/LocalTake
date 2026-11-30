@@ -35,13 +35,15 @@ const title = () =>
     ? "Sitzungsordner noch nicht fertig"
     : studio.value.uploadPending
       ? studio.value.isDestination
-        ? "Originale der Gäste werden gesammelt"
-        : `Originale werden an ${studio.value.archiveDestination?.name || "den Host"} gesendet`
+        ? "Originale der Gäste werden empfangen"
+        : `Lokal gesichert – wird an ${studio.value.archiveDestination?.name || "den Host"} gesendet`
       : incomplete()
         ? "Aufnahme unvollständig – vorhandene Originale sind übertragen"
         : unverified()
           ? "Übertragung abgeschlossen – Aufnahmedauer ungeprüft"
-          : "Alle Originale sind gesichert";
+          : studio.value.isDestination
+            ? "Alle Originale beim Host angekommen und geprüft"
+            : "Deine Originale sind beim Host angekommen und geprüft";
 const visible = () => {
   const s = studio.value;
   if (s.uploadPending) return true;
@@ -132,7 +134,51 @@ const updateOpen = (value: boolean) => {
       />
     </div>
   </div>
-  <DialogRoot :open="studio.syncDialog" @update:open="updateOpen">
+  <!-- After stopping: a calm card over the studio, not a modal decision. -->
+  <section
+    v-if="studio.syncDialog && !studio.leaveRequested"
+    class="fixed bottom-28 left-1/2 z-40 flex max-h-[60svh] w-[min(92vw,34rem)] -translate-x-1/2 flex-col gap-3 overflow-y-auto rounded-xl border bg-card p-4 shadow-xl"
+    role="region"
+    aria-label="Übertragung der Originale"
+  >
+    <div class="flex items-start gap-3">
+      <h2 class="min-w-0 flex-1 text-sm font-semibold">{{ title() }}</h2>
+      <Button variant="ghost" size="sm" @click="close">Einklappen</Button>
+    </div>
+    <p class="text-sm text-muted-foreground">
+      <template v-if="studio.uploadPending">
+        Bitte Tab und Browser noch nicht schließen.
+        {{
+          studio.isDestination
+            ? "Die Gäste senden ihre Originale an diesen PC."
+            : `Die Dateien gehen an ${studio.archiveDestination?.name || "den Host"}.`
+        }}
+        Bei einer Unterbrechung bleiben die Originale erhalten; derselbe
+        Raumlink setzt die Übertragung fort.
+      </template>
+      <template v-else
+        >Übertragung und Speicherung sind abgeschlossen.</template
+      >
+    </p>
+    <SessionProgress
+      v-if="session() && session()!.role !== 'solo'"
+      :participants="session()!.participants"
+    />
+    <p v-if="studio.archiveError" class="text-sm text-destructive">
+      {{ studio.archiveError }}
+    </p>
+    <Button
+      v-if="studio.archiveError"
+      variant="outline"
+      size="sm"
+      @click="studio.retryArchive()"
+      >Sitzungsordner erneut fertigstellen</Button
+    >
+  </section>
+  <DialogRoot
+    :open="studio.syncDialog && studio.leaveRequested"
+    @update:open="updateOpen"
+  >
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-50 bg-black/60" />
       <DialogContent

@@ -314,10 +314,17 @@ function participant(
     bytes: have,
     total: Math.max(expected, have),
     detail:
-      peer && !peer.connected
-        ? `${base.name} ist offline. Die Übertragung setzt fort, sobald ${base.name} den Raumlink wieder öffnet.`
-        : peer?.upload?.state === "error"
-          ? peer.upload.reason
+      [
+        !inventory && expected > 0
+          ? "Originale fehlen in dieser Ablage: noch nicht übertragen oder außerhalb der App entfernt."
           : undefined,
+        peer && !peer.connected
+          ? `${base.name} ist offline. Die Übertragung setzt fort, sobald ${base.name} den Raumlink wieder öffnet.`
+          : peer?.upload?.state === "error"
+            ? peer.upload.reason
+            : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ") || undefined,
   };
 }

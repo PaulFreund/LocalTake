@@ -29,13 +29,10 @@ const join = () =>
       joining.value = false;
     }
   });
-// Recording and receiving need a writable folder, so this dialog cannot be
-// dismissed; it closes once a folder is chosen and its write test passed.
+// The lobby chooses the folder and joins invitations. This dialog only asks to
+// grant a remembered folder again or shows that it is being checked.
 const open = () =>
-  invitePending() ||
-  studio.value.storageRestoring ||
-  !studio.value.store ||
-  !!studio.value.directoryToReconnect;
+  studio.value.storageRestoring || !!studio.value.directoryToReconnect;
 const busy = () =>
   joining.value ||
   studio.value.storageChoosing ||

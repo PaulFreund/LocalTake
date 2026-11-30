@@ -1,0 +1,56 @@
+import { Button, CheckBox, ComboBox, HorizontalBox, VerticalBox } from "std-widgets.slint";
+
+export component MacScreenControls inherits VerticalBox {
+    in property <bool> reserved;
+    in property <bool> locked;
+    in property <bool> room-ready;
+    in property <bool> picking;
+    in property <bool> pending;
+    in property <bool> take-active;
+    in property <bool> live;
+    in property <bool> preview;
+    in property <bool> preview-available;
+    in property <bool> has-frame;
+    in property <image> image;
+    in property <bool> busy;
+    in property <bool> closing;
+    in property <string> status;
+    in property <string> error;
+    callback reserve(bool);
+    callback choose(bool, bool);
+    callback choose-preview(bool);
+    callback cancel();
+    callback grant-live(bool);
+    callback grant-preview(bool);
+    private property <bool> can-choose: root.room-ready && !root.busy && !root.closing && !root.take-active && !root.pending;
+    CheckBox {
+        text: "Bildschirmspur für den nächsten Raum vorsehen";
+        checked: root.reserved;
+        enabled: !root.locked && !root.busy && !root.closing;
+        toggled => { root.reserve(self.checked); }
+    }
+    Text { text: "Ab macOS 14. Die Reservierung öffnet kein Gerät. Im geöffneten Raum Auswahl und Originalfreigabe für jeden Take erneut bestätigen. Originale: SDR mit 720p, 1080p oder 2160p nach Hostwahl."; wrap: word-wrap; }
+    mode := ComboBox { model: ["Bildschirm", "Fenster"]; enabled: root.can-choose; }
+    CheckBox {
+        text: "Bildschirm live für diesen Raum senden";
+        checked: root.live;
+        enabled: root.room-ready && !root.closing;
+        toggled => { root.grant-live(self.checked); }
+    }
+    Text { text: "Live ohne Aufnahme: 640 × 360, 15 Bilder/s, 750 kbit/s. Während einer Originalaufnahme verwendet der gemeinsame Mac-Pfad das bestätigte Originalprofil auch für Live. Pausieren beendet keine Originalaufnahme."; wrap: word-wrap; }
+    Button { text: "Auswahl für Live öffnen …"; enabled: root.can-choose && root.live; clicked => { root.choose(false, mode.current-index == 1); } }
+    Button { text: "Auswahl für nächste Originalaufnahme öffnen …"; enabled: root.can-choose; clicked => { root.choose(true, mode.current-index == 1); } }
+    Button { text: "Auswahl nur für lokale Vorschau öffnen …"; enabled: root.can-choose; clicked => { root.choose-preview(mode.current-index == 1); } }
+    CheckBox {
+        text: "Lokale Bildschirmvorschau anzeigen";
+        checked: root.preview;
+        enabled: root.room-ready && root.preview-available && !root.closing;
+        toggled => { root.grant-preview(self.checked); }
+    }
+    Text { text: "Nur Vorschau: eigene Auswahl mit höchstens 320 × 180 und 5 Bildern/s, ohne Liveversand oder Originalaufnahme. Pause beendet diese Quelle; für eine neue Vorschau erneut wählen. Bei Live oder Original zeigt die Vorschau die bestehende Quelle und pausiert nur die Anzeige. Originalvorschau ist erst nach Aufnahmevorbereitung verfügbar. Neue Live-/Originalauswahl erfordert erneutes Einschalten der Anzeige."; wrap: word-wrap; }
+    if root.preview && root.has-frame: Image { source: root.image; height: 180px; image-fit: contain; }
+    Text { text: root.status; wrap: word-wrap; }
+    if root.error != "": Text { text: root.error; color: #c43832; wrap: word-wrap; }
+    Button { text: root.picking ? "Auswahl abbrechen" : "Bildschirmfreigabe beenden"; enabled: root.room-ready && !root.closing; clicked => { root.cancel(); } }
+    Text { text: "Beenden stoppt auch eine laufende Bildschirmoriginalspur; bereits gespeicherte Daten bleiben als Teilbestand erhalten. Für einen vollständigen Take die Aufnahme regulär stoppen."; wrap: word-wrap; }
+}

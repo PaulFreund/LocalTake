@@ -50,9 +50,8 @@ export class SessionClock {
       (s, p) => s + (p.local - meanX) ** 2,
       0,
     );
-    const span =
-      Math.max(...selected.map((p) => p.local)) -
-      Math.min(...selected.map((p) => p.local));
+    const reference = Math.max(...selected.map((p) => p.local));
+    const span = reference - Math.min(...selected.map((p) => p.local));
     const slope =
       span >= 30_000 && denominator > 0
         ? selected.reduce(
@@ -69,8 +68,10 @@ export class SessionClock {
     return {
       id: crypto.randomUUID(),
       epoch: this.epoch,
-      localMs: now,
-      offsetMs: meanY + driftSlope * (now - meanX),
+      // A snapshot or an excluded slow reply must not make old measurements
+      // appear recent to the stored segment projection window.
+      localMs: reference,
+      offsetMs: meanY + driftSlope * (reference - meanX),
       drift: 1 + driftSlope,
       uncertaintyMs: minRtt / 2 + residual,
       samples: selected.length,

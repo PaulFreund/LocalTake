@@ -1,0 +1,1185 @@
+//! Recording-wide writer ownership. Each track has its own bounded worker and
+//! clock; only this owner publishes completion after every actual worker join.
+//! Callers must retire/join capture producers before closing the take.
+use super::{audio_worker as audio, video_encoder, video_worker as video};
+use localtake_native_core::{
+    PreparedTake, StartedTake, StoppedTake,
+    originals::{
+        Archive, CaptureWindow, Completion, MeasuredClock, OriginalError, Recording, Report,
+        SourceState, SourceStatus, Track,
+    },
+};
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{oneshot, watch};
+
+pub(crate) const MAX_TRACKS: usize = 8;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Input,
+    State,
+    Thread,
+    Video(video::Error),
+    Audio(audio::Error),
+    Archive(OriginalError),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input => f.write_str("Aufnahmespuren oder Aufnahmeplan ungültig."),
+            Self::State => f.write_str("Aufnahme ist nicht für diesen Auftrag bereit."),
+            Self::Thread => {
+                f.write_str("Aufnahmeeigentümer konnte nicht bestätigt beendet werden.")
+            }
+            Self::Video(e) => e.fmt(f),
+            Self::Audio(e) => e.fmt(f),
+            Self::Archive(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<OriginalError> for Error {
+    fn from(value: OriginalError) -> Self {
+        Self::Archive(value)
+    }
+}
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+#[derive(Clone)]
+pub(crate) enum TrackSpec {
+    Video {
+        label: String,
+        settings: video_encoder::Settings,
+    },
+    /// Explicit ordered iOS original; never inferred from camera labels.
+    #[cfg(any(target_os = "ios", test))]
+    IosCamera {
+        label: String,
+        settings: video_encoder::Settings,
+        orientation: crate::video_source::ios::orientation::Orientation,
+        #[cfg(test)]
+        codec: Option<video::codec::Synthetic>,
+    },
+    /// Private ordered AVFoundation original; never inferred from a label.
+    #[cfg(any(target_os = "macos", test))]
+    MacCamera {
+        label: String,
+        settings: video_encoder::Settings,
+        #[cfg(test)]
+        codec: Option<video::codec::Synthetic>,
+    },
+    #[cfg(any(target_os = "macos", test))]
+    MacScreen {
+        label: String,
+        settings: video_encoder::Settings,
+        revision: u64,
+        #[cfg(test)]
+        codec: Option<video_encoder::macos::screen::session_fixture::Factory>,
+    },
+    /// Distinct original identity. This does not consent to/open OS capture.
+    #[cfg(any(target_os = "android", test))]
+    AndroidScreen {
+        label: String,
+        settings: video_encoder::Settings,
+        revision: u64,
+        #[cfg(test)]
+        codec: Option<video::codec::Synthetic>,
+    },
+    #[cfg(windows)]
+    Screen {
+        label: String,
+        settings: video_encoder::Settings,
+    },
+    Audio {
+        label: String,
+        settings: audio::Settings,
+    },
+}
+#[derive(Clone)]
+pub(crate) enum Input {
+    Video(video::Input),
+    /// The actual original source alone queues Start and, after its OS join,
+    /// Done/Stop. A multitrack broadcast must not duplicate these messages.
+    #[cfg(any(target_os = "macos", test))]
+    MacScreen(video::Input),
+    #[cfg(any(target_os = "android", test))]
+    AndroidScreen(video::Input),
+    Audio(audio::Input),
+}
+impl Input {
+    fn start(&self, start: StartedTake) -> Result<()> {
+        match self {
+            Self::Video(i) => i.start(start).map_err(Error::Video),
+            #[cfg(any(target_os = "macos", test))]
+            Self::MacScreen(_) => Ok(()),
+            #[cfg(any(target_os = "android", test))]
+            Self::AndroidScreen(_) => Ok(()),
+            Self::Audio(i) => i.start(start).map_err(Error::Audio),
+        }
+    }
+    fn stop(&self, stop: StoppedTake) -> Result<()> {
+        match self {
+            Self::Video(i) => i.stop(stop).map_err(Error::Video),
+            #[cfg(any(target_os = "macos", test))]
+            Self::MacScreen(_) => Ok(()),
+            #[cfg(any(target_os = "android", test))]
+            Self::AndroidScreen(_) => Ok(()),
+            Self::Audio(i) => i.stop(stop).map_err(Error::Audio),
+        }
+    }
+}
+enum Worker {
+    Video(video::Worker, watch::Receiver<video::Status>),
+    Audio(audio::Worker, watch::Receiver<audio::Status>),
+}
+pub(crate) enum Updates {
+    Video(watch::Receiver<video::Status>),
+    Audio(watch::Receiver<audio::Status>),
+}
+impl Updates {
+    pub(crate) async fn changed(&mut self) -> bool {
+        match self {
+            Self::Video(s) => s.changed().await.is_ok(),
+            Self::Audio(s) => s.changed().await.is_ok(),
+        }
+    }
+    pub(crate) fn prepared(&self) -> bool {
+        match self {
+            Self::Video(s) => s.borrow().state == video::State::Prepared,
+            Self::Audio(s) => s.borrow().state == audio::State::Prepared,
+        }
+    }
+    pub(crate) fn ended(&self) -> Option<String> {
+        match self {
+            Self::Video(s) => {
+                let s = s.borrow();
+                matches!(
+                    s.state,
+                    video::State::Saved | video::State::Partial | video::State::Failed
+                )
+                .then(|| {
+                    s.error
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "Videowriter vorzeitig beendet.".into())
+                })
+            }
+            Self::Audio(s) => {
+                let s = s.borrow();
+                matches!(
+                    s.state,
+                    audio::State::Saved | audio::State::Partial | audio::State::Failed
+                )
+                .then(|| {
+                    s.error
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "Audiowriter vorzeitig beendet.".into())
+                })
+            }
+        }
+    }
+}
+async fn wait_video_prepared(updates: &mut watch::Receiver<video::Status>) -> Result<()> {
+    // Finalizing is cleanup in progress. Its failure may not be published yet;
+    // returning State here loses the codec cause that the final status retains.
+    let status = updates
+        .wait_for(|s| !matches!(s.state, video::State::Preparing | video::State::Finalizing))
+        .await
+        .map_err(|_| Error::Thread)?;
+    if status.state == video::State::Prepared {
+        Ok(())
+    } else {
+        Err(status.error.map(Error::Video).unwrap_or(Error::State))
+    }
+}
+impl Worker {
+    async fn prepared(&mut self) -> Result<()> {
+        match self {
+            Self::Video(_, s) => wait_video_prepared(s).await?,
+            Self::Audio(_, s) => {
+                s.wait_for(|s| s.state != audio::State::Preparing)
+                    .await
+                    .map_err(|_| Error::Thread)?;
+                if s.borrow().state != audio::State::Prepared {
+                    return Err(s.borrow().error.map(Error::Audio).unwrap_or(Error::State));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn request_close(&self) {
+        match self {
+            Self::Video(w, _) => w.request_close(),
+            Self::Audio(w, _) => w.request_close(),
+        }
+    }
+    async fn close(&mut self) -> Result<SourceStatus> {
+        match self {
+            Self::Video(w, _) => w
+                .close()
+                .await
+                .map_err(Error::Video)?
+                .source
+                .ok_or(Error::State),
+            Self::Audio(w, _) => Ok(w.close().await.map_err(Error::Audio)?.source),
+        }
+    }
+    fn close_blocking(&mut self) -> Result<SourceStatus> {
+        match self {
+            Self::Video(w, _) => w
+                .close_blocking()
+                .map_err(Error::Video)?
+                .source
+                .ok_or(Error::State),
+            Self::Audio(w, _) => Ok(w.close_blocking().map_err(Error::Audio)?.source),
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct End {
+    pub(crate) sources: Vec<SourceStatus>,
+    pub(crate) timing: Option<CaptureWindow>,
+    pub(crate) issues: Vec<String>,
+}
+#[derive(Default)]
+struct Requests {
+    end: Option<End>,
+    clock: Option<(PreparedTake, MeasuredClock)>,
+    closing: bool,
+}
+enum Request {
+    Clock(PreparedTake, MeasuredClock),
+    End(End),
+}
+pub(crate) struct Finalizer {
+    request: Arc<(Mutex<Requests>, Condvar)>,
+    thread: Option<JoinHandle<Result<Report>>>,
+    joining: Option<tokio::task::JoinHandle<()>>,
+    joined: Arc<(Mutex<Option<Result<Report>>>, Condvar)>,
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinalizerStage {
+    BeforeClock,
+    AfterClock,
+    BeforeFinish,
+    BeforeReturn,
+}
+impl Finalizer {
+    pub(crate) fn spawn(
+        archive: Arc<Archive>,
+        recording: Recording,
+        tracks: Vec<Track>,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        Self::spawn_inner(
+            archive,
+            recording,
+            tracks,
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn spawn_test(
+        archive: Arc<Archive>,
+        recording: Recording,
+        tracks: Vec<Track>,
+        progress: impl FnMut(FinalizerStage) + Send + 'static,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        Self::spawn_inner(archive, recording, tracks, progress)
+    }
+    fn spawn_inner(
+        archive: Arc<Archive>,
+        recording: Recording,
+        tracks: Vec<Track>,
+        #[cfg(test)] mut progress: impl FnMut(FinalizerStage) + Send + 'static,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let (ready, prepared) = oneshot::channel();
+        let request = Arc::new((Mutex::new(Requests::default()), Condvar::new()));
+        let mailbox = request.clone();
+        let thread = std::thread::Builder::new()
+            .name("localtake-take-owner".into())
+            .spawn(move || {
+                let prepare = (|| -> Result<_> {
+                    let lease = archive.capture_lease(&recording)?;
+                    archive.check_writable()?;
+                    for track in &tracks {
+                        archive.prepare(&recording, track)?;
+                    }
+                    Ok(lease)
+                })();
+                let lease = match prepare {
+                    Ok(lease) => {
+                        let _ = ready.send(Ok(()));
+                        lease
+                    }
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return Err(e);
+                    }
+                };
+                let mut clock_issue = None;
+                let mut end =
+                    loop {
+                        let request = {
+                            let mut slot = mailbox.0.lock().unwrap();
+                            while slot.end.is_none() && slot.clock.is_none() {
+                                slot = mailbox.1.wait(slot).unwrap();
+                            }
+                            // Drain the one accepted snapshot before completion.
+                            // No mutex is held during filesystem work.
+                            if let Some((plan, sample)) = slot.clock.take() {
+                                Request::Clock(plan, sample)
+                            } else {
+                                Request::End(slot.end.take().unwrap())
+                            }
+                        };
+                        match request {
+                            Request::End(end) => break end,
+                            Request::Clock(plan, sample) => {
+                                #[cfg(test)]
+                                progress(FinalizerStage::BeforeClock);
+                                for track in &tracks {
+                                    let result = sample
+                                        .for_track(&plan, track)
+                                        .ok_or(Error::State)
+                                        .and_then(|(mapping, observation)| {
+                                            archive
+                                                .observe_clock(
+                                                    &recording,
+                                                    track,
+                                                    &mapping,
+                                                    &observation,
+                                                )
+                                                .map_err(Error::Archive)
+                                        });
+                                    if let Err(error) = result {
+                                        clock_issue.get_or_insert_with(|| {
+                                            format!(
+                                        "Periodische Zeitabbildung nicht gespeichert: {error}"
+                                    ).chars().take(500).collect::<String>()
+                                        });
+                                    }
+                                }
+                                #[cfg(test)]
+                                progress(FinalizerStage::AfterClock);
+                            }
+                        }
+                    };
+                if let Some(issue) = clock_issue {
+                    end.issues.push(issue);
+                }
+                // Child writers have joined. Until this point even the idle gaps
+                // between segments remain protected against external completion.
+                #[cfg(test)]
+                progress(FinalizerStage::BeforeFinish);
+                drop(lease);
+                let time = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| Error::State)?;
+                let finished_at = chrono::DateTime::<chrono::Utc>::from_timestamp(
+                    time.as_secs() as i64,
+                    time.subsec_nanos(),
+                )
+                .ok_or(Error::State)?
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let report = archive
+                    .finish(
+                        &recording,
+                        &Completion {
+                            format_version: 1,
+                            recording_id: recording.recording_id,
+                            participant_id: recording.participant_id,
+                            finished_at,
+                            sources: end.sources,
+                            issues: end.issues,
+                            timing: end.timing,
+                        },
+                    )
+                    .map_err(Error::Archive);
+                #[cfg(test)]
+                progress(FinalizerStage::BeforeReturn);
+                report
+            })
+            .map_err(|_| Error::Thread)?;
+        Ok((
+            Self {
+                request,
+                thread: Some(thread),
+                joining: None,
+                joined: Arc::new((Mutex::new(None), Condvar::new())),
+            },
+            prepared,
+        ))
+    }
+    pub(crate) fn request(&self, end: End) {
+        let mut slot = self.request.0.lock().unwrap();
+        if !slot.closing {
+            slot.closing = true;
+            slot.end = Some(end);
+            self.request.1.notify_one();
+        }
+    }
+    fn observe_clock(&self, plan: &PreparedTake, sample: MeasuredClock) -> bool {
+        if !sample.matches_plan(plan) {
+            return false;
+        }
+        let mut slot = self.request.0.lock().unwrap();
+        if slot.closing {
+            return false;
+        }
+        // Coalesce a slow writer to the latest snapshot, never grow a queue.
+        slot.clock = Some((plan.clone(), sample));
+        self.request.1.notify_one();
+        true
+    }
+    /// Main may observe completion without joining a running file worker.
+    /// The private iOS draft take uses the same finalizer after its joint owner.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn poll_join(&mut self) -> Option<Result<Report>> {
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self
+                .thread
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or(Err(Error::Thread));
+            *self.joined.0.lock().unwrap() = Some(result);
+            self.joined.1.notify_all();
+        }
+        self.joined.0.lock().unwrap().clone()
+    }
+    async fn join(&mut self) -> Result<Report> {
+        if self.joining.is_none() && self.thread.is_some() {
+            let thread = self.thread.take().unwrap();
+            let joined = self.joined.clone();
+            self.joining = Some(tokio::task::spawn_blocking(move || {
+                *joined.0.lock().unwrap() = Some(thread.join().unwrap_or(Err(Error::Thread)));
+                joined.1.notify_all();
+            }));
+        }
+        if let Some(joining) = &mut self.joining {
+            joining.await.map_err(|_| Error::Thread)?;
+            self.joining.take();
+        }
+        self.joined.0.lock().unwrap().clone().ok_or(Error::Thread)?
+    }
+    fn join_blocking(&mut self) -> Result<Report> {
+        if let Some(thread) = self.thread.take() {
+            *self.joined.0.lock().unwrap() = Some(thread.join().unwrap_or(Err(Error::Thread)));
+            self.joined.1.notify_all();
+        }
+        let mut joined = self.joined.0.lock().unwrap();
+        while joined.is_none() {
+            joined = self.joined.1.wait(joined).unwrap();
+        }
+        joined.clone().ok_or(Error::Thread)?
+    }
+}
+pub(crate) struct Take {
+    plan: PreparedTake,
+    pub(crate) recording: Recording,
+    pub(crate) tracks: Vec<Track>,
+    workers: Vec<Worker>,
+    inputs: Vec<Input>,
+    finalizer: Finalizer,
+    started: Option<StartedTake>,
+    closing: bool,
+    timing: Option<CaptureWindow>,
+    issues: Vec<String>,
+    failures: Vec<Option<String>>,
+    final_sources: Option<Vec<SourceStatus>>,
+}
+impl Take {
+    pub(crate) async fn prepare(
+        archive: Arc<Archive>,
+        plan: PreparedTake,
+        name: String,
+        specs: Vec<TrackSpec>,
+    ) -> Result<Self> {
+        if specs.is_empty()
+            || specs.len() > MAX_TRACKS
+            || name.trim().is_empty()
+            || name.encode_utf16().count() > 60
+        {
+            return Err(Error::Input);
+        }
+        let mut tracks = Vec::new();
+        for spec in &specs {
+            let track = match spec {
+                #[cfg(any(target_os = "ios", test))]
+                TrackSpec::IosCamera {
+                    label,
+                    settings,
+                    orientation,
+                    ..
+                } => {
+                    orientation.validate(*settings).map_err(|_| Error::Input)?;
+                    settings
+                        .frame_bytes()
+                        .map_err(|e| Error::Video(video::Error::Encoder(e)))?;
+                    if label.trim().is_empty() || label.encode_utf16().count() > 120 {
+                        return Err(Error::Input);
+                    }
+                    video::ios_camera::metadata_oriented(
+                        &plan,
+                        &video::Spec {
+                            participant_name: name.clone(),
+                            label: label.clone(),
+                            settings: *settings,
+                        },
+                        *orientation,
+                    )
+                    .1
+                }
+                #[cfg(any(target_os = "macos", test))]
+                TrackSpec::MacScreen {
+                    label,
+                    settings,
+                    revision,
+                    ..
+                } => {
+                    if label.trim().is_empty() || label.encode_utf16().count() > 120 {
+                        return Err(Error::Input);
+                    }
+                    video::macos_screen::metadata(
+                        &plan,
+                        &video::Spec {
+                            participant_name: name.clone(),
+                            label: label.clone(),
+                            settings: *settings,
+                        },
+                        *revision,
+                    )
+                    .map_err(Error::Video)?
+                    .1
+                }
+                #[cfg(any(target_os = "android", test))]
+                TrackSpec::AndroidScreen {
+                    label,
+                    settings,
+                    revision,
+                    ..
+                } => {
+                    video::android_screen::metadata(
+                        &plan,
+                        &video::Spec {
+                            participant_name: name.clone(),
+                            label: label.clone(),
+                            settings: *settings,
+                        },
+                        *revision,
+                    )
+                    .map_err(Error::Video)?
+                    .1
+                }
+                #[cfg(any(target_os = "macos", test))]
+                TrackSpec::MacCamera {
+                    label, settings, ..
+                } => {
+                    settings
+                        .frame_bytes()
+                        .map_err(|e| Error::Video(video::Error::Encoder(e)))?;
+                    if label.trim().is_empty() || label.encode_utf16().count() > 120 {
+                        return Err(Error::Input);
+                    }
+                    video::macos_camera_metadata(
+                        &plan,
+                        &video::Spec {
+                            participant_name: name.clone(),
+                            label: label.clone(),
+                            settings: *settings,
+                        },
+                    )
+                    .1
+                }
+                #[cfg(windows)]
+                TrackSpec::Screen { label, settings } => {
+                    video::screen_metadata(
+                        &plan,
+                        &video::Spec {
+                            participant_name: name.clone(),
+                            label: label.clone(),
+                            settings: *settings,
+                        },
+                    )
+                    .map_err(Error::Video)?
+                    .1
+                }
+                TrackSpec::Video { label, settings } => {
+                    settings
+                        .frame_bytes()
+                        .map_err(|e| Error::Video(video::Error::Encoder(e)))?;
+                    if label.trim().is_empty() || label.encode_utf16().count() > 120 {
+                        return Err(Error::Input);
+                    }
+                    video::metadata(
+                        &plan,
+                        &video::Spec {
+                            participant_name: name.clone(),
+                            label: label.clone(),
+                            settings: *settings,
+                        },
+                    )
+                    .1
+                }
+                TrackSpec::Audio { label, settings } => {
+                    settings.track(&plan, label.clone()).map_err(Error::Audio)?
+                }
+            };
+            tracks.push(track);
+        }
+        let recording = Recording {
+            format_version: 1,
+            recording_id: plan.recording_id(),
+            participant_id: plan.participant_id(),
+            participant_name: name.clone(),
+            created_at: plan.created_at().into(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            track_ids: tracks.iter().map(|t| t.track_id).collect(),
+            room_id: Some(plan.room_id()),
+            session_name: None,
+            session_started_at: None,
+            purpose: Some("recording".into()),
+        };
+        let (finalizer, prepared) =
+            Finalizer::spawn(archive.clone(), recording.clone(), tracks.clone())?;
+        // Construct before awaiting: cancelling preparation still closes/joins
+        // every actual owner instead of dropping a bare thread handle.
+        let mut take = Self {
+            plan: plan.clone(),
+            recording,
+            tracks,
+            workers: Vec::new(),
+            inputs: Vec::new(),
+            finalizer,
+            started: None,
+            closing: false,
+            timing: None,
+            issues: Vec::new(),
+            failures: vec![None; specs.len()],
+            final_sources: None,
+        };
+        prepared.await.map_err(|_| Error::Thread)??;
+        for (spec, track) in specs.into_iter().zip(take.tracks.iter().cloned()) {
+            let binding = video::Binding {
+                recording: take.recording.clone(),
+                track,
+            };
+            match spec {
+                #[cfg(any(target_os = "android", test))]
+                TrackSpec::AndroidScreen {
+                    label,
+                    settings,
+                    revision,
+                    #[cfg(test)]
+                    codec,
+                } => {
+                    let spec = video::Spec {
+                        participant_name: name.clone(),
+                        label,
+                        settings,
+                    };
+                    #[cfg(test)]
+                    let spawned = match codec {
+                        Some(codec) => video::Worker::spawn_test_android_screen_track(
+                            archive.clone(),
+                            plan.clone(),
+                            spec,
+                            binding,
+                            revision,
+                            codec,
+                        ),
+                        None => {
+                            #[cfg(target_os = "android")]
+                            {
+                                video::Worker::spawn_android_screen_track(
+                                    archive.clone(),
+                                    plan.clone(),
+                                    spec,
+                                    binding,
+                                    revision,
+                                )
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                Err(video::Error::Input)
+                            }
+                        }
+                    };
+                    #[cfg(not(test))]
+                    let spawned = video::Worker::spawn_android_screen_track(
+                        archive.clone(),
+                        plan.clone(),
+                        spec,
+                        binding,
+                        revision,
+                    );
+                    let (worker, input, updates) = spawned.map_err(Error::Video)?;
+                    take.workers.push(Worker::Video(worker, updates));
+                    take.inputs.push(Input::AndroidScreen(input));
+                }
+                #[cfg(any(target_os = "ios", test))]
+                TrackSpec::IosCamera {
+                    label,
+                    settings,
+                    orientation: _,
+                    #[cfg(test)]
+                    codec,
+                } => {
+                    let spec = video::Spec {
+                        participant_name: name.clone(),
+                        label,
+                        settings,
+                    };
+                    #[cfg(test)]
+                    let spawned = match codec {
+                        Some(codec) => video::Worker::spawn_synthetic_ios_camera_track(
+                            archive.clone(),
+                            plan.clone(),
+                            spec,
+                            binding,
+                            codec,
+                        ),
+                        None => video::Worker::spawn_ios_camera_track(
+                            archive.clone(),
+                            plan.clone(),
+                            spec,
+                            binding,
+                        ),
+                    };
+                    #[cfg(not(test))]
+                    let spawned = video::Worker::spawn_ios_camera_track(
+                        archive.clone(),
+                        plan.clone(),
+                        spec,
+                        binding,
+                    );
+                    let (worker, input, updates) = spawned.map_err(Error::Video)?;
+                    take.workers.push(Worker::Video(worker, updates));
+                    take.inputs.push(Input::Video(input));
+                }
+                #[cfg(any(target_os = "macos", test))]
+                TrackSpec::MacScreen {
+                    label,
+                    settings,
+                    revision,
+                    #[cfg(test)]
+                    codec,
+                } => {
+                    let spec = video::Spec {
+                        participant_name: name.clone(),
+                        label,
+                        settings,
+                    };
+                    #[cfg(test)]
+                    let spawned = match codec {
+                        Some(codec) => video::Worker::spawn_test_macos_screen_track(
+                            archive.clone(),
+                            plan.clone(),
+                            spec,
+                            binding,
+                            revision,
+                            codec,
+                        ),
+                        None => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                video::Worker::spawn_macos_screen_track(
+                                    archive.clone(),
+                                    plan.clone(),
+                                    spec,
+                                    binding,
+                                    revision,
+                                )
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Err(video::Error::Input)
+                            }
+                        }
+                    };
+                    #[cfg(not(test))]
+                    let spawned = video::Worker::spawn_macos_screen_track(
+                        archive.clone(),
+                        plan.clone(),
+                        spec,
+                        binding,
+                        revision,
+                    );
+                    let (worker, input, updates) = spawned.map_err(Error::Video)?;
+                    take.workers.push(Worker::Video(worker, updates));
+                    take.inputs.push(Input::MacScreen(input));
+                }
+                #[cfg(any(target_os = "macos", test))]
+                TrackSpec::MacCamera {
+                    label,
+                    settings,
+                    #[cfg(test)]
+                    codec,
+                } => {
+                    let spec = video::Spec {
+                        participant_name: name.clone(),
+                        label,
+                        settings,
+                    };
+                    #[cfg(test)]
+                    let spawned = match codec {
+                        Some(codec) => video::Worker::spawn_synthetic_macos_camera_track(
+                            archive.clone(),
+                            plan.clone(),
+                            spec,
+                            binding,
+                            codec,
+                        ),
+                        None => video::Worker::spawn_macos_camera_track(
+                            archive.clone(),
+                            plan.clone(),
+                            spec,
+                            binding,
+                        ),
+                    };
+                    #[cfg(not(test))]
+                    let spawned = video::Worker::spawn_macos_camera_track(
+                        archive.clone(),
+                        plan.clone(),
+                        spec,
+                        binding,
+                    );
+                    let (worker, input, updates) = spawned.map_err(Error::Video)?;
+                    take.workers.push(Worker::Video(worker, updates));
+                    take.inputs.push(Input::Video(input));
+                }
+                #[cfg(windows)]
+                TrackSpec::Screen { label, settings } => {
+                    let (w, i, s) = video::Worker::spawn_screen_track(
+                        archive.clone(),
+                        plan.clone(),
+                        video::Spec {
+                            participant_name: name.clone(),
+                            label,
+                            settings,
+                        },
+                        binding,
+                    )
+                    .map_err(Error::Video)?;
+                    take.workers.push(Worker::Video(w, s));
+                    take.inputs.push(Input::Video(i));
+                }
+                TrackSpec::Video { label, settings } => {
+                    let (w, i, s) = video::Worker::spawn_track(
+                        archive.clone(),
+                        plan.clone(),
+                        video::Spec {
+                            participant_name: name.clone(),
+                            label,
+                            settings,
+                        },
+                        binding,
+                    )
+                    .map_err(Error::Video)?;
+                    take.workers.push(Worker::Video(w, s));
+                    take.inputs.push(Input::Video(i));
+                }
+                TrackSpec::Audio { settings, .. } => {
+                    let (w, i, s) =
+                        audio::Worker::spawn(archive.clone(), plan.clone(), settings, binding)
+                            .map_err(Error::Audio)?;
+                    take.workers.push(Worker::Audio(w, s));
+                    take.inputs.push(Input::Audio(i));
+                }
+            }
+        }
+        for worker in &mut take.workers {
+            worker.prepared().await?;
+        }
+        Ok(take)
+    }
+    pub(crate) fn inputs(&self) -> Vec<Input> {
+        self.inputs.clone()
+    }
+    pub(crate) fn updates(&self) -> Vec<Updates> {
+        self.workers
+            .iter()
+            .map(|w| match w {
+                Worker::Video(_, s) => Updates::Video(s.clone()),
+                Worker::Audio(_, s) => Updates::Audio(s.clone()),
+            })
+            .collect()
+    }
+    pub(crate) fn source_failed(&mut self, index: usize, reason: String) {
+        if self.closing || index >= self.failures.len() {
+            return;
+        }
+        self.failures[index].get_or_insert_with(|| reason.chars().take(512).collect());
+        match &self.inputs[index] {
+            Input::Video(i) => i.fail(video::Error::Interrupted),
+            #[cfg(any(target_os = "macos", test))]
+            Input::MacScreen(i) => i.fail(video::Error::Interrupted),
+            #[cfg(any(target_os = "android", test))]
+            Input::AndroidScreen(i) => i.fail(video::Error::Interrupted),
+            Input::Audio(i) => i.fail(audio::Error::Interrupted),
+        }
+    }
+    pub(crate) fn statuses(&self) -> Vec<SourceStatus> {
+        if let Some(sources) = &self.final_sources {
+            return sources.clone();
+        }
+        self.workers
+            .iter()
+            .zip(&self.tracks)
+            .enumerate()
+            .map(|(index, (worker, track))| {
+                let (state, saved, captured, bytes, segments, error) = match worker {
+                    Worker::Video(_, s) => {
+                        let s = s.borrow();
+                        (
+                            match s.state {
+                                video::State::Saved => SourceState::Saved,
+                                video::State::Partial => SourceState::Partial,
+                                video::State::Failed => SourceState::Failed,
+                                video::State::Finalizing => SourceState::Finalizing,
+                                _ => SourceState::Recording,
+                            },
+                            s.saved_us as f64 / 1e6,
+                            s.captured_us as f64 / 1e6,
+                            s.bytes,
+                            s.segments,
+                            s.error.map(|e| e.to_string()),
+                        )
+                    }
+                    Worker::Audio(_, s) => {
+                        let s = s.borrow();
+                        (
+                            match s.state {
+                                audio::State::Saved => SourceState::Saved,
+                                audio::State::Partial => SourceState::Partial,
+                                audio::State::Failed => SourceState::Failed,
+                                audio::State::Finalizing => SourceState::Finalizing,
+                                _ => SourceState::Recording,
+                            },
+                            s.saved_us as f64 / 1e6,
+                            s.samples as f64 / f64::from(track.sample_rate.unwrap()),
+                            s.bytes,
+                            s.segments,
+                            s.error.map(|e| e.to_string()),
+                        )
+                    }
+                };
+                self.annotate(
+                    index,
+                    SourceStatus {
+                        track_id: track.track_id,
+                        label: track.label.clone(),
+                        kind: track.kind,
+                        state,
+                        saved_seconds: saved,
+                        captured_seconds: captured,
+                        bytes,
+                        segments,
+                        error,
+                        warning: None,
+                    },
+                )
+            })
+            .collect()
+    }
+    fn annotate(&self, index: usize, mut source: SourceStatus) -> SourceStatus {
+        if let Some(reason) = &self.failures[index] {
+            source.state = if source.segments > 0 {
+                SourceState::Partial
+            } else {
+                SourceState::Failed
+            };
+            source.error = Some(reason.clone());
+        }
+        source
+    }
+    pub(crate) fn video_updates(&self, index: usize) -> Option<watch::Receiver<video::Status>> {
+        match self.workers.get(index) {
+            Some(Worker::Video(_, updates)) => Some(updates.clone()),
+            _ => None,
+        }
+    }
+    pub(crate) fn start(&mut self, start: StartedTake) -> Result<()> {
+        if self.closing || self.started.is_some() || start.prepared().token() != self.plan.token() {
+            return Err(Error::State);
+        }
+        self.started = Some(start.clone());
+        for input in &self.inputs {
+            input.start(start.clone())?;
+        }
+        Ok(())
+    }
+    pub(crate) fn observe_clock(&self, sample: MeasuredClock) -> bool {
+        if self.closing
+            || self
+                .started
+                .as_ref()
+                .is_none_or(|start| sample.local_ms() < start.local_start_ms())
+        {
+            return false;
+        }
+        self.finalizer.observe_clock(&self.plan, sample)
+    }
+    fn begin_close(&mut self, stop: Option<StoppedTake>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        let valid = stop.filter(|stop| {
+            self.started.as_ref().is_some_and(|s| {
+                s.prepared().token() == stop.started().prepared().token()
+                    && s.local_start_ms() == stop.started().local_start_ms()
+                    && s.server_start_ms() == stop.started().server_start_ms()
+            })
+        });
+        if let Some(stop) = valid {
+            self.timing = Some(CaptureWindow {
+                start_ms: stop.started().local_start_ms(),
+                stop_ms: stop.local_stop_ms(),
+            });
+            for input in &self.inputs {
+                if let Err(error) = input.stop(stop.clone()) {
+                    self.issues.push(error.to_string());
+                }
+            }
+        } else {
+            self.issues
+                .push("Aufnahme ohne gültigen gemeinsamen Stop beendet.".into());
+        }
+        for worker in &self.workers {
+            worker.request_close();
+        }
+    }
+    pub(crate) fn request_close(&mut self, stop: Option<StoppedTake>) {
+        self.begin_close(stop);
+    }
+    fn failed(&self, index: usize, error: Error) -> SourceStatus {
+        let track = &self.tracks[index];
+        SourceStatus {
+            track_id: track.track_id,
+            label: track.label.clone(),
+            kind: track.kind,
+            state: SourceState::Failed,
+            saved_seconds: 0.,
+            captured_seconds: 0.,
+            bytes: 0,
+            segments: 0,
+            error: Some(error.to_string()),
+            warning: None,
+        }
+    }
+    fn end(&self, mut sources: Vec<SourceStatus>) -> End {
+        while sources.len() < self.tracks.len() {
+            sources.push(self.failed(sources.len(), Error::State));
+        }
+        sources = sources
+            .into_iter()
+            .enumerate()
+            .map(|(index, s)| self.annotate(index, s))
+            .collect();
+        let mut issues = self.issues.clone();
+        for source in &sources {
+            if let Some(error) = &source.error {
+                issues.push(error.clone());
+            }
+        }
+        End {
+            sources,
+            timing: self.timing,
+            issues,
+        }
+    }
+    pub(crate) async fn close(&mut self, stop: Option<StoppedTake>) -> Result<Report> {
+        self.begin_close(stop);
+        let mut sources = Vec::new();
+        for index in 0..self.workers.len() {
+            let result = self.workers[index].close().await;
+            sources.push(result.unwrap_or_else(|e| self.failed(index, e)));
+        }
+        let end = self.end(sources);
+        self.final_sources = Some(end.sources.clone());
+        self.finalizer.request(end);
+        let report = self.finalizer.join().await?;
+        // Worker Saved means an orderly writer stop. The fresh report also
+        // checks actual media coverage; never call a late/short track complete
+        // in the UI just because its writer accepted a valid shared Stop.
+        if let Some(window) = self.timing {
+            for source in self.final_sources.as_mut().unwrap() {
+                if source.state != SourceState::Saved {
+                    continue;
+                }
+                let tracks = report
+                    .tracks
+                    .iter()
+                    .filter(|t| t.track_id == source.track_id)
+                    .collect::<Vec<_>>();
+                let segments = report
+                    .segments
+                    .iter()
+                    .filter(|s| s.track_id == source.track_id)
+                    .collect::<Vec<_>>();
+                let tolerance = tracks
+                    .iter()
+                    .map(|t| t.frame_rate.map_or(250., |f| (2000. / f).max(250.)))
+                    .fold(250., f64::max);
+                let mut intervals = segments
+                    .iter()
+                    .filter_map(|s| {
+                        tracks.iter().find(|t| t.epoch_id == s.epoch_id).map(|t| {
+                            let at = t.local_start_ms + s.media_start_us as f64 / 1000.;
+                            (at, at + s.media_duration_us as f64 / 1000.)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let (mut end, mut missing, mut overlap) = (window.start_ms, 0., false);
+                for (at, to) in intervals {
+                    let at = at.max(window.start_ms);
+                    let to = to.min(window.stop_ms);
+                    if to <= at {
+                        continue;
+                    }
+                    overlap |= at < end - tolerance;
+                    missing += (at - end).max(0.);
+                    end = end.max(to);
+                }
+                missing += (window.stop_ms - end).max(0.);
+                let verified_bytes = segments.iter().map(|s| s.byte_length).sum::<u64>();
+                if segments.is_empty()
+                    || segments.len() != source.segments as usize
+                    || verified_bytes != source.bytes
+                    || tracks.is_empty()
+                    || overlap
+                    || missing > tolerance
+                {
+                    source.state = if segments.is_empty() {
+                        SourceState::Failed
+                    } else {
+                        SourceState::Partial
+                    };
+                    source.error=Some("Spur oder Aufnahmezeitraum nicht vollständig verifiziert. Teilbestand prüfen.".into());
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+impl Drop for Take {
+    fn drop(&mut self) {
+        self.begin_close(None);
+        let mut sources = Vec::new();
+        for index in 0..self.workers.len() {
+            let result = self.workers[index].close_blocking();
+            sources.push(result.unwrap_or_else(|e| self.failed(index, e)));
+        }
+        self.finalizer.request(self.end(sources));
+        let _ = self.finalizer.join_blocking();
+    }
+}
+
+#[cfg(test)]
+#[path = "media_take_tests.rs"]
+pub(crate) mod tests;

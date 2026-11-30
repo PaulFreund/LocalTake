@@ -29,9 +29,55 @@ describe("session clock", () => {
     const newPage = JSON.parse(JSON.stringify(reopened.snapshot(3000)));
     expect(oldPage.epoch).toBe("new");
     expect(newPage.epoch).toBe("new");
-    expect(oldPage.localMs + oldPage.offsetMs).toBeCloseTo(100, 5);
-    expect(newPage.localMs + newPage.offsetMs).toBeCloseTo(100, 5);
+    expect(
+      oldPage.localMs +
+        oldPage.offsetMs +
+        (5000 - oldPage.localMs) * oldPage.drift,
+    ).toBeCloseTo(100, 5);
+    expect(
+      newPage.localMs +
+        newPage.offsetMs +
+        (3000 - newPage.localMs) * newPage.drift,
+    ).toBeCloseTo(100, 5);
     expect(surviving.serverToLocal(100)).toBeCloseTo(5000, 5);
     expect(reopened.serverToLocal(100)).toBeCloseTo(3000, 5);
+  });
+  it("keeps the measured reference when later snapshots have no new probes", () => {
+    const clock = new SessionClock();
+    for (const t of [0, 1000, 2000])
+      clock.accept(t, t + 502, t + 502, t + 4, "epoch-a");
+
+    const first = clock.snapshot(3000);
+    const later = clock.snapshot(50_000);
+    expect(first.localMs).toBe(2002);
+    expect(later.localMs).toBe(first.localMs);
+    expect(later.offsetMs).toBe(first.offsetMs);
+    expect(later.samples).toBe(3);
+    expect(later.uncertaintyMs).toBe(first.uncertaintyMs);
+    expect(clock.toSession(50_000)).toBe(50_500);
+  });
+  it("does not refresh the stored reference with an excluded slow reply", () => {
+    const clock = new SessionClock();
+    for (const t of [0, 1000, 2000])
+      clock.accept(t, t + 502, t + 502, t + 4, "epoch-a");
+    clock.accept(20_000, 20_700, 20_700, 21_000, "epoch-a");
+
+    const snapshot = clock.snapshot(21_100);
+    expect(snapshot.localMs).toBe(2002);
+    expect(snapshot.samples).toBe(3);
+    expect(snapshot.uncertaintyMs).toBe(2);
+    expect(snapshot.offsetMs).toBe(500);
+    expect(clock.toSession(21_100)).toBe(21_600);
+  });
+  it("advances on a selected probe and retains the latest reference after an older reply", () => {
+    const clock = new SessionClock();
+    for (const t of [0, 1000, 2000, 30_000, 1500])
+      clock.accept(t, t + 502, t + 502, t + 4, "epoch-a");
+
+    const snapshot = clock.snapshot(90_000);
+    expect(snapshot.localMs).toBe(30_002);
+    expect(snapshot.samples).toBe(5);
+    expect(snapshot.epoch).toBe("epoch-a");
+    expect(clock.toSession(90_000)).toBe(90_500);
   });
 });

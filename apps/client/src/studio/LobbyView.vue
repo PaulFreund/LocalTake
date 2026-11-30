@@ -1,0 +1,367 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref } from "vue";
+import {
+  Check,
+  FolderOpen,
+  LogIn,
+  Plus,
+  Settings,
+  TriangleAlert,
+  VideoOff,
+  Volume2,
+} from "@lucide/vue";
+import { profiles } from "../capture/manager.js";
+import type { Quality } from "../capture/manager.js";
+import { Button } from "@/ui/components/button";
+import { Input } from "@/ui/components/input";
+import { Label } from "@/ui/components/label";
+import { Switch } from "@/ui/components/switch";
+import OptionSelect from "@/ui/patterns/OptionSelect.vue";
+import MissingSource from "./MissingSource.vue";
+import SourceRow from "./SourceRow.vue";
+import StreamVideo from "./StreamVideo.vue";
+import { act, studio } from "./state";
+
+// Lobby before the room: one card in the order of the native client and the
+// reference: room, name, recording folder, camera, microphone, consent, join.
+// The folder comes before the devices because the browser opens them only
+// after a writable folder exists.
+defineEmits<{ settings: [] }>();
+const levels = ref<Record<string, number>>({});
+// Sample every 50 ms and show each 150 ms window's peak, so short sounds
+// and syllables are not missed between two readings.
+let peaks: Record<string, number> = {};
+let ticks = 0;
+const timer = setInterval(() => {
+  for (const [id, value] of Object.entries(studio.value.capture.levels()))
+    peaks[id] = Math.max(peaks[id] ?? 0, value);
+  if (++ticks % 3) return;
+  levels.value = peaks;
+  peaks = {};
+}, 50);
+onBeforeUnmount(() => clearInterval(timer));
+const joining = ref(false);
+// Speaker test: a short rising tone on the system output. Opens no input.
+const testing = ref(false);
+const testSpeaker = async () => {
+  if (testing.value) return;
+  testing.value = true;
+  const context = new AudioContext();
+  try {
+    const tone = context.createOscillator();
+    const gain = context.createGain();
+    gain.gain.setValueAtTime(0.0001, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.2, context.currentTime + 0.05);
+    gain.gain.setValueAtTime(0.2, context.currentTime + 0.75);
+    gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.9);
+    tone.frequency.setValueAtTime(440, context.currentTime);
+    tone.frequency.setValueAtTime(660, context.currentTime + 0.45);
+    tone.connect(gain).connect(context.destination);
+    tone.start();
+    tone.stop(context.currentTime + 0.95);
+    await new Promise((resolve) => (tone.onended = resolve));
+  } finally {
+    await context.close();
+    testing.value = false;
+  }
+};
+const invited = () => !!studio.value.invite;
+const camera = computed(() =>
+  studio.value.capture.sources.find(
+    (s) => s.id === studio.value.capture.selectedCamera,
+  ),
+);
+const sourcesOf = (kind: "video" | "audio") =>
+  studio.value.capture.sources.filter((s) => s.kind === kind);
+const locked = () =>
+  Boolean(studio.value.storageChoosing || studio.value.sourcesChanging);
+const qualityText = (quality: Quality) =>
+  `${{ "720": "720p", "1080": "1080p", "2160": "4K" }[quality]} · ${profiles[quality].bitrate / 1e6} Mbit/s`;
+// Join is never blocked by devices or consent; missing parts are named.
+const missing = () => {
+  const s = studio.value;
+  if (!s.name.trim()) return "Name fehlt.";
+  if (!invited() && !s.roomName.trim()) return "Raumname fehlt.";
+  return "";
+};
+const notes = () => {
+  const s = studio.value;
+  const list: string[] = [];
+  if (!s.store) list.push("Ohne Aufnahmeordner kannst du nicht aufnehmen.");
+  else if (!s.sources.length)
+    list.push("Ohne Kamera und Mikrofon wirst du nicht aufgenommen.");
+  else if (!s.armed)
+    list.push("Aufnahme noch nicht freigegeben – im Raum nachholbar.");
+  return list;
+};
+const enter = () =>
+  act(async () => {
+    joining.value = true;
+    try {
+      if (invited()) await studio.value.joinRoom();
+      else await studio.value.createRoom();
+    } finally {
+      joining.value = false;
+    }
+  });
+</script>
+
+<template>
+  <section
+    class="flex min-h-0 flex-1 justify-center overflow-y-auto p-3 sm:p-6"
+    aria-label="Lobby"
+  >
+    <div
+      class="grid h-fit w-full max-w-5xl gap-6 rounded-2xl border bg-card p-4 sm:p-6 md:grid-cols-[minmax(0,1fr)_24rem]"
+    >
+      <!-- Left: the picture once a camera is open; nothing is opened without a folder. -->
+      <div class="flex flex-col gap-3">
+        <div
+          class="relative overflow-hidden rounded-xl bg-neutral-950"
+          :class="camera ? 'aspect-video' : 'h-32'"
+        >
+          <StreamVideo
+            v-if="camera"
+            :stream="camera.stream"
+            muted
+            :hidden="studio.capture.camMuted"
+          />
+          <div
+            v-else
+            class="absolute inset-0 flex items-center gap-4 px-5 text-neutral-300"
+          >
+            <span
+              class="grid size-14 shrink-0 place-items-center rounded-full bg-neutral-800"
+              ><VideoOff class="size-6" aria-hidden="true"
+            /></span>
+            <span class="flex flex-col gap-1 text-sm">
+              <span class="font-medium text-neutral-100"
+                >Keine Kamera offen</span
+              >
+              <span class="text-xs text-neutral-400">{{
+                studio.store
+                  ? "Kamera rechts wählen."
+                  : "Die Kamera öffnet sich, sobald ein Aufnahmeordner gewählt ist."
+              }}</span>
+            </span>
+          </div>
+          <span
+            v-if="camera"
+            class="absolute bottom-3 left-3 rounded-full bg-black/60 px-2 py-0.5 text-xs text-white"
+            >{{ studio.name || "Du" }} · {{ camera.settings.height }}p</span
+          >
+        </div>
+
+      </div>
+
+      <!-- Right: the steps in order. -->
+      <form class="flex flex-col gap-4" @submit.prevent="enter">
+        <div>
+          <h1 class="text-xl font-semibold">Geräte prüfen</h1>
+          <p v-if="invited()" class="text-sm text-muted-foreground">
+            Du wurdest in einen Raum eingeladen.
+          </p>
+        </div>
+
+        <div class="flex flex-col gap-1.5">
+          <Label for="lobby-name">Dein Name</Label>
+          <Input
+            id="lobby-name"
+            autocomplete="nickname"
+            placeholder="Name für die Teilnehmerliste"
+            :maxlength="60"
+            :model-value="studio.name"
+            @update:model-value="studio.setName(String($event))"
+          />
+        </div>
+        <div v-if="!invited()" class="flex flex-col gap-1.5">
+          <Label for="lobby-room">Raumname</Label>
+          <Input
+            id="lobby-room"
+            placeholder="z. B. Folge 12"
+            :maxlength="60"
+            :model-value="studio.roomName"
+            @update:model-value="
+              studio.roomName = String($event);
+              studio.changed();
+            "
+          />
+        </div>
+
+        <!-- Recording folder -->
+        <div
+          class="flex items-center gap-3 rounded-lg border px-3 py-2"
+          :class="studio.store ? '' : 'border-amber-500/40 bg-amber-500/10'"
+        >
+          <FolderOpen
+            class="size-5 shrink-0"
+            :class="studio.store ? 'text-muted-foreground' : 'text-amber-500'"
+            aria-hidden="true"
+          />
+          <div class="min-w-0 flex-1">
+            <p class="text-xs text-muted-foreground">Aufnahmeordner</p>
+            <p
+              class="truncate text-sm"
+              :class="{ 'text-amber-500': !studio.store }"
+            >
+              {{
+                studio.store
+                  ? studio.storageKind === "folder"
+                    ? studio.store.root.name
+                    : "Testablage"
+                  : "Noch nicht gewählt"
+              }}
+            </p>
+          </div>
+          <Check
+            v-if="studio.store"
+            class="size-4 text-emerald-500"
+            aria-label="Gewählt"
+          />
+          <Button
+            type="button"
+            size="sm"
+            :variant="studio.store ? 'ghost' : 'default'"
+            :disabled="
+              studio.storageChoosing || !!studio.busy || !studio.folderSupported
+            "
+            @click="act(() => studio.folder())"
+            >{{ studio.store ? "Ändern" : "Ordner wählen" }}</Button
+          >
+        </div>
+        <p
+          v-if="!studio.folderSupported"
+          class="text-sm text-destructive"
+          role="alert"
+        >
+          Dieser Browser bietet keine Ordnerfreigabe an. Bitte Desktop-Chrome
+          oder Edge verwenden.
+        </p>
+
+        <!-- Devices: open only with a folder (no camera is opened before). -->
+        <div v-if="studio.store" class="flex flex-col gap-2">
+          <template v-for="kind in ['video', 'audio'] as const" :key="kind">
+            <MissingSource
+              v-if="!sourcesOf(kind).length"
+              :kind="kind"
+              :locked="locked()"
+            />
+            <SourceRow
+              v-for="source in sourcesOf(kind)"
+              :key="source.slotId || source.id"
+              :source="source"
+              :level="levels[source.id] || 0"
+              :locked="locked()"
+            />
+          </template>
+          <OptionSelect
+            v-if="!invited()"
+            aria-label="Aufnahmequalität"
+            class="w-full"
+            :model-value="studio.quality"
+            :disabled="!studio.qualityEditable"
+            @update:model-value="
+              act(() => studio.setQuality($event as Quality))
+            "
+          >
+            <option
+              v-for="q in ['720', '1080', '2160'] as const"
+              :key="q"
+              :value="q"
+            >
+              Aufnahmequalität {{ qualityText(q) }}
+            </option>
+          </OptionSelect>
+          <!-- Consent: recording only after the automatic check and this switch. -->
+          <Label
+            class="justify-between rounded-lg border px-3 py-2 font-normal"
+          >
+            <span class="flex flex-col gap-0.5">
+              <span class="text-sm">Aufnahme freigeben</span>
+              <span
+                class="text-xs"
+                :class="
+                  studio.readinessError
+                    ? 'text-destructive'
+                    : 'text-muted-foreground'
+                "
+                role="status"
+                >{{ studio.readinessReason }}</span
+              >
+            </span>
+            <Switch
+              :model-value="studio.armed"
+              :disabled="!studio.probePassed"
+              @update:model-value="act(() => studio.arm($event))"
+            />
+          </Label>
+        </div>
+
+        <ul
+          v-if="notes().length"
+          class="flex flex-col gap-1 text-sm text-amber-500"
+        >
+          <li v-for="note in notes()" :key="note" class="flex gap-2">
+            <TriangleAlert
+              class="mt-0.5 size-4 shrink-0"
+              aria-hidden="true"
+            />{{ note }}
+          </li>
+        </ul>
+        <Button
+          type="submit"
+          size="lg"
+          :disabled="!!missing() || joining || !!studio.busy"
+        >
+          <LogIn aria-hidden="true" />{{
+            joining
+              ? "Beitritt läuft …"
+              : invited()
+                ? "Studio betreten"
+                : "Raum erstellen"
+          }}
+        </Button>
+        <p v-if="missing()" class="-mt-2 text-sm text-muted-foreground">
+          {{ missing() }}
+        </p>
+        <div class="flex flex-wrap gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            :disabled="testing"
+            @click="testSpeaker"
+            ><Volume2 aria-hidden="true" />{{
+              testing ? "Testton läuft …" : "Lautsprecher testen"
+            }}</Button
+          >
+          <Button
+            v-if="studio.store"
+            type="button"
+            variant="ghost"
+            size="sm"
+            :disabled="locked()"
+            @click="act(() => studio.addExtra('video'))"
+            ><Plus aria-hidden="true" />Weitere Kamera</Button
+          >
+          <Button
+            v-if="studio.store"
+            type="button"
+            variant="ghost"
+            size="sm"
+            :disabled="locked()"
+            @click="act(() => studio.addExtra('audio'))"
+            ><Plus aria-hidden="true" />Weiteres Mikrofon</Button
+          >
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            @click="$emit('settings')"
+            ><Settings aria-hidden="true" />Alle Einstellungen</Button
+          >
+        </div>
+      </form>
+    </div>
+  </section>
+</template>

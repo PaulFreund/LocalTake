@@ -1,0 +1,99 @@
+[package]
+name = "localtake-native-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[features]
+# Session-owned transport; media slots stay inactive without OS adapters.
+# This does not supply capture, codecs, playback or original storage.
+rtc = ["dep:async-trait", "dep:bytes", "dep:rtc", "dep:webrtc"]
+originals = ["dep:bytes", "dep:chrono", "dep:mp4", "dep:ryu-js"]
+# Opt-in synthetic file-cost probe; absent from normal client builds.
+originals-profiling = ["originals"]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+base64 = "0.22"
+bytes = { version = "1", optional = true }
+chrono = { version = "=0.4.45", default-features = false, features = ["std"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+mp4 = { version = "=0.14.0", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rtc = { version = "=0.21.1", default-features = false, optional = true }
+ryu-js = { version = "=1.0.3", optional = true }
+serde = { version = "1", features = ["derive"] }
+# Persisted clock/window values must deserialize to the same binary64 value.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "io-std"] }
+tokio-tungstenite = "0.29"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+webrtc = { version = "=0.21.1", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
+
+# The native Unix certificate probe does not read Android's platform trust
+# manager. Use the bundled public roots for both HTTPS and WSS on Android;
+# platform/user-provided Android trust anchors need a separate adapter.
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+localtake-server = { path = "../../apps/server" }
+
+[[example]]
+name = "rtc_probe"
+required-features = ["rtc"]
+
+[[example]]
+name = "archive_probe"
+required-features = ["originals"]
+
+[[example]]
+name = "audio_export"
+required-features = ["originals"]
+
+[[example]]
+name = "video_export"
+required-features = ["originals"]
+
+[[example]]
+name = "recording_export"
+required-features = ["originals"]
+
+[[example]]
+name = "recording_export_checkpoint"
+required-features = ["originals"]
+
+[[example]]
+name = "session_export"
+required-features = ["originals"]
+
+[[example]]
+name = "web_archive_check"
+required-features = ["originals"]
+
+[[example]]
+name = "web_archive_export"
+required-features = ["originals"]
+
+[[example]]
+name = "web_archive_originals_check"
+required-features = ["originals"]
+
+[[example]]
+name = "originals_import"
+required-features = ["originals"]
+
+[[example]]
+name = "partial_originals_import"
+required-features = ["originals"]
+

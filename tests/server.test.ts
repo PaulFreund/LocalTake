@@ -215,12 +215,15 @@ describe("coordinator over real WebSockets", () => {
     const badEncoding = once(invalidUtf8.ws, "close");
     invalidUtf8.ws.send(Buffer.from([0xff]), { binary: false });
     expect((await badEncoding)[0]).toBe(1007);
-    const flood = await f.connect(f.host, "Host");
-    const closed = once(flood.ws, "close");
-    for (let i = 0; i < 301; i++) flood.send({ type: "clock.probe", t1: i });
-    const [code, reason] = await closed;
-    expect(code).toBe(1008);
-    expect(reason.toString()).toBe("Rate limit");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const flood = await f.connect(f.host, "Host");
+      const closed = once(flood.ws, "close");
+      // Leave valid frames unread when the rate limit closes the connection.
+      for (let i = 0; i < 320; i++) flood.send({ type: "clock.probe", t1: i });
+      const [code, reason] = await closed;
+      expect(code).toBe(1008);
+      expect(reason.toString()).toBe("Rate limit");
+    }
   });
   it("normalizes media, forwards explicit null ICE candidates, and keeps clocks responsive after invalid messages", async () => {
     const f = await fixture();

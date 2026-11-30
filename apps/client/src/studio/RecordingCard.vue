@@ -104,7 +104,7 @@ const segments = () =>
     </CardContent>
     <CardFooter class="flex-wrap gap-2 px-4">
       <Button
-        v-if="!inventory.transferredTo"
+        v-if="!inventory.transferredTo || inventory.archive"
         variant="outline"
         size="sm"
         :disabled="!idle"

@@ -19,6 +19,9 @@ ARG CARGO_BUILD_JOBS=1
 ENV CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
 COPY Cargo.toml Cargo.lock ./
 COPY apps/server apps/server
+COPY apps/native apps/native
+COPY packages/native-core packages/native-core
+COPY third_party/i-slint-backend-android-activity third_party/i-slint-backend-android-activity
 RUN cargo build --release --locked --bin localtake-server
 
 FROM alpine:3.22

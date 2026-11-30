@@ -2,7 +2,7 @@ import type { Credentials } from "../../../../packages/protocol/src/index.js";
 
 export type SavedRoom = { credentials: Credentials; name: string };
 const key = "localtake-rooms";
-const isSavedRoom = (value: unknown): value is SavedRoom => {
+export const isSavedRoom = (value: unknown): value is SavedRoom => {
   const room = value as SavedRoom | null;
   return Boolean(
     room &&

@@ -84,6 +84,8 @@ it("releases every worker and the recording lock when a later source cannot init
     root: {},
     initialize: vi.fn(async () => {}),
     finish: vi.fn(async () => {}),
+    // Clock observations run every 10 s while recording.
+    observeClock: vi.fn(async () => 0),
   } as unknown as LocalStore;
   const capture = Object.assign(new EventTarget(), {
     audioContext: async () => ({ audioWorklet: { addModule: async () => {} } }),
@@ -148,6 +150,8 @@ it("terminates a timed-out recorder before scanning and ignores late success mes
     root: {},
     initialize: vi.fn(async () => {}),
     finish: vi.fn(async () => {}),
+    // Clock observations run every 10 s while recording.
+    observeClock: vi.fn(async () => 0),
   } as unknown as LocalStore;
   const capture = Object.assign(new EventTarget(), {
     audioContext: async () => ({ audioWorklet: { addModule: async () => {} } }),
@@ -220,15 +224,16 @@ it("waits for pending session metadata before writing the completion used by aut
   expect(store.event).toHaveBeenCalledOnce();
 });
 
-async function finalizationFixture(activate = true) {
+async function finalizationFixture(activate = true, sourceCount = 1) {
   vi.useFakeTimers();
-  let worker!: FakeWorker;
+  const workers: FakeWorker[] = [];
   class FakeWorker {
     onmessage?: (event: any) => void;
+    onerror?: (event: { message: string }) => void;
     terminated = false;
     messages: string[] = [];
     constructor() {
-      worker = this;
+      workers.push(this);
     }
     postMessage(message: any) {
       this.messages.push(message.type);
@@ -258,6 +263,8 @@ async function finalizationFixture(activate = true) {
     root: {},
     initialize: vi.fn(async () => {}),
     finish: vi.fn(async () => {}),
+    // Clock observations run every 10 s while recording.
+    observeClock: vi.fn(async () => 0),
   } as unknown as LocalStore;
   const capture = Object.assign(new EventTarget(), {
     audioContext: async () => ({ audioWorklet: { addModule: async () => {} } }),
@@ -268,14 +275,20 @@ async function finalizationFixture(activate = true) {
     kind: "video",
     track: {
       readyState: "live",
+      stop: vi.fn(),
       getSettings: () => ({ width: 640, height: 360 }),
     },
   } as unknown as CaptureSource;
+  const sources = Array.from({ length: sourceCount }, (_, index) =>
+    index
+      ? { ...source, id: crypto.randomUUID(), label: `Camera ${index + 1}` }
+      : source,
+  );
   const session = new RecordingSession(
     store,
     capture,
     { snapshot: () => ({}) } as unknown as SessionClock,
-    [source],
+    sources,
     crypto.randomUUID(),
     crypto.randomUUID(),
     "Test",
@@ -283,9 +296,9 @@ async function finalizationFixture(activate = true) {
   );
   if (activate) await session.start();
   else await session.prepare();
-  const status = (segments: number, state = "finalizing") => ({
-    trackId: source.id,
-    label: source.label,
+  const status = (segments: number, state = "finalizing", index = 0) => ({
+    trackId: sources[index].id,
+    label: sources[index].label,
     kind: "video",
     state,
     savedSeconds: segments * 2,
@@ -293,8 +306,117 @@ async function finalizationFixture(activate = true) {
     bytes: segments * 1000,
     segments,
   });
-  return { worker, store, session, source, status };
+  return { worker: workers[0], workers, store, session, source, status };
 }
+
+it.each(["finished", "error"])(
+  "releases a %s source without stopping the remaining recorder or live capture",
+  async (outcome) => {
+    const f = await finalizationFixture(true, 2);
+    f.workers[0].emit({ type: "progress", status: f.status(2, "recording") });
+    f.workers[1].emit({
+      type: "progress",
+      status: f.status(2, "recording", 1),
+    });
+    if (outcome === "error")
+      f.worker.onerror?.({ message: "Synthetic source failure" });
+    else
+      f.worker.emit({
+        type: "finished",
+        status: {
+          ...f.status(3, "partial"),
+          error: "Synthetic source failure",
+        },
+      });
+    expect(f.worker.terminated).toBe(true);
+    expect(f.workers[1].terminated).toBe(false);
+    expect(f.session.status.state).toBe("recording");
+    expect(f.source.track.stop).not.toHaveBeenCalled();
+    expect(f.store.finish).not.toHaveBeenCalled();
+    const stopped = f.session.stop();
+    f.workers[1].emit({ type: "finished", status: f.status(3, "saved", 1) });
+    await stopped;
+    expect(f.workers.every((w) => w.terminated)).toBe(true);
+    expect(f.store.finish).toHaveBeenCalledOnce();
+  },
+);
+
+it("requests source shutdown on a worker error status and waits for its queued writes", async () => {
+  const f = await finalizationFixture(true, 2);
+  f.worker.emit({
+    type: "progress",
+    status: { ...f.status(2, "failed"), error: "Synthetic write failure" },
+  });
+  expect(f.worker.messages).toContain("stop");
+  expect(f.worker.terminated).toBe(false);
+  expect(f.workers[1].terminated).toBe(false);
+  f.worker.emit({ type: "finished", status: f.status(3, "partial") });
+  expect(f.worker.terminated).toBe(true);
+  expect(f.session.status.sources[0].error).toBe("Synthetic write failure");
+  const stopped = f.session.stop();
+  f.workers[1].emit({ type: "finished", status: f.status(3, "saved", 1) });
+  await stopped;
+});
+
+it("bounds a stalled completion write and never reports saved before durability", async () => {
+  const f = await finalizationFixture();
+  let release!: () => void;
+  vi.mocked(f.store.finish).mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  );
+  const errors: string[] = [];
+  f.session.addEventListener("error", (event) =>
+    errors.push((event as CustomEvent).detail),
+  );
+  let stopped = false;
+  const pending = f.session.stop().then(() => {
+    stopped = true;
+  });
+  f.worker.emit({ type: "finished", status: f.status(3, "saved") });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.store.finish).toHaveBeenCalledOnce();
+  expect(f.session.status.state).toBe("finalizing");
+  await vi.advanceTimersByTimeAsync(30_000);
+  await pending;
+  expect(stopped).toBe(true);
+  expect(f.session.status.state).toBe("partial");
+  expect(errors.join(" ")).toContain("Aufnahmeabschluss speichern");
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.session.status.state).toBe("partial");
+});
+
+it("settles a stalled metadata job as partial before completing the local stop", async () => {
+  const f = await finalizationFixture();
+  let release!: () => void;
+  f.store.event = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  );
+  const event = f.session.event("mic-mute", { muted: true });
+  const pending = f.session.stop();
+  f.worker.emit({ type: "finished", status: f.status(3, "saved") });
+  await vi.advanceTimersByTimeAsync(29_999);
+  expect(f.store.finish).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await pending;
+  expect(f.session.status.state).toBe("partial");
+  expect(f.store.finish).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({
+      issues: expect.arrayContaining([
+        expect.stringContaining("Aufnahmemetadaten abschließen"),
+      ]),
+    }),
+  );
+  release();
+  await event;
+});
 
 it.each(["io", "segments"])(
   "allows slow but progressing %s to finish after the old 30-second cutoff",
@@ -448,4 +570,198 @@ it("enforces the two-minute overall limit even if I/O keeps changing", async () 
   expect(f.session.status.state).toBe("partial");
   expect(f.store.finish).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("reports missing media activity during a take and drains only the stalled source", async () => {
+  const f = await finalizationFixture(true, 2);
+  f.store.clock = vi.fn(async () => {});
+  const requests = vi.spyOn(f.worker, "postMessage");
+  const frozen = { ...f.status(1, "recording"), capturedSeconds: 2 };
+  f.worker.emit({ type: "progress", status: { ...frozen } });
+  f.workers[1].emit({
+    type: "progress",
+    status: { ...f.status(1, "recording", 1), capturedSeconds: 2 },
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(f.worker.messages).not.toContain("stop");
+    f.workers[1].emit({
+      type: "progress",
+      status: { ...f.status(4, "recording", 1), capturedSeconds: 8 },
+    });
+    // Metadata movement, unchanged status and repeated start messages are not
+    // proof that this source has captured or committed any new media.
+    f.worker.emit({
+      type: "performance",
+      metrics: {
+        queuedBytes: 1000,
+        peakQueuedBytes: 1000,
+        savedBehindSeconds: 0,
+        ioStage: "clock.json: Schließen",
+        ioStartedAtMs: performance.now(),
+      },
+    });
+    f.worker.emit({ type: "progress", status: { ...frozen } });
+    f.worker.emit({ type: "media-start", localStartMs: performance.now() });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.worker.messages).not.toContain("stop");
+    const request = requests.mock.calls.find(([m]) => m.type === "health")![0];
+    f.worker.emit({
+      type: "health",
+      requestId: request.requestId,
+      status: { ...frozen },
+    });
+    expect(f.worker.messages).toContain("stop");
+    expect(f.workers[1].messages).not.toContain("stop");
+    expect(f.workers.every((worker) => !worker.terminated)).toBe(true);
+    expect(f.source.track.stop).not.toHaveBeenCalled();
+    expect(f.store.finish).not.toHaveBeenCalled();
+    expect(f.session.status.state).toBe("recording");
+    expect(f.session.status.sources[0]).toMatchObject({
+      ...frozen,
+      state: "partial",
+      error: expect.stringContaining("Keine neuen Aufnahmedaten"),
+    });
+    f.worker.emit({
+      type: "finished",
+      status: { ...f.status(1, "saved"), capturedSeconds: 2 },
+    });
+    expect(f.worker.terminated).toBe(true);
+    expect(f.workers[1].terminated).toBe(false);
+    expect(f.session.status.sources[0].state).toBe("partial");
+    expect(f.session.status.sources[0].error).toContain(
+      "Keine neuen Aufnahmedaten",
+    );
+  } finally {
+    const stopped = f.session.stop();
+    for (const [index, worker] of f.workers.entries())
+      if (!worker.terminated)
+        worker.emit({
+          type: "finished",
+          status: { ...f.status(4, "saved", index), capturedSeconds: 8 },
+        });
+    await stopped;
+    requests.mockRestore();
+    expect(vi.getTimerCount()).toBe(0);
+  }
+});
+
+it("bounds missing media activity before the first sample and preserves its cause through a stalled drain", async () => {
+  const f = await finalizationFixture();
+  f.store.clock = vi.fn(async () => {});
+  try {
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(f.worker.messages).not.toContain("stop");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.worker.messages).toContain("health");
+    expect(f.worker.messages).not.toContain("stop");
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(f.worker.messages).not.toContain("stop");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.worker.messages).toContain("stop");
+    expect(f.worker.terminated).toBe(false);
+    expect(f.session.status.sources[0]).toMatchObject({
+      state: "failed",
+      savedSeconds: 0,
+      capturedSeconds: 0,
+      bytes: 0,
+      segments: 0,
+      error: expect.stringContaining("antwortet nicht auf die Zustandsprüfung"),
+    });
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(f.worker.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.worker.terminated).toBe(true);
+    const error = f.session.status.sources[0].error;
+    expect(error).toContain("antwortet nicht auf die Zustandsprüfung");
+    expect(error).toContain("Abschlusszeit überschritten");
+    expect(f.store.finish).not.toHaveBeenCalled();
+    f.worker.emit({ type: "finished", status: f.status(20, "saved") });
+    expect(f.session.status.sources[0].error).toBe(error);
+    expect(f.session.status.sources[0].segments).toBe(0);
+  } finally {
+    const stopped = f.session.stop();
+    if (!f.worker.terminated)
+      f.worker.emit({ type: "finished", status: f.status(0, "failed") });
+    await stopped;
+    expect(vi.getTimerCount()).toBe(0);
+  }
+});
+
+it("renews media activity on actual capture or verified segment progress and cancels it on stop", async () => {
+  const f = await finalizationFixture();
+  f.store.clock = vi.fn(async () => {});
+  try {
+    for (let step = 1; step <= 4; step++) {
+      await vi.advanceTimersByTimeAsync(7999);
+      f.worker.emit({
+        type: "progress",
+        status: {
+          ...f.status(step * 4, "recording"),
+          capturedSeconds: step * 8,
+        },
+      });
+      expect(f.worker.messages).not.toContain("stop");
+      expect(f.worker.terminated).toBe(false);
+      expect(f.session.status.sources[0].error).toBeUndefined();
+    }
+  } finally {
+    const stopped = f.session.stop();
+    f.worker.emit({
+      type: "finished",
+      status: { ...f.status(16, "saved"), capturedSeconds: 32 },
+    });
+    await stopped;
+    expect(vi.getTimerCount()).toBe(0);
+  }
+});
+
+it("checks fresh media activity after delayed notifications and ignores an old health reply", async () => {
+  const f = await finalizationFixture();
+  f.store.clock = vi.fn(async () => {});
+  const requests = vi.spyOn(f.worker, "postMessage");
+  f.worker.emit({
+    type: "progress",
+    status: { ...f.status(1, "recording"), capturedSeconds: 2 },
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(8000);
+    const request = requests.mock.calls.find(([m]) => m.type === "health")![0];
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(f.worker.messages).not.toContain("stop");
+    f.worker.emit({
+      type: "health",
+      requestId: request.requestId,
+      status: { ...f.status(1, "recording"), capturedSeconds: 8 },
+    });
+    expect(f.session.status.sources[0].capturedSeconds).toBe(8);
+    await vi.advanceTimersByTimeAsync(8000);
+    const latest = requests.mock.calls
+      .filter(([m]) => m.type === "health")
+      .at(-1)![0];
+    expect(latest.requestId).not.toBe(request.requestId);
+    f.worker.emit({
+      type: "health",
+      requestId: request.requestId,
+      status: { ...f.status(1, "recording"), capturedSeconds: 2 },
+    });
+    expect(f.session.status.sources[0].capturedSeconds).toBe(8);
+    f.worker.emit({
+      type: "health",
+      requestId: latest.requestId,
+      status: { ...f.status(4, "recording"), capturedSeconds: 8 },
+    });
+    expect(f.session.status.sources[0].savedSeconds).toBe(8);
+    expect(f.worker.messages).not.toContain("stop");
+    expect(f.worker.terminated).toBe(false);
+  } finally {
+    const stopped = f.session.stop();
+    f.worker.emit({
+      type: "finished",
+      status: { ...f.status(4, "saved"), capturedSeconds: 8 },
+    });
+    await stopped;
+    requests.mockRestore();
+    expect(vi.getTimerCount()).toBe(0);
+  }
 });

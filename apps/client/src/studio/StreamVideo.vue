@@ -9,6 +9,8 @@ const props = defineProps<{
   muted?: boolean;
   /** Keeps the element playing (remote audio) while the picture is off. */
   hidden?: boolean;
+  /** View only: crop to the tile instead of showing the whole picture. */
+  fill?: boolean;
 }>();
 const video = ref<HTMLVideoElement>();
 const blocked = ref(false);
@@ -41,8 +43,8 @@ const unblock = () =>
     autoplay
     playsinline
     :muted="muted"
-    class="absolute inset-0 size-full object-contain"
-    :class="{ 'opacity-0': hidden }"
+    class="absolute inset-0 size-full"
+    :class="[fill ? 'object-cover' : 'object-contain', { 'opacity-0': hidden }]"
   />
   <Button
     v-if="blocked && !muted"

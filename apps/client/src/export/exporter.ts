@@ -8,10 +8,12 @@ import {
   Output,
   StreamTarget,
 } from "mediabunny";
+import { z } from "zod";
 import {
   directory,
   sha256,
   inventoryFingerprint,
+  canonicalInventoryProfile,
   replaceJson,
   readStableFile,
   retrying,
@@ -21,15 +23,107 @@ import {
   type StoredInventory,
   type ExportFile,
   type LocalStore,
+  type Catalog,
+  type InventoryFingerprintProfile,
 } from "../storage/store.js";
 import { safeFolderName, sessionStamp, takePath } from "../storage/layout.js";
 export { safeFolderName, sessionStamp } from "../storage/layout.js";
 import { wavHeader } from "../recorder/wav.js";
-import type {
-  Inventory,
-  Segment,
-  TrackMeta,
+import {
+  screenPreviewSource,
+  type ScreenPreviewSource,
+} from "./screen-preview-color.js";
+import {
+  backgroundStorage,
+  nativeHandle,
+  storageActivity,
+} from "../storage/activity.js";
+import {
+  idSchema,
+  recordingMetaSchema,
+  trackMetaSchema,
+  type Inventory,
+  type Segment,
+  type TrackMeta,
 } from "../../../../packages/protocol/src/index.js";
+
+const exportName = z
+  .string()
+  .max(255)
+  .regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/);
+const exportMarkerSchema = z.object({
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  files: z.array(
+    z.object({
+      name: exportName,
+      bytes: z.number().int().positive(),
+      chunks: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1),
+    }),
+  ),
+});
+const timelineSchema = z.object({
+  formatVersion: z.literal(1),
+  recording: recordingMetaSchema,
+  complete: z.boolean(),
+  issues: z.array(z.string()),
+  tracks: z.array(trackMetaSchema),
+  outputs: z.array(
+    z.object({
+      file: exportName,
+      trackId: idSchema,
+      epochId: idSchema,
+      mediaStartUs: z.number().finite().nonnegative(),
+      localStartMs: z.number().finite(),
+      durationUs: z.number().finite().positive(),
+    }),
+  ),
+});
+const rebuildableExport = (error: unknown) =>
+  (error as DOMException).name === "NotFoundError" ||
+  error instanceof SyntaxError ||
+  (error instanceof Error &&
+    error.message.startsWith("Exportdatei verändert oder unvollständig:"));
+
+// A preview hint is tied to an exact output/track/epoch in the export timeline.
+// Unknown, malformed or conflicting metadata never opts a file into correction.
+export async function exportScreenPreviews(folder: FileSystemDirectoryHandle) {
+  const hints = new Map<string, ScreenPreviewSource>(),
+    seen = new Set<string>();
+  let metadata: FileSystemDirectoryHandle;
+  try {
+    metadata = await folder.getDirectoryHandle("metadata");
+  } catch (error) {
+    if ((error as DOMException).name === "NotFoundError") return hints;
+    throw error;
+  }
+  for await (const entry of metadata.values()) {
+    if (entry.kind !== "file" || !entry.name.endsWith("timeline.json"))
+      continue;
+    let timeline: z.infer<typeof timelineSchema>;
+    try {
+      const saved = await readStableFile(metadata, entry.name, 4 * 1024 * 1024);
+      timeline = timelineSchema.parse(
+        JSON.parse(new TextDecoder().decode(saved.bytes)),
+      );
+    } catch {
+      continue;
+    }
+    for (const output of timeline.outputs) {
+      if (seen.has(output.file)) {
+        hints.delete(output.file);
+        continue;
+      }
+      seen.add(output.file);
+      const tracks = timeline.tracks.filter(
+        (t) => t.trackId === output.trackId && t.epochId === output.epochId,
+      );
+      if (tracks.length !== 1 || !output.file.endsWith(".mp4")) continue;
+      const hint = screenPreviewSource(tracks[0]);
+      if (hint) hints.set(output.file, hint);
+    }
+  }
+  return hints;
+}
 
 // Export files can always be rebuilt from verified originals. Retry with a new
 // writable and muxer: a stream whose close() failed cannot be reused safely.
@@ -68,6 +162,43 @@ export async function exportRecording(
   folderName?: string,
   namespace = "",
 ) {
+  const nested =
+    storageActivity(root)?.running || storageActivity(store.root)?.running;
+  if (nested)
+    return exportRecordingUnlocked(
+      store,
+      inventory,
+      root,
+      progress,
+      folderName,
+      namespace,
+    );
+  const folder = await backgroundStorage(
+    [store.root, root],
+    "Aufnahme exportieren",
+    async (activity) => {
+      const release = await holdOriginals(inventory.recording, activity.signal);
+      activity.hold(release);
+      return exportRecordingUnlocked(
+        store.withActivity(activity),
+        inventory,
+        activity.directory(root),
+        progress,
+        folderName,
+        namespace,
+      );
+    },
+  );
+  return nativeHandle(folder);
+}
+async function exportRecordingUnlocked(
+  store: LocalStore,
+  inventory: Inventory,
+  root: FileSystemDirectoryHandle,
+  progress: (text: string) => void,
+  folderName?: string,
+  namespace = "",
+) {
   const folder = await directory(
     root,
     folderName === undefined
@@ -79,26 +210,93 @@ export async function exportRecording(
   );
   const metadata = await directory(folder, ["metadata"], true);
   const fingerprint = await inventoryFingerprint(inventory);
+  const archive = (inventory as StoredInventory).archive;
+  const archiveMatches =
+    archive &&
+    archive.fingerprint ===
+      (await inventoryFingerprint(inventory, archive.fingerprintProfile));
+  const archivedMarker = exportMarkerSchema.safeParse({
+    fingerprint: archiveMatches ? fingerprint : undefined,
+    files: archive?.files,
+  });
+  const timelineProof = archiveMatches
+    ? archive.metadataFiles?.find(
+        (file) => file.path === "derived/timeline.json",
+      )
+    : undefined;
+  const reuse = async (files: ExportFile[]) => {
+    const saved = await readStableFile(metadata, `${namespace}timeline.json`);
+    if (
+      timelineProof &&
+      (saved.bytes.byteLength !== timelineProof.bytes ||
+        (await sha256(saved.bytes)) !== timelineProof.hash)
+    )
+      return false;
+    const timeline = timelineSchema.safeParse(
+      JSON.parse(new TextDecoder().decode(saved.bytes)),
+    );
+    if (
+      timeline.success &&
+      timeline.data.recording.recordingId === inventory.recording.recordingId &&
+      timeline.data.recording.participantId ===
+        inventory.recording.participantId &&
+      timeline.data.complete === inventory.complete &&
+      timeline.data.outputs.length === files.length &&
+      (!inventory.segments.length || files.length > 0) &&
+      timeline.data.outputs.every((output) =>
+        files.some((file) => file.name === output.file),
+      )
+    ) {
+      await verifyExportFiles(folder, files);
+      return true;
+    }
+    return false;
+  };
   try {
-    const marker = JSON.parse(
-      new TextDecoder().decode(
-        (await readStableFile(metadata, `${namespace}export.json`)).bytes,
+    const parsed = exportMarkerSchema.safeParse(
+      JSON.parse(
+        new TextDecoder().decode(
+          (await readStableFile(metadata, `${namespace}export.json`)).bytes,
+        ),
       ),
     );
-    if (marker.fingerprint === fingerprint && Array.isArray(marker.files)) {
-      await verifyExportFiles(folder, marker.files);
-      await readStableFile(metadata, `${namespace}timeline.json`);
-      return folder;
+    if (parsed.success && parsed.data.fingerprint === fingerprint) {
+      if (await reuse(parsed.data.files)) return folder;
     }
   } catch (error) {
-    if (
-      (error as DOMException).name !== "NotFoundError" &&
-      !(
-        error instanceof Error &&
-        error.message.startsWith("Exportdatei verändert oder unvollständig:")
-      )
-    )
-      throw error;
+    if (!rebuildableExport(error)) throw error;
+  }
+  // The archive carries independent file proofs after raw segments retire.
+  // Repair its redundant marker only when both media and timeline still verify.
+  if (
+    archivedMarker.success &&
+    archivedMarker.data.fingerprint === fingerprint
+  ) {
+    try {
+      if (await reuse(archivedMarker.data.files)) {
+        await replaceJson(
+          metadata,
+          `${namespace}export.json`,
+          archivedMarker.data,
+        );
+        return folder;
+      }
+    } catch (error) {
+      if (!rebuildableExport(error)) throw error;
+    }
+  }
+  // These are regenerable export records. An interrupted JSON close must not
+  // block rebuilding from verified originals; storage/permission errors still surface.
+  const auxiliary: { path: string; data: unknown }[] = [];
+  const auxiliaryIssues: { path: string; issue: string }[] = [];
+  for (const entry of await store.auxiliary(inventory.recording)) {
+    if (entry.issue) {
+      if (!inventory.issues.includes(entry.issue))
+        throw new Error(
+          "Zusatzmetadaten haben sich verändert. Bestand erneut prüfen.",
+        );
+      auxiliaryIssues.push({ path: entry.path, issue: entry.issue });
+    } else auxiliary.push({ path: entry.path, data: entry.data });
   }
   const outputs: {
     file: string;
@@ -224,18 +422,6 @@ export async function exportRecording(
       outputs.push(describe(name, track, segments));
     }
   }
-  const auxiliary: { path: string; data: unknown }[] = [];
-  for (const entry of await store.auxiliary(inventory.recording)) {
-    if (entry.file.size > 1_000_000)
-      throw new Error("Zusatzmetadaten zu groß.");
-    const data = await store.fileBytes(inventory.recording, entry.path);
-    if (data.byteLength > 1_000_000)
-      throw new Error("Zusatzmetadaten zu groß.");
-    auxiliary.push({
-      path: entry.path,
-      data: JSON.parse(new TextDecoder().decode(data)),
-    });
-  }
   await replaceJson(metadata, `${namespace}timeline.json`, {
     formatVersion: 1,
     recording: inventory.recording,
@@ -245,6 +431,7 @@ export async function exportRecording(
     tracks: inventory.tracks,
     outputs,
     auxiliary,
+    auxiliaryIssues,
     note: "Original-Zeitstempel, geschätzte Clock-Abbildungen. Eingangs-/Kameralatenz ist nicht automatisch kalibriert. Dateien enthalten weder automatischen Schnitt noch Driftkorrektur.",
   });
   const files: ExportFile[] = [];
@@ -280,12 +467,43 @@ export async function exportSession(
   retire = false,
   roomName?: string,
 ) {
+  const nested =
+    storageActivity(root)?.running || storageActivity(store.root)?.running;
+  const folder = await backgroundStorage(
+    [store.root, root],
+    "Sitzung exportieren",
+    (activity) =>
+      exportSessionWithLocks(
+        store.withActivity(activity),
+        inventories,
+        activity.directory(root),
+        progress,
+        retire,
+        roomName,
+      ),
+  );
+  return nested ? folder : nativeHandle(folder);
+}
+async function exportSessionWithLocks(
+  store: LocalStore,
+  inventories: Inventory[],
+  root: FileSystemDirectoryHandle,
+  progress: (text: string) => void,
+  retire = false,
+  roomName?: string,
+) {
   const operation = async () => {
-    const releases: (() => void)[] = [];
+    const releases: (() => void | Promise<void>)[] = [];
     let folder: FileSystemDirectoryHandle;
     try {
-      for (const inventory of inventories)
-        releases.push(await holdOriginals(inventory.recording));
+      for (const inventory of inventories) {
+        const activity = storageActivity(store.root);
+        const release = await holdOriginals(
+          inventory.recording,
+          activity?.signal,
+        );
+        releases.push(activity ? activity.hold(release) : release);
+      }
       folder = await exportSessionUnlocked(
         store,
         inventories,
@@ -294,7 +512,7 @@ export async function exportSession(
         roomName,
       );
     } finally {
-      for (const release of releases) release();
+      for (const release of releases) await release();
     }
     if (retire)
       for (const inventory of inventories) {
@@ -316,7 +534,14 @@ export async function exportSession(
   return locks
     ? locks.request(
         `localtake-export-${inventories[0]?.recording.recordingId}`,
-        operation,
+        { ifAvailable: true },
+        (lock) => {
+          if (!lock)
+            throw new Error(
+              "Diese Sitzung wird in einem anderen Tab exportiert. Bitte nach dessen Abschluss erneut versuchen.",
+            );
+          return operation();
+        },
       )
     : operation();
 }
@@ -365,19 +590,47 @@ async function exportSessionUnlocked(
   const catalogs = [];
   for (const inventory of inventories) {
     const recording = inventory.recording;
-    if ((inventory as StoredInventory).transferredTo)
+    if (
+      (inventory as StoredInventory).transferredTo &&
+      !(inventory as StoredInventory).archive
+    )
       throw new Error(
         "Diese Originale wurden bereits an den Master übertragen. Der Cutter-Ordner liegt auf dem Master-PC.",
       );
     const fingerprint = await inventoryFingerprint(inventory);
-    const previous = existing.find(
-      (c) =>
-        c.inventory.recording.participantId === recording.participantId &&
-        c.fingerprint === fingerprint,
-    );
+    const fingerprints = new Map<
+      InventoryFingerprintProfile | undefined,
+      string
+    >([[undefined, fingerprint]]);
+    let previous: Catalog | undefined;
+    for (const candidate of existing) {
+      if (
+        candidate.inventory.recording.participantId !== recording.participantId
+      )
+        continue;
+      const profile = candidate.fingerprintProfile;
+      if (!fingerprints.has(profile))
+        fingerprints.set(
+          profile,
+          await inventoryFingerprint(inventory, profile),
+        );
+      if (candidate.fingerprint === fingerprints.get(profile)) {
+        previous = candidate;
+        break;
+      }
+    }
+    const fingerprintProfile = previous
+      ? previous.fingerprintProfile
+      : canonicalInventoryProfile;
+    const catalogFingerprint =
+      fingerprints.get(fingerprintProfile) ??
+      (await inventoryFingerprint(inventory, fingerprintProfile));
+    const exporting: StoredInventory = previous
+      ? { ...inventory, archive: previous }
+      : inventory;
     await exportRecording(
       store,
-      inventory,
+      exporting,
       folder,
       progress,
       "",
@@ -398,24 +651,24 @@ async function exportSessionUnlocked(
       type: "archive" as const,
       inventory,
       path,
-      fingerprint,
+      fingerprint: catalogFingerprint,
+      ...(fingerprintProfile ? { fingerprintProfile } : {}),
       files: marker.files as ExportFile[],
       originals: previous?.originals ?? (await store.originalFiles(recording)),
     };
     const metadataFolder = await directory(folder, ["metadata"]);
-    const metadataFiles =
+    const metadataFiles = (
       previous?.metadataFiles ??
-      (await store.copyMetadata(recording, metadataFolder, catalog.originals));
-    if (!previous) {
-      const file = `${recording.participantId}.timeline.json`;
-      const data = await readStableFile(metadataFolder, file);
-      metadataFiles.push({
-        path: "derived/timeline.json",
-        file,
-        bytes: data.bytes.byteLength,
-        hash: await sha256(data.bytes),
-      });
-    }
+      (await store.copyMetadata(recording, metadataFolder, catalog.originals))
+    ).filter((file) => file.path !== "derived/timeline.json");
+    const file = `${recording.participantId}.timeline.json`;
+    const data = await readStableFile(metadataFolder, file);
+    metadataFiles.push({
+      path: "derived/timeline.json",
+      file,
+      bytes: data.bytes.byteLength,
+      hash: await sha256(data.bytes),
+    });
     const completeCatalog = { ...catalog, metadataFiles };
     await store.saveCatalog(completeCatalog);
     catalogs.push(completeCatalog);
@@ -536,7 +789,8 @@ async function cleanupLegacyExports(
             `${catalog.inventory.recording.participantId}.timeline.json`,
           );
         if (
-          marker.fingerprint !== catalog.fingerprint ||
+          marker.fingerprint !==
+            (await inventoryFingerprint(catalog.inventory)) ||
           !Array.isArray(marker.files) ||
           !Array.isArray(timeline.outputs) ||
           marker.files.length !== timeline.outputs.length ||

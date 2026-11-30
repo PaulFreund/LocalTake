@@ -252,6 +252,19 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
             writer.abort();
         }
     }
+    if requested_close.is_some() {
+        // Keep the read half alive for the peer's close reply. Dropping TCP
+        // with unread flood frames can reset it before the close code arrives
+        // (notably on Windows). Never wait indefinitely for an uncooperative peer.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(message)) = stream.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]

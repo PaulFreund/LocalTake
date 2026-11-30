@@ -1,0 +1,75 @@
+[package]
+name = "localtake-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Isolated owned-emulator fixture; normal builds never compile its entry point.
+android-camera-jni-probe = []
+android-video-encoder-probe = []
+android-video-source-probe = ["dep:serde_json"]
+android-camera2-source-probe = []
+
+[dependencies]
+localtake-native-core = { path = "../../packages/native-core", features = ["rtc", "originals"] }
+serde_json = { version = "1", optional = true }
+slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+opusic-c = { version = "=1.6.1", default-features = false, features = ["bundled"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.18.1", default-features = false, features = ["backend-android-activity-06"] }
+jni = "=0.21.1"
+libc = "=0.2.191"
+ndk-sys = { version = "=0.6.0", features = ["audio"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# The private screen archive writes explicit JSON metadata in normal iOS builds.
+serde_json = "1"
+libc = "=0.2.191"
+crossbeam-channel = "=0.5.17"
+dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }
+# Slint's iOS path uses Winit/Skia. This selects the renderer; it does not
+# supply UIKit lifecycle, storage grants or AVFoundation media adapters.
+slint = { version = "=1.18.1", default-features = false, features = ["renderer-skia"] }
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+raw-window-handle = "=0.6.2"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFBase", "CFString", "CFNumber", "CFError", "CFDictionary"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSPathUtilities", "NSNotification", "NSOperation", "NSBundle", "block2"] }
+objc2-ui-kit = { version = "=0.3.2", default-features = false, features = ["std", "UIResponder", "UIScene", "UISceneDefinitions", "UISceneSession", "UIWindowScene", "UIView", "UIViewController", "UIWindow", "UIDocumentPickerViewController", "block2"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "=0.6.2"
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = ["Foundation", "System", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Foundation", "Win32_Devices_FunctionDiscovery", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_DirectShow", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+crossbeam-channel = "=0.5.17"
+dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }
+raw-window-handle = "=0.6.2"
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSBundle", "NSNotification", "NSOperation", "block2"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFBase", "CFString", "CFNumber", "CFError", "CFDictionary"] }
+
+[build-dependencies]
+slint-build = "=1.18.1"
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+crossbeam-channel = "=0.5.17"
+image = { version = "0.25", default-features = false, features = ["png"] }
+localtake-server = { path = "../server" }
+serde_json = "1"
+tempfile = "3"
+

@@ -89,6 +89,277 @@ it("recreates an unanswered initial offer when the offerer retries", async () =>
   expect(mesh.remotes.get(peer.id)?.linkId).not.toBe(previous.linkId);
 });
 
+it.each([
+  { width: 1920, height: 1080, scale: 3 },
+  { width: 1080, height: 1920, scale: 3 },
+])(
+  "caps explicitly selected live video without reconfiguring capture ($width x $height)",
+  async (settings) => {
+    connectionFixture();
+    await vi.waitFor(() => expect(mesh.remotes.size).toBe(1));
+    const remote = mesh.remotes.get(peer.id)!;
+    const applyConstraints = vi.fn();
+    const sender = (encoding: RTCRtpEncodingParameters = {}) => {
+      let parameters = { encodings: [encoding] } as RTCRtpSendParameters;
+      return {
+        track: { getSettings: () => settings, applyConstraints },
+        getParameters: () => structuredClone(parameters),
+        setParameters: vi.fn(async (next: RTCRtpSendParameters) => {
+          parameters = structuredClone(next);
+        }),
+        replaceTrack: vi.fn(),
+      };
+    };
+    const video = sender(),
+      audio = sender({ maxBitrate: 96_000 }),
+      screen = sender({ maxBitrate: 1_500_000, maxFramerate: 15 });
+    remote.senders = {
+      video,
+      audio,
+      screen,
+    } as unknown as typeof remote.senders;
+    expect(mesh.economyVideo).toBe(false);
+    await mesh.setEconomyVideo(true);
+    expect(video.getParameters().encodings[0]).toMatchObject({
+      maxBitrate: 800_000,
+      maxFramerate: 15,
+      scaleResolutionDownBy: settings.scale,
+    });
+    expect(audio.getParameters().encodings[0].maxBitrate).toBe(96_000);
+    expect(screen.getParameters().encodings[0]).toMatchObject({
+      maxBitrate: 1_500_000,
+      maxFramerate: 15,
+    });
+    remote.stats.quality = 3;
+    await mesh.setEconomyVideo(true);
+    // Poor link: 640x360 in either orientation.
+    expect(video.getParameters().encodings[0]).toMatchObject({
+      maxBitrate: 500_000,
+      maxFramerate: 15,
+      scaleResolutionDownBy: 3,
+    });
+    remote.stats.quality = 0;
+    await mesh.setEconomyVideo(false);
+    // Good link: the full HD source unscaled (live up to the source).
+    expect(video.getParameters().encodings[0]).toMatchObject({
+      maxBitrate: 5_000_000,
+      maxFramerate: 30,
+      scaleResolutionDownBy: 1,
+    });
+    expect(video.replaceTrack).not.toHaveBeenCalled();
+    expect(audio.setParameters).not.toHaveBeenCalled();
+    expect(screen.setParameters).not.toHaveBeenCalled();
+    expect(applyConstraints).not.toHaveBeenCalled();
+  },
+);
+
+it("applies the chosen live limit when resuming a paused camera", async () => {
+  connectionFixture();
+  await vi.waitFor(() => expect(mesh.remotes.size).toBe(1));
+  const remote = mesh.remotes.get(peer.id)!;
+  const track = { getSettings: () => ({ width: 1920, height: 1080 }) };
+  Object.assign(mesh.capture, { cameraTrack: track });
+  const sender = {
+    track: track as typeof track | null,
+    replaceTrack: vi.fn(async (next: typeof track | null) => {
+      sender.track = next;
+    }),
+    getParameters: () => ({ encodings: [{}] }),
+    setParameters: vi.fn(async () => {}),
+  };
+  remote.senders.video = sender as unknown as RTCRtpSender;
+  await mesh.pause(true);
+  await mesh.setEconomyVideo(true);
+  expect(sender.setParameters).not.toHaveBeenCalled();
+  await mesh.pause(false);
+  expect(sender.track).toBe(track);
+  expect(sender.setParameters).toHaveBeenCalledWith(
+    expect.objectContaining({
+      encodings: [
+        expect.objectContaining({ maxFramerate: 15, scaleResolutionDownBy: 3 }),
+      ],
+    }),
+  );
+});
+
+// Up to the source on a good link, never above the native receive bound.
+it.each([
+  { width: 3840, height: 2160, scale: 1 },
+  { width: 1080, height: 1920, scale: 1 },
+  { width: 5120, height: 1440, scale: 5120 / 3840 },
+  { width: 1440, height: 3440, scale: 3440 / 2160 },
+])(
+  "bounds compatible screen live before attachment ($width x $height)",
+  async (settings) => {
+    connectionFixture();
+    await vi.waitFor(() => expect(mesh.remotes.size).toBe(1));
+    const remote = mesh.remotes.get(peer.id)!;
+    const applyConstraints = vi.fn();
+    const track = { getSettings: () => settings, applyConstraints };
+    Object.assign(mesh.capture, { screenTrack: track });
+    const order: string[] = [];
+    let parameters = { encodings: [{}] } as RTCRtpSendParameters;
+    const sender = {
+      track: null as typeof track | null,
+      replaceTrack: vi.fn(async (next: typeof track | null) => {
+        order.push(next ? "attach" : "detach");
+        sender.track = next;
+      }),
+      getParameters: () => structuredClone(parameters),
+      setParameters: vi.fn(async (next: RTCRtpSendParameters) => {
+        order.push("profile");
+        parameters = structuredClone(next);
+      }),
+    };
+    remote.senders.screen = sender as unknown as RTCRtpSender;
+    expect(mesh.compatibleScreen).toBe(true);
+    await mesh.setCompatibleScreen(true);
+    expect(order).toEqual(["detach", "profile", "attach"]);
+    expect(parameters.encodings[0]).toMatchObject({
+      maxBitrate: 8_000_000,
+      maxFramerate: 15,
+      scaleResolutionDownBy: settings.scale,
+    });
+    expect(sender.track).toBe(track);
+    expect(applyConstraints).not.toHaveBeenCalled();
+    await mesh.pause(true);
+    await mesh.setCompatibleScreen(false);
+    await mesh.setCompatibleScreen(true);
+    expect(sender.track).toBeNull();
+    order.length = 0;
+    await mesh.pause(false);
+    expect(order).toEqual(["detach", "profile", "attach"]);
+    expect(applyConstraints).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["pending negotiation", "profile rejected", "retired link"])(
+  "keeps compatible screen detached after %s",
+  async (condition) => {
+    connectionFixture();
+    await vi.waitFor(() => expect(mesh.remotes.size).toBe(1));
+    const remote = mesh.remotes.get(peer.id)!;
+    const track = { getSettings: () => ({ width: 3840, height: 2160 }) };
+    Object.assign(mesh.capture, { screenTrack: track });
+    const errors: unknown[] = [];
+    mesh.addEventListener("error", (e) =>
+      errors.push((e as CustomEvent).detail),
+    );
+    let negotiated = condition !== "pending negotiation";
+    const sender = {
+      track: track as typeof track | null,
+      replaceTrack: vi.fn(async (next: typeof track | null) => {
+        sender.track = next;
+      }),
+      getParameters: () => ({ encodings: negotiated ? [{}] : [] }),
+      setParameters: vi.fn(async () => {
+        if (condition === "profile rejected")
+          throw Error("fixture profile rejected");
+        if (condition === "retired link") mesh.close();
+      }),
+    };
+    remote.senders.screen = sender as unknown as RTCRtpSender;
+    await mesh.setCompatibleScreen(true);
+    expect(sender.track).toBeNull();
+    if (condition === "profile rejected")
+      expect(errors).toEqual(["Liveprofil: fixture profile rejected"]);
+    if (condition === "pending negotiation") {
+      expect(sender.setParameters).not.toHaveBeenCalled();
+      negotiated = true;
+      await mesh.refresh();
+      expect(sender.track).toBe(track);
+    }
+  },
+);
+
+it("applies the compatible screen envelope to a replacement source without constraining either original", async () => {
+  connectionFixture();
+  await vi.waitFor(() => expect(mesh.remotes.size).toBe(1));
+  const remote = mesh.remotes.get(peer.id)!;
+  const original = {
+    getSettings: () => ({ width: 3840, height: 2160 }),
+    applyConstraints: vi.fn(),
+  };
+  const replacement = {
+    getSettings: () => ({ width: 5120, height: 2880 }),
+    applyConstraints: vi.fn(),
+  };
+  Object.assign(mesh.capture, { screenTrack: original });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const attached: unknown[] = [];
+  const profiles: RTCRtpSendParameters[] = [];
+  const sender = {
+    track: null,
+    replaceTrack: vi.fn(async (t: unknown) => {
+      if (t) attached.push(t);
+    }),
+    getParameters: () => ({ encodings: [{}] }),
+    setParameters: vi.fn(async (p: RTCRtpSendParameters) => {
+      profiles.push(p);
+      if (profiles.length === 1) await gate;
+    }),
+  };
+  remote.senders.screen = sender as unknown as RTCRtpSender;
+  const first = mesh.setCompatibleScreen(true);
+  await vi.waitFor(() => expect(profiles.length).toBe(1));
+  Object.assign(mesh.capture, { screenTrack: replacement });
+  const next = mesh.refresh();
+  release();
+  await Promise.all([first, next]);
+  expect(attached).toEqual([replacement]);
+  expect(profiles.map((p) => p.encodings[0].scaleResolutionDownBy)).toEqual([
+    1,
+    5120 / 3840,
+  ]);
+  expect(original.applyConstraints).not.toHaveBeenCalled();
+  expect(replacement.applyConstraints).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  "serializes live choices and skips retired connections (retired=%s)",
+  async (retired) => {
+    connectionFixture();
+    await vi.waitFor(() => expect(mesh.remotes.size).toBe(1));
+    const remote = mesh.remotes.get(peer.id)!;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let transaction = 0;
+    const sender = {
+      track: { getSettings: () => ({ width: 1920, height: 1080 }) },
+      getParameters: () => ({
+        transactionId: String(transaction),
+        encodings: [{}],
+      }),
+      setParameters: vi.fn(async (parameters: RTCRtpSendParameters) => {
+        if (!transaction) await gate;
+        expect(parameters.transactionId).toBe(String(transaction));
+        transaction++;
+      }),
+    };
+    remote.senders.video = sender as unknown as RTCRtpSender;
+    const first = mesh.setEconomyVideo(true);
+    await vi.waitFor(() =>
+      expect(sender.setParameters).toHaveBeenCalledTimes(1),
+    );
+    const second = mesh.setEconomyVideo(false);
+    await Promise.resolve();
+    expect(sender.setParameters).toHaveBeenCalledTimes(1);
+    if (retired) mesh.close();
+    release();
+    await Promise.all([first, second]);
+    expect(sender.setParameters).toHaveBeenCalledTimes(retired ? 1 : 2);
+    if (!retired)
+      expect(
+        sender.setParameters.mock.lastCall?.[0].encodings[0].maxFramerate,
+      ).toBe(30);
+  },
+);
+
 it("drops queued signaling from a room that was left before processing", async () => {
   const { room, publish } = connectionFixture();
   room.credentials = { participantId: crypto.randomUUID() };
