@@ -1162,6 +1162,30 @@ behalten; Bildschirm gesperrt, Fenster laut Window-Server sichtbar.
 Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
 17/17, Web-Typprüfung und Vitest 414/414.
 
+**Nachtrag 30.11. nachmittags (Pauls Rückmeldung mit Bildschirmfotos):**
+- **„Aufnahme freigeben“ entfernt.** Im Web musste jede Person nach der
+  Geräteprüfung zusätzlich „Aufnahme freigeben“ einschalten, sonst blieb
+  „Aufnehmen“ beim Host gesperrt (nativ gab es den Schritt nie). Jetzt ist man
+  nach bestandener Geräte-/Ordnerprüfung aufnahmebereit; die Lobby sagt „Du
+  wirst aufgenommen, sobald der Host startet“. Abschalten bleibt bewusst in den
+  Einstellungen möglich („Mich aufnehmen“); nur dann erscheint im Raum „Du
+  wirst nicht aufgenommen · Doch aufnehmen“. Geprüft: Edge-Gast ohne jeden
+  Schalter, Windows-Host startet die gemeinsame Aufnahme sofort, beide Spuren
+  vollständig gesichert.
+- **Fehler „Failed to load worklet module script … (HTTP status: 429)“
+  behoben.** Der Server begrenzte alle Anfragen auf 120 je Minute und
+  Absenderadresse. Hinter Caddy auf HEAD haben alle Nutzer dieselbe Adresse –
+  alle teilten sich also 120 Anfragen pro Minute, und das Audio-Worklet für
+  die Aufnahme bekam 429. Jetzt sind statische Dateien und `/healthz`
+  unbegrenzt, und Anfragen vom Proxy im privaten Container-Netz werden nach der
+  vom Proxy gesetzten `X-Forwarded-For`-Adresse gezählt (öffentliche oder
+  Loopback-Absender können sich keine eigenen Zähler aussuchen). Neuer
+  Servertest. In Produktion geprüft: 250 schnelle Abrufe des Worklets, alle
+  200.
+- Commit `22c788d`, Abbild `task0218-localtake/web:22c788ddc5d8`
+  (`ab92e4f6…`) auf HEAD ausgerollt (kein Raum offen, nur das Web-Abbild
+  getauscht). Server 18/18, Web 414/414.
+
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
