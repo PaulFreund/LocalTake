@@ -1186,6 +1186,33 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   (`ab92e4f6…`) auf HEAD ausgerollt (kein Raum offen, nur das Web-Abbild
   getauscht). Server 18/18, Web 414/414.
 
+## Downloads, Sitzungsanalyse, Schlüsselbilder im Export (01.12.)
+
+- **Desktop-Clients:** liefen auf AMBOSS und PRIDE nicht; B45 bzw. m20 (aktueller
+  nativer Stand) gestartet, Fenster sichtbar.
+- **„App laden“ auf der Website** (`DownloadButton.vue`, `core/downloads.ts`):
+  schlägt das Paket des eigenen Systems vor (Windows, macOS, Android; iPad/
+  iPhone/Linux: Hinweis auf den Browser), listet alle anderen mit Größe und
+  Installationshinweis (unsigniert: SmartScreen/Gatekeeper). Pakete und
+  `manifest.json` liegen auf HEAD unter `volumes/downloads`, schreibgeschützt
+  nach `/app/dist/client/downloads` eingebunden (einmalige Compose-Änderung,
+  Sicherung daneben); Austausch ohne neues Abbild. In Produktion geprüft: alle
+  drei Pakete mit passender Prüfsumme.
+- **Sitzungsanalyse TASK-0264** (AMBOSS, GPT-6.2-Sol): Sitzung „AbnahmeTest“
+  (PC über Browser mit Capture-Karte 4K + Shure MV6, MacBook Air über Browser).
+  Alle vier Spuren vollständig, 211/211 Segmente bytegenau und dekodierbar,
+  keine Lücken zwischen Segmenten, Ton lückenlos, Stille/Schwarz nur in den
+  protokollierten Stummschaltungen. Laptopkamera mit unruhiger Bildanlieferung
+  (14 Abstände > 50 ms, max. 86 ms, Bildzahl stabil). Versatz an den
+  Spurgrenzen 2–54 ms bei ≈ 25 ms Uhrunsicherheit, kein messbarer Drift.
+- **Fehler gefunden und behoben:** Im Export wurden Schlüsselbilder mitten in
+  einem MP4-Fragment (z. B. nach einer Kamera-Stummschaltung) als normale
+  Bilder markiert – Fehler in mediabunny 1.60 (Fragment-Flags). Jetzt beginnt
+  jedes Schlüsselbild ein eigenes Fragment (`export/mp4-remux.ts`),
+  Regressionstest prüft die `trun`-Flags (`3aecd91`). Bereits erstellte Exporte
+  behalten den Fehler (nur Springen im Player betroffen, Bild vollständig).
+- Deploy `3aecd91` (Abbild `caf24321…`) auf Pauls Freigabe trotz offener
+  Browserverbindungen. Web 417/417.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
