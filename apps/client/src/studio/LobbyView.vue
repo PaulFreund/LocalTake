@@ -148,7 +148,6 @@ const enter = () =>
             >{{ studio.name || "Du" }} · {{ camera.settings.height }}p</span
           >
         </div>
-
       </div>
 
       <!-- Right: the steps in order. -->
@@ -206,7 +205,11 @@ const enter = () =>
                   ? studio.storageKind === "folder"
                     ? studio.store.root.name
                     : "Testablage"
-                  : "Noch nicht gewählt"
+                  : studio.directoryToReconnect
+                    ? `„${studio.directoryToReconnect.name}“ – Zugriff erneut erlauben`
+                    : studio.storageRestoring
+                      ? "Wird geprüft …"
+                      : "Noch nicht gewählt"
               }}
             </p>
           </div>
@@ -215,15 +218,43 @@ const enter = () =>
             class="size-4 text-emerald-500"
             aria-label="Gewählt"
           />
+          <!-- A remembered folder whose permission lapsed: grant it again
+               here (needs this click) or choose another one. -->
+          <Button
+            v-if="studio.directoryToReconnect && !studio.store"
+            type="button"
+            size="sm"
+            variant="ghost"
+            :disabled="
+              studio.storageChoosing || !!studio.busy || !studio.folderSupported
+            "
+            @click="act(() => studio.folder())"
+            >Anderer</Button
+          >
           <Button
             type="button"
             size="sm"
             :variant="studio.store ? 'ghost' : 'default'"
             :disabled="
-              studio.storageChoosing || !!studio.busy || !studio.folderSupported
+              studio.storageChoosing ||
+              studio.storageRestoring ||
+              !!studio.busy ||
+              (!studio.folderSupported && !studio.directoryToReconnect)
             "
-            @click="act(() => studio.folder())"
-            >{{ studio.store ? "Ändern" : "Ordner wählen" }}</Button
+            @click="
+              act(() =>
+                studio.directoryToReconnect && !studio.store
+                  ? studio.reconnectFolder()
+                  : studio.folder(),
+              )
+            "
+            >{{
+              studio.store
+                ? "Ändern"
+                : studio.directoryToReconnect
+                  ? "Erneut freigeben"
+                  : "Ordner wählen"
+            }}</Button
           >
         </div>
         <p

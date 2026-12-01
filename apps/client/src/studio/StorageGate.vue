@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ref } from "vue";
 import { FolderOpen, LoaderCircle } from "@lucide/vue";
 import {
   DialogContent,
@@ -10,34 +9,21 @@ import {
   DialogTitle,
 } from "reka-ui";
 import { Button } from "@/ui/components/button";
-import { Input } from "@/ui/components/input";
-import { Label } from "@/ui/components/label";
 import { BROWSER_STORAGE_ENABLED } from "../storage/selection.js";
 import { act, studio } from "./state";
 import DiagnosticsPanel from "./DiagnosticsPanel.vue";
 
 const dev = import.meta.env.DEV;
-const joining = ref(false);
-const invitePending = () =>
-  !studio.value.room.credentials && !!studio.value.invite;
-const join = () =>
-  act(async () => {
-    joining.value = true;
-    try {
-      await studio.value.joinRoom();
-    } finally {
-      joining.value = false;
-    }
-  });
-// The lobby chooses the folder and joins invitations. This dialog only asks to
-// grant a remembered folder again or shows that it is being checked.
+// Only inside a room: there a lost folder permission blocks recording and
+// receiving. Before the room the start page shows the folder itself, with
+// settings and devices reachable (Paul 01.12.).
 const open = () =>
-  studio.value.storageRestoring || !!studio.value.directoryToReconnect;
+  !!studio.value.room.credentials &&
+  (studio.value.storageRestoring || !!studio.value.directoryToReconnect);
 const busy = () =>
-  joining.value ||
   studio.value.storageChoosing ||
   !!studio.value.busy ||
-  (!invitePending() && studio.value.storageRestoring);
+  studio.value.storageRestoring;
 </script>
 
 <template>
@@ -52,27 +38,18 @@ const busy = () =>
       >
         <div class="flex items-center justify-between gap-3">
           <DialogTitle class="text-lg font-semibold">{{
-            invitePending()
-              ? "Einladung annehmen"
-              : studio.storageRestoring
-                ? "Aufnahmeordner prüfen"
-                : studio.directoryToReconnect
-                  ? "Aufnahmeordner freigeben"
-                  : "Aufnahmeordner wählen"
+            studio.storageRestoring
+              ? "Aufnahmeordner prüfen"
+              : studio.directoryToReconnect
+                ? "Aufnahmeordner freigeben"
+                : "Aufnahmeordner wählen"
           }}</DialogTitle>
           <DiagnosticsPanel />
         </div>
         <DialogDescription
           class="flex flex-col gap-2 text-sm text-muted-foreground"
         >
-          <template v-if="invitePending()">
-            <span
-              >Du bist noch nicht im Raum. Gib deinen Namen ein und nimm die
-              Einladung an. Danach gibst du deinen lokalen Aufnahmeordner
-              frei.</span
-            >
-          </template>
-          <template v-else-if="studio.directoryToReconnect">
+          <template v-if="studio.directoryToReconnect">
             <span
               >Der Browser braucht erneut deine Erlaubnis, in „{{
                 studio.directoryToReconnect.name
@@ -87,14 +64,14 @@ const busy = () =>
               erlaube den Schreibzugriff.</span
             >
           </template>
-          <span v-if="!invitePending()"
+          <span
             >Am besten ein lokales Laufwerk mit genug freiem Platz und keinen
             Ordner, den OneDrive, Dropbox oder ein ähnlicher Dienst
             synchronisiert.</span
           >
         </DialogDescription>
         <p
-          v-if="!invitePending() && !studio.folderSupported"
+          v-if="!studio.folderSupported"
           class="text-sm text-destructive"
           role="alert"
         >
@@ -109,7 +86,7 @@ const busy = () =>
           {{ studio.error }}
         </p>
         <p
-          v-if="!invitePending() && busy()"
+          v-if="busy()"
           class="flex items-center gap-2 text-sm text-muted-foreground"
           role="status"
         >
@@ -117,30 +94,7 @@ const busy = () =>
             studio.notice || "Gespeicherten Aufnahmeordner laden …"
           }}
         </p>
-        <form
-          v-if="invitePending()"
-          class="flex flex-col gap-3"
-          @submit.prevent="join"
-        >
-          <Label for="invite-name">Dein Name</Label>
-          <Input
-            id="invite-name"
-            autocomplete="nickname"
-            :maxlength="60"
-            :model-value="studio.name"
-            :disabled="busy()"
-            @update:model-value="studio.setName(String($event))"
-          />
-          <Button type="submit" :disabled="busy() || !studio.name.trim()">
-            <LoaderCircle
-              v-if="joining"
-              class="size-4 animate-spin"
-              aria-hidden="true"
-            />
-            {{ joining ? "Beitritt läuft …" : "Einladung annehmen" }}
-          </Button>
-        </form>
-        <div v-else class="flex flex-wrap justify-end gap-2">
+        <div class="flex flex-wrap justify-end gap-2">
           <Button
             v-if="dev"
             variant="ghost"

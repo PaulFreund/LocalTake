@@ -173,6 +173,8 @@ export class StudioRuntime extends EventTarget {
   invite = new URLSearchParams(location.hash.slice(1)).get("invite") || "";
   private roomLinkPending = false;
   private restoringRoomLink: { hash: string } | null = null;
+  // Settles once the remembered folder has been checked (granted or not).
+  private storageRestored: Promise<void> = Promise.resolve();
   private roomAccessRevision = 0;
   private startTimer?: ReturnType<typeof setTimeout>;
   private started = new Set<string>();
@@ -317,7 +319,7 @@ export class StudioRuntime extends EventTarget {
     });
     void this.devicesRefresh();
     const storageRevision = this.storageRevision;
-    void savedStorage()
+    this.storageRestored = savedStorage()
       .then(async (selection) => {
         if (
           !selection ||
@@ -351,7 +353,7 @@ export class StudioRuntime extends EventTarget {
           // Requesting permission requires a user gesture, so expose a reconnect
           // control instead of silently discarding the saved directory.
           this.directoryToReconnect = selection.root;
-          this.readinessError = `Speicherordner „${selection.root.name}“ ist nicht freigegeben. Bitte „Ordner freigeben“ bestätigen.`;
+          this.readinessError = `Speicherordner „${selection.root.name}“ ist nicht freigegeben. Bitte „Erneut freigeben“ wählen.`;
         }
         this.changed();
       })
@@ -1601,6 +1603,7 @@ export class StudioRuntime extends EventTarget {
       const saved = linked.roomId
         ? await readRoomAccess(linked.roomId)
         : undefined;
+      await this.storageRestored;
       if (
         revision !== this.roomAccessRevision ||
         location.hash !== hash ||
@@ -1608,6 +1611,14 @@ export class StudioRuntime extends EventTarget {
       )
         throw new DOMException("Raumwechsel wurde ersetzt.", "AbortError");
       this.assertRoomChange();
+      // Paul 01.12.: a room link whose remembered folder lost its browser
+      // permission opens the start page (folder, devices, settings) instead
+      // of a blocked room. Joining there uses the saved access as usual.
+      if (this.directoryToReconnect && !this.store) {
+        this.invite = linked.invite;
+        this.notice = `Der Browser braucht erneut Zugriff auf den Aufnahmeordner „${this.directoryToReconnect.name}“. Freigeben und danach dem Raum beitreten.`;
+        return;
+      }
       this.resetRoomContext();
       this.invite = linked.invite;
       if (saved) {

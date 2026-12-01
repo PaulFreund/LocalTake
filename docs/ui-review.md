@@ -1233,6 +1233,14 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   Wegwerfprofil): B45 81–84 % abweichend (schwarz), korrigiert 1,6–2,6 %
   (nur Livebild und Pegel). Größe ändern und DPI-Wechsel zeichnen ohnehin
   vollständig; Überdecken durch andere Fenster verliert unter DWM nichts.
+- **Web: Raumlink ohne Ordnerrecht:** Öffnete man einen gespeicherten Raumlink,
+  während der Browser die Schreibfreigabe des gemerkten Aufnahmeordners
+  verloren hatte, trat der Client trotzdem bei und blockierte den Raum mit dem
+  Ordnerdialog (Einstellungen unerreichbar). Jetzt wartet der Linkbeitritt auf
+  die Ordnerprüfung; ohne Freigabe erscheint die Startseite mit Einladung und
+  „Erneut freigeben“ in der Ordnerzeile, beigetreten wird danach wie gewohnt.
+  Der Ordnerdialog erscheint nur noch im Raum. Test
+  `tests/room-link-folder.test.ts` (scheitert ohne die Korrektur).
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
