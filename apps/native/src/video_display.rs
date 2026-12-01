@@ -27,7 +27,13 @@ mod schedule;
 mod sps;
 #[path = "video_display_timing.rs"]
 mod timing;
-#[cfg(any(windows, target_os = "android", test))]
+#[cfg(any(
+    windows,
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    test
+))]
 #[path = "video_display_vui.rs"]
 mod vui;
 #[cfg(windows)]

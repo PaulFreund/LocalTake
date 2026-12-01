@@ -28,15 +28,23 @@ struct Pending {
     read: Read,
     origin: Origin,
 }
+/// AVFoundation's first pictures after startRunning carry an sRGB transfer tag
+/// and a 1/60 s duration before the locked 709/30 fps stream (MacBook Air,
+/// 01.12.). Only before the first admitted picture are these skipped.
+const WARMUP_LIMIT: u32 = 30;
 pub(super) struct Delivery {
     pub(super) start_us: u64,
     pending: Option<Pending>,
+    admitted: bool,
+    warmup: u32,
 }
 impl Delivery {
     pub(super) fn new(start_us: u64) -> Self {
         Self {
             start_us,
             pending: None,
+            admitted: false,
+            warmup: 0,
         }
     }
     fn emit(control: &Control, p: Pending, duration: u32) -> Result<()> {
@@ -68,7 +76,6 @@ impl Delivery {
             || l.bytes != expected.bytes
             || l.period.compare(expected.period) != Ok(std::cmp::Ordering::Equal)
             || read.bytes().len() != s.frame_bytes().map_err(|_| SourceError::Input)?
-            || read.color() != Color::Bt709Limited(Transfer::Bt709)
         {
             return Err(SourceError::Input);
         }
@@ -81,7 +88,11 @@ impl Delivery {
             duration: read.duration().ok_or(SourceError::Timestamp)?,
             sequence: read.sequence(),
         };
-        if !origin.period(s) {
+        if read.color() != Color::Bt709Limited(Transfer::Bt709) || !origin.period(s) {
+            if !self.admitted && self.warmup < WARMUP_LIMIT {
+                self.warmup += 1;
+                return Ok(false);
+            }
             return Err(SourceError::Input);
         }
         origin
@@ -127,6 +138,7 @@ impl Delivery {
         }
         control.observe(read.color(), origin.at_us(), read.bytes());
         self.pending = Some(Pending { read, origin });
+        self.admitted = true;
         Ok(true)
     }
     pub(super) fn finish(&mut self, control: &Control) -> Result<()> {

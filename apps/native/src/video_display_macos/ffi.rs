@@ -109,6 +109,8 @@ unsafe extern "C" {
     ) -> *const CFType;
     pub static kCVImageBufferTransferFunction_sRGB: *const CFString;
     pub static kCVImageBufferYCbCrMatrix_ITU_R_601_4: *const CFString;
+    pub static kCVImageBufferColorPrimaries_SMPTE_C: *const CFString;
+    pub static kCVImageBufferColorPrimaries_EBU_3213: *const CFString;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {

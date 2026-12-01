@@ -381,8 +381,10 @@ fn unstamped_frame_or_callback_clock_failure_cannot_reach_observer() {
     }
 }
 #[test]
-fn unsupported_encoder_color_is_rejected_without_relabeling_or_delivery() {
-    for color in [
+fn unsupported_encoder_color_is_dropped_without_relabeling_or_delivery() {
+    // 01.12.: the first MacBook pictures are tagged sRGB; the live picture
+    // drops them and continues with the 709 stream instead of failing.
+    for unsupported in [
         Color::Unknown,
         Color::Bt601Limited(Transfer::Bt709),
         Color::Bt709Limited(Transfer::Srgb),
@@ -395,10 +397,19 @@ fn unsupported_encoder_color_is_rejected_without_relabeling_or_delivery() {
         let view = Arc::new(View::default());
         source.start_live(view.clone()).unwrap();
         shared.running();
-        emit(&shared, origin, color, 11);
-        assert_eq!(ended(&state), Err(SourceError::Input));
+        emit(&shared, origin, unsupported, 11);
+        thread::sleep(Duration::from_millis(30));
+        emit(&shared, origin, color(), 12);
+        wait(|| !view.0.lock().unwrap().frames.is_empty());
+        assert!(!matches!(*state.borrow(), State::Ended(_)));
         drop(source);
-        assert!(view.0.lock().unwrap().frames.is_empty());
+        let observed = view.0.lock().unwrap();
+        assert!(
+            observed
+                .frames
+                .iter()
+                .all(|f| f.1 == color() && f.3[0] == 12)
+        );
         assert!(!occupied.load(Ordering::Acquire));
     }
 }

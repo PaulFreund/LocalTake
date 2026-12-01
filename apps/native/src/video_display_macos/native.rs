@@ -315,7 +315,7 @@ impl Session for Native {
         if yn > size || uvn > size {
             return Err("Apple-NV12-Bereich nicht bestätigt.");
         }
-        let color = color(raw);
+        let color = color(raw, &format.sps);
         let result = unsafe {
             pixels(
                 (format.width, format.height),
@@ -332,7 +332,13 @@ impl Session for Native {
         result
     }
 }
-fn color(raw: Handle) -> Color {
+/// Same rule as the Windows receive path (B29): explicit picture facts win;
+/// omitted primaries/transfer of an SDR stream mean BT.709. A missing matrix
+/// comes from the stream's own SPS, otherwise BT.709 like the Windows decoder.
+/// Windows camera live streams carry no color description, so the Mac showed
+/// the AMBOSS camera only as luma (black and white, 01.12.). Explicit other
+/// facts (BT.2020, HDR transfers, …) stay unsupported (luma only).
+pub(crate) fn color(raw: Handle, sps: &[u8]) -> Color {
     fn value(raw: Handle, key: *const objc2_core_foundation::CFString) -> Option<Retained> {
         unsafe {
             Retained::adopt(
@@ -345,32 +351,43 @@ fn color(raw: Handle) -> Color {
     fn equal(value: &Retained, wanted: *const objc2_core_foundation::CFString) -> bool {
         unsafe { CFEqual(value.raw(), wanted.cast()) != 0 }
     }
-    let (Some(primaries), Some(transfer), Some(matrix)) = (
-        value(raw, unsafe { kCVImageBufferColorPrimariesKey }),
-        value(raw, unsafe { kCVImageBufferTransferFunctionKey }),
-        value(raw, unsafe { kCVImageBufferYCbCrMatrixKey }),
-    ) else {
-        return Color::Unknown;
-    };
-    if !equal(&primaries, unsafe {
-        kCVImageBufferColorPrimaries_ITU_R_709_2
-    }) {
-        return Color::Unknown;
+    let stream = super::super::vui::sps(sps);
+    if let Some(primaries) = value(raw, unsafe { kCVImageBufferColorPrimariesKey }) {
+        let known = unsafe {
+            [
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                kCVImageBufferColorPrimaries_SMPTE_C,
+                kCVImageBufferColorPrimaries_EBU_3213,
+            ]
+        };
+        if !known.into_iter().any(|wanted| equal(&primaries, wanted)) {
+            return Color::Unknown;
+        }
     }
-    let transfer = if equal(&transfer, unsafe {
-        kCVImageBufferTransferFunction_ITU_R_709_2
-    }) {
-        Transfer::Bt709
-    } else if equal(&transfer, unsafe { kCVImageBufferTransferFunction_sRGB }) {
-        Transfer::Srgb
-    } else {
-        return Color::Unknown;
+    let transfer = match value(raw, unsafe { kCVImageBufferTransferFunctionKey }) {
+        Some(t) if equal(&t, unsafe { kCVImageBufferTransferFunction_ITU_R_709_2 }) => {
+            Transfer::Bt709
+        }
+        Some(t) if equal(&t, unsafe { kCVImageBufferTransferFunction_sRGB }) => Transfer::Srgb,
+        Some(_) => return Color::Unknown,
+        None => match stream {
+            Color::Bt709Limited(t)
+            | Color::Bt709Full(t)
+            | Color::Bt601Limited(t)
+            | Color::Bt601Full(t) => t,
+            Color::Unknown => Transfer::Bt709,
+        },
     };
-    if equal(&matrix, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 }) {
+    let matrix709 = match value(raw, unsafe { kCVImageBufferYCbCrMatrixKey }) {
+        Some(m) if equal(&m, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 }) => true,
+        Some(m) if equal(&m, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 }) => false,
+        Some(_) => return Color::Unknown,
+        None => !matches!(stream, Color::Bt601Limited(_) | Color::Bt601Full(_)),
+    };
+    // The session requests video-range NV12 ("420v"); VideoToolbox converts.
+    if matrix709 {
         Color::Bt709Limited(transfer)
-    } else if equal(&matrix, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 }) {
-        Color::Bt601Limited(transfer)
     } else {
-        Color::Unknown
+        Color::Bt601Limited(transfer)
     }
 }

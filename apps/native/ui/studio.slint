@@ -463,7 +463,13 @@ export component StudioWindow inherits Window {
     private property <bool> screen-choice-editable: !source-choice-locked || (android-screen-controls && android-screen-room-actions) || root.room-share-editable;
     // Windows: in an open room the share can start, switch or end between takes.
     private property <bool> room-share: root.simple-screen && root.screen-supported && !root.macos-screen-controls;
-    private property <bool> room-share-editable: root.room-share && root.in-room && root.connected && root.recording-phase == 0;
+    // Paul 01.12.: a take that started without a screen does not block sharing;
+    // the screen goes live at once and is recorded from the next take (as in
+    // the browser). A screen that is part of the running take stays fixed.
+    private property <bool> room-share-editable: root.room-share && root.in-room && root.connected && (root.recording-phase == 0 || !root.screen-in-take);
+    // Latched when a take is pinned; a screen chosen later is never part of it.
+    out property <bool> screen-in-take;
+    private property <bool> take-latched; // see changed recording-phase
     in-out property <bool> android-screen-sdr-accepted;
     in-out property <bool> android-screen-timing-accepted;
     in property <bool> screen-picking;
@@ -776,6 +782,13 @@ export component StudioWindow inherits Window {
     changed recording-phase => {
         if root.recording-phase != 0 {
             root.transfer-hidden = false;
+        }
+        if root.recording-phase == 0 {
+            root.take-latched = false;
+            root.screen-in-take = false;
+        } else if !root.take-latched {
+            root.take-latched = true;
+            root.screen-in-take = root.screen-recording-selected;
         }
     }
     // Android back reaches only a focused scope; without focus the system ends
@@ -1662,7 +1675,7 @@ export component StudioWindow inherits Window {
                                                     enabled: root.room-share-editable && !root.screen-picking && !root.screen-handover-pending && !root.action-busy;
                                                     clicked => { root.screen-auto = false; root.screen-ending = true; root.screen-step(); }
                                                 }
-                                                if root.recording-phase != 0: Hint { text: root.screen-recording-selected ? "Während der Aufnahme zeichnet das Original den gewählten Bildschirm bis zum Stopp auf. Wechseln oder Beenden danach." : "Teilen ist nach dieser Aufnahme möglich."; }
+                                                if root.recording-phase != 0: Hint { text: root.screen-in-take ? "Während der Aufnahme zeichnet das Original den gewählten Bildschirm bis zum Stopp auf. Wechseln oder Beenden danach." : "Wird sofort live geteilt und ab der nächsten Aufnahme aufgezeichnet."; }
                                                 if root.recording-phase == 0 && root.screen-recording-selected: Hint { text: "Gilt sofort live und ab der nächsten Aufnahme."; }
                                                 if root.screen-live-error != "": Hint { text: root.screen-live-error; color: Tone.danger; }
                                             }

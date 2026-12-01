@@ -165,6 +165,14 @@ impl Spec {
             codec: None,
         }
     }
+    /// A Windows screen share (the only screen a running room may add).
+    fn is_screen(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(self, Self::Screen { .. }) {
+            return true;
+        }
+        false
+    }
     /// Chosen for the room's single live camera/microphone slot. Only the
     /// generic device specs carry this choice (as their live factory).
     fn live_choice(&self) -> bool {
@@ -1481,11 +1489,39 @@ pub(crate) async fn run_with_sources(
     let mut screen_changes = scope.screen.updates();
     let mut audio_changes = scope.audio.updates();
     let mut camera_changes = scope.camera.updates();
+    // Specs the live-only screen of a running take was built from.
+    let mut take_screen_specs: Option<Arc<Vec<Spec>>> = None;
     loop {
         if let Some(error) = take.audio_release_error {
             idle_audio.block_reuse(error);
         }
         let idle = take.plan.is_none();
+        // Paul 01.12.: a screen chosen while a take without a screen runs goes
+        // live at once (as in the browser). The take keeps its pinned tracks;
+        // the next preparation pins the screen as an original.
+        let take_screen_live = cfg!(windows)
+            && !idle
+            && !sources.applied.iter().any(Spec::is_screen)
+            && match sources.pin() {
+                Some(desired) if desired.iter().any(Spec::is_screen) => {
+                    if take_screen_specs
+                        .as_ref()
+                        .is_none_or(|built| !Arc::ptr_eq(built, &desired))
+                    {
+                        idle_screen.request_close();
+                        idle_screen.close().await;
+                        idle_screen = IdleScreen::new(&desired);
+                        take_screen_specs = Some(desired);
+                    }
+                    true
+                }
+                _ => false,
+            };
+        if !take_screen_live && take_screen_specs.take().is_some() {
+            idle_screen.request_close();
+            idle_screen.close().await;
+            idle_screen = IdleScreen::new(&sources.applied);
+        }
         if idle
             && !sources
                 .reconcile_idle(
@@ -1501,10 +1537,10 @@ pub(crate) async fn run_with_sources(
             break;
         }
         tokio::join!(
-            idle_screen.reconcile(scope.origin, &scope.screen, || idle
+            idle_screen.reconcile(scope.origin, &scope.screen, || (take_screen_live
+                || idle && sources.current())
                 && !*io.shutdown.borrow()
-                && !io.commands.is_closed()
-                && sources.current()),
+                && !io.commands.is_closed()),
             idle_audio.reconcile(scope.origin, &scope.audio, || idle
                 && !*io.shutdown.borrow()
                 && !io.commands.is_closed()

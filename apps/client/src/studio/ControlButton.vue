@@ -11,7 +11,9 @@ defineProps<{
   active?: boolean;
   disabled?: boolean;
 }>();
-defineEmits<{ click: [] }>();
+// The click event is passed on: as a menu trigger (Ansicht) reka-ui reads
+// event.button; without it the menu never opened (Paul 01.12.).
+defineEmits<{ click: [event: MouseEvent] }>();
 </script>
 
 <template>
@@ -34,7 +36,7 @@ defineEmits<{ click: [] }>();
       :title="description || label"
       :aria-pressed="off || active ? true : undefined"
       :disabled="disabled"
-      @click="$emit('click')"
+      @click="$emit('click', $event)"
     >
       <span class="flex size-6 items-center justify-center [&_svg]:size-5.5">
         <slot />

@@ -92,7 +92,7 @@ impl Session for Observed {
             "inputToken":token,"outputToken":pts,
             "durationHns":output.duration.hns().ok(),
             "durationUnspecified":output.duration==MediaTime::default(),
-            "geometry":geometry,"actualColor":format!("{:?}",color(raw))
+            "geometry":geometry,"actualColor":format!("{:?}",color(raw, &[]))
         }));
         drop(log);
         Ok(Output {

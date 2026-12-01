@@ -452,6 +452,9 @@ fn missing_sdk_duration_wrong_duration_or_color_cannot_reach_original_worker() {
                 })
                 .unwrap();
         } else {
+            // Once a picture is admitted, a wrong duration or color is terminal
+            // (before that, see the warm-up test below).
+            assert!(emit(&s, plan.origin(), at, 0, duration(), color()).unwrap());
             let d = if mode == 1 {
                 Time {
                     value: 1,
@@ -465,8 +468,8 @@ fn missing_sdk_duration_wrong_duration_or_color_cannot_reach_original_worker() {
                 emit(
                     &s,
                     plan.origin(),
-                    at,
-                    0,
+                    at + 1_000_000_000 / 30,
+                    1,
                     d,
                     if mode == 2 { Color::Unknown } else { color() }
                 )
@@ -482,8 +485,62 @@ fn missing_sdk_duration_wrong_duration_or_color_cannot_reach_original_worker() {
             })
         );
         drop(source);
-        assert!(p.pictures().is_empty());
+        assert!(p.pictures().len() <= 1);
         assert!(p.fault().is_some());
+    }
+}
+#[test]
+fn startup_pictures_with_srgb_tag_or_odd_duration_are_skipped_before_the_first_picture() {
+    // MacBook Air camera, 01.12.: after startRunning the first pictures carry
+    // an sRGB transfer tag and 1/60 s, then 709 with 3333/100000 s.
+    let s = Arc::new(Shared::default());
+    let (source, state, p, plan, start, _) = spawn(s.clone(), Arc::new(AtomicBool::new(false)), 20);
+    p.start(start.clone());
+    source.start(start).unwrap();
+    s.running();
+    let base = plan.origin().elapsed().as_nanos() as u64 + 1_000_000;
+    let warmup = Time {
+        value: 1,
+        scale: 60,
+        ..duration()
+    };
+    let rounded = Time {
+        value: 3333,
+        scale: 100_000,
+        ..duration()
+    };
+    assert!(
+        emit(
+            &s,
+            plan.origin(),
+            base,
+            0,
+            warmup,
+            Color::Bt709Limited(Transfer::Srgb)
+        )
+        .unwrap()
+    );
+    for i in 1..4 {
+        assert!(
+            emit(
+                &s,
+                plan.origin(),
+                base + i * 1_000_000_000 / 30,
+                i,
+                rounded,
+                color()
+            )
+            .unwrap()
+        );
+    }
+    wait(|| p.pictures().len() >= 2);
+    drop(source);
+    assert_eq!(ended(&state), Ok(()));
+    assert_eq!(p.fault(), None);
+    let pictures = p.pictures();
+    assert_eq!(pictures.len(), 3);
+    for (i, pic) in pictures.iter().enumerate() {
+        assert!(pic.bytes.iter().all(|b| *b == 11 + i as u8));
     }
 }
 #[test]

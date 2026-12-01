@@ -72,11 +72,18 @@ impl Origin {
         }
         Ok(())
     }
+    /// AVFoundation reports a camera locked to 30 fps as 3333/100000 and
+    /// 3334/100000 s (MacBook Air, 01.12.), never as exactly 1/30. A rounded
+    /// nominal interval within 100 µs is the configured rate; any other rate
+    /// stays refused.
     pub(crate) fn period(self, s: video_encoder::Settings) -> bool {
-        valid(self.duration)
-            && self.duration.value > 0
-            && i128::from(self.duration.value) * i128::from(s.rate_num)
-                == i128::from(s.rate_den) * i128::from(self.duration.scale)
+        if !valid(self.duration) || self.duration.value <= 0 || s.rate_num == 0 {
+            return false;
+        }
+        let difference = (i128::from(self.duration.value) * i128::from(s.rate_num)
+            - i128::from(s.rate_den) * i128::from(self.duration.scale))
+        .abs();
+        difference * 10_000 <= i128::from(self.duration.scale) * i128::from(s.rate_num)
     }
     pub(crate) fn follows(self, p: Self) -> bool {
         if p.sequence.checked_add(1) != Some(self.sequence)

@@ -1241,6 +1241,34 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   „Erneut freigeben“ in der Ordnerzeile, beigetreten wird danach wie gewohnt.
   Der Ordnerdialog erscheint nur noch im Raum. Test
   `tests/room-link-folder.test.ts` (scheitert ohne die Korrektur).
+
+## Sitzung PRIDE/AMBOSS/Browser am Abend (B47, m22, 01.12.)
+
+- **Mac-Kameraspur fiel beim Aufnahmestart aus** („Gewähltes Kameraformat wird
+  nicht direkt unterstützt“; einzige Mac-Kameraaufnahme auf PRIDE überhaupt).
+  Messung an der echten MacBook-Air-Kamera (Probe mit LocalTakes eigener
+  Freigabe, nur Metadaten): Dauer je Bild 3333/100000 bzw. 3334/100000 s statt
+  genau 1/30, erstes Bild 1/60 s, die ersten fünf Bilder mit sRGB- statt
+  709-Kurve. Die Originalprüfung verlangte exakt 1/30 und 709 ab dem ersten
+  Bild. Jetzt: Dauer bis 100 µs um den Bildabstand gilt als Bildrate; vor dem
+  ersten angenommenen Bild werden bis zu 30 solcher Anlaufbilder verworfen,
+  danach bleibt jede Abweichung ein Spurfehler.
+- **Eigenes Bild auf dem Mac erst nach Kamera aus/an:** dieselben sRGB-
+  Anlaufbilder beendeten das Livebild sofort; jetzt werden sie (begrenzt)
+  verworfen.
+- **AMBOSS-Kamera auf dem Mac schwarzweiß:** Windows sendet Kamera-Livebilder
+  ohne Farbbeschreibung; der Mac zeigte dann bewusst nur Luma. Der Mac folgt
+  jetzt der Windows-Regel (B29): fehlende Primärfarben/Kurve = BT.709, fehlende
+  Matrix aus der SPS des Stroms, sonst BT.709; BT.601-Primärfarben (SMPTE-C,
+  EBU) werden angenommen. Ausdrücklich andere Werte bleiben Luma.
+- **Browser: „Ansicht“ öffnete nichts** (Fokus/Raster daher nicht wählbar):
+  `ControlButton` gab das Klickereignis nicht weiter, reka-ui las
+  `event.button` von `undefined`. Mit drei Edge-Teilnehmern geprüft: Menü
+  öffnet, Fokus/Raster wechseln, Klick auf jede fremde Kachel fokussiert sie.
+- **Windows: Bildschirm teilen während der Aufnahme:** Eine Aufnahme ohne
+  Bildschirm sperrt das Teilen nicht mehr; der Bildschirm geht sofort live und
+  wird ab der nächsten Aufnahme aufgezeichnet (wie im Browser). Ein Bildschirm,
+  der Teil der laufenden Aufnahme ist, bleibt bis zum Stopp fest.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

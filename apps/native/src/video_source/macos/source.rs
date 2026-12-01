@@ -53,11 +53,15 @@ impl Delivery {
                     .map_err(|_| SourceError::Input)?
             || read.bytes().len() != layout.bytes
             || layout.period.compare(expected.period) != Ok(std::cmp::Ordering::Equal)
-            || read.color() != Color::Bt709Limited(Transfer::Bt709)
         {
-            // Existing live encoder drops the Color argument and tags709. Do
-            // not hand unknown/601/sRGB pixels to that path or relabel them.
             return Err(SourceError::Input);
+        }
+        // Existing live encoder drops the Color argument and tags 709. Do not
+        // hand unknown/601/sRGB pixels to that path or relabel them. The first
+        // pictures after startRunning are tagged sRGB (MacBook Air, 01.12.);
+        // dropping them, bounded, keeps the own live picture from failing.
+        if read.color() != Color::Bt709Limited(Transfer::Bt709) {
+            return self.drop_frame("Kamera-Farbraum nicht BT.709");
         }
         let Some(stamp) = read.timing() else {
             return self.drop_frame("Kamera-Zeitstempel fehlt");

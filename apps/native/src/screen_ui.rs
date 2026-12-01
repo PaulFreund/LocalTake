@@ -464,12 +464,13 @@ impl ScreenUi {
             return true;
         }
         // An open room may change its share between takes; a running take
-        // keeps recording its pinned screen until stop.
+        // keeps recording its pinned screen until stop. A take without a
+        // screen does not block sharing (live now, recorded from the next
+        // take; Paul 01.12.).
         if room
-            && self
-                .app
-                .upgrade()
-                .is_some_and(|app| app.get_recording_phase() == 0)
+            && self.app.upgrade().is_some_and(|app| {
+                app.get_recording_phase() == 0 || !app.get_screen_in_take()
+            })
         {
             return true;
         }
