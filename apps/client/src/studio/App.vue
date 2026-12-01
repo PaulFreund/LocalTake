@@ -16,6 +16,7 @@ import {
   SidebarProvider,
 } from "@/ui/components/sidebar";
 import StatusBadge from "@/ui/patterns/StatusBadge.vue";
+import DownloadButton from "./DownloadButton.vue";
 import InviteButton from "./InviteButton.vue";
 import LibraryView from "./LibraryView.vue";
 import LobbyView from "./LobbyView.vue";
@@ -126,6 +127,7 @@ const tabClass =
           tone="bad"
         />
         <InviteButton v-if="studio.isHost" />
+        <DownloadButton v-if="!inRoom" />
         <Button
           variant="ghost"
           size="sm"
