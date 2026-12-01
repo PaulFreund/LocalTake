@@ -126,6 +126,45 @@ pub(crate) enum Event {
     Status(String),
     Received(OriginalEntry),
     Unavailable,
+    /// Bytes of the current recording's files through the channel and their
+    /// offered total (Paul 01.12.: visible progress). Display only; never a
+    /// confirmation.
+    Progress(u64, u64),
+    /// The receiver confirmed the current recording (receipt stored).
+    Done,
+}
+/// Throttled byte progress of one offered recording: at most one event per
+/// percent, so the room state is not republished for every file chunk.
+pub(crate) struct Progress {
+    done: u64,
+    total: u64,
+    shown: u64,
+}
+impl Progress {
+    pub(crate) fn start(total: u64) -> (Self, Event) {
+        (
+            Self {
+                done: 0,
+                total,
+                shown: 0,
+            },
+            Event::Progress(0, total),
+        )
+    }
+    pub(crate) fn add(&mut self, bytes: u64) -> Option<Event> {
+        self.done = self.done.saturating_add(bytes).min(self.total);
+        let step = (self.total / 100).max(1);
+        let due = self.done == self.total || self.done >= self.shown.saturating_add(step);
+        (self.done > self.shown && due).then(|| {
+            self.shown = self.done;
+            Event::Progress(self.done, self.total)
+        })
+    }
+}
+/// The offered total of an `offer` control message, if it is one.
+pub(crate) fn offered_total(text: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    (value["type"] == "offer").then(|| value["total"].as_u64())?
 }
 struct Active {
     id: Uuid,
@@ -355,6 +394,7 @@ async fn receive_enabled(
 ) -> Result<()> {
     let mut advance = false;
     let mut receiving = false;
+    let mut progress: Option<Progress> = None;
     loop {
         let message = if advance {
             match incoming.try_recv() {
@@ -413,6 +453,11 @@ async fn receive_enabled(
                     if worker.is_none() {
                         *worker = Some(Worker::start(archive.clone(), context)?);
                     }
+                    if let Some(total) = value["total"].as_u64() {
+                        let (started, event) = Progress::start(total);
+                        progress = Some(started);
+                        emit(generation, event);
+                    }
                 } else if active.is_none() {
                     continue;
                 }
@@ -428,7 +473,16 @@ async fn receive_enabled(
         let Some(owner) = worker.as_ref() else {
             continue;
         };
+        let received = match &input {
+            Input::Bytes(bytes) => bytes.len() as u64,
+            _ => 0,
+        };
         let reply = during_io(access, stop, generation, owner.request(input)).await?;
+        if received > 0 {
+            if let Some(event) = progress.as_mut().and_then(|p| p.add(received)) {
+                emit(generation, event);
+            }
+        }
         if offered.is_some() {
             receiving = false;
             emit(
@@ -478,6 +532,8 @@ async fn receive_enabled(
                         generation,
                         Event::Status("Dateibestand geprüft und bestätigt.".into()),
                     );
+                    progress = None;
+                    emit(generation, Event::Done);
                 }
                 _ => {}
             }
@@ -492,6 +548,31 @@ mod tests {
     use crate::original_transfer_tests::{context, source};
     use crate::{Credentials, Endpoint, RoomState, SavedRoom};
     use std::sync::{Condvar, Mutex};
+
+    #[test]
+    fn transfer_progress_is_throttled_to_percent_steps_and_reaches_the_offered_total() {
+        assert_eq!(
+            offered_total(&json!({"type":"offer","id":Uuid::new_v4(),"total":1000}).to_string()),
+            Some(1000)
+        );
+        assert_eq!(
+            offered_total(&json!({"type":"get","total":5}).to_string()),
+            None
+        );
+        let (mut p, first) = Progress::start(1000);
+        assert!(matches!(first, Event::Progress(0, 1000)));
+        assert!(p.add(5).is_none());
+        assert!(matches!(p.add(5), Some(Event::Progress(10, 1000))));
+        let mut shown = 0;
+        for _ in 0..150 {
+            if p.add(5).is_some() {
+                shown += 1;
+            }
+        }
+        assert_eq!(shown, 75);
+        assert!(matches!(p.add(5000), Some(Event::Progress(1000, 1000))));
+        assert!(p.add(5).is_none());
+    }
 
     #[test]
     fn archive_admission_requires_the_current_host_destination_and_idle_sources() {

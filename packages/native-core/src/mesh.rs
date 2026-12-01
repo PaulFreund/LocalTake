@@ -89,6 +89,10 @@ struct Remote {
     access: watch::Sender<crate::archive_session::Access>,
     #[cfg(feature = "originals")]
     archive_status: String,
+    #[cfg(feature = "originals")]
+    archive_progress: Option<(u64, u64)>,
+    #[cfg(feature = "originals")]
+    archive_done: bool,
 }
 pub(crate) struct Mesh {
     own: Uuid,
@@ -443,6 +447,10 @@ impl Mesh {
                 access,
                 #[cfg(feature = "originals")]
                 archive_status: String::new(),
+                #[cfg(feature = "originals")]
+                archive_progress: None,
+                #[cfg(feature = "originals")]
+                archive_done: false,
             },
         );
         Ok(())
@@ -647,6 +655,16 @@ impl Mesh {
                         remote.archive_status = status;
                         self.publish();
                     }
+                    crate::archive_session::Event::Progress(done, total) => {
+                        remote.archive_progress = Some((done, total));
+                        remote.archive_done = false;
+                        self.publish();
+                    }
+                    crate::archive_session::Event::Done => {
+                        remote.archive_progress = remote.archive_progress.map(|(_, t)| (t, t));
+                        remote.archive_done = true;
+                        self.publish();
+                    }
                     crate::archive_session::Event::Received(entry) => self.state.send_modify(|s| {
                         s.archive.entries.retain(|e| {
                             e.recording_id != entry.recording_id
@@ -680,6 +698,10 @@ impl Mesh {
                 audio_error: remote.audio_error.clone(),
                 #[cfg(feature = "originals")]
                 archive_status: remote.archive_status.clone(),
+                #[cfg(feature = "originals")]
+                archive_progress: remote.archive_progress,
+                #[cfg(feature = "originals")]
+                archive_done: remote.archive_done,
             })
             .collect();
         links.sort_by_key(|link| link.peer_id);
@@ -1251,6 +1273,10 @@ mod tests {
                 access: watch::channel(crate::archive_session::Access::new(false)).0,
                 #[cfg(feature = "originals")]
                 archive_status: String::new(),
+                #[cfg(feature = "originals")]
+                archive_progress: None,
+                #[cfg(feature = "originals")]
+                archive_done: false,
             },
         );
         (mesh, peer, connection, link, receiver, closing, release)

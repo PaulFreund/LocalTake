@@ -207,6 +207,13 @@ pub struct LinkState {
     pub audio_error: String,
     #[cfg(feature = "originals")]
     pub archive_status: String,
+    /// Bytes of the current recording through the channel and their total
+    /// (display only; the confirmation is `archive_done`).
+    #[cfg(feature = "originals")]
+    pub archive_progress: Option<(u64, u64)>,
+    /// The receiver confirmed the current recording.
+    #[cfg(feature = "originals")]
+    pub archive_done: bool,
 }
 
 impl Command {

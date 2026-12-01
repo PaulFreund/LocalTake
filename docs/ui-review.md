@@ -1269,6 +1269,11 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   Bildschirm sperrt das Teilen nicht mehr; der Bildschirm geht sofort live und
   wird ab der nächsten Aufnahme aufgezeichnet (wie im Browser). Ein Bildschirm,
   der Teil der laufenden Aufnahme ist, bleibt bis zum Stopp fest.
+- **Übertragung im nativen Client sichtbar:** je Teilnehmer ein Fortschritts-
+  balken mit Prozent (Bytes der aktuellen Aufnahme gegen die angebotene
+  Gesamtgröße, auf Sender- und Hostseite) und nach der Bestätigung des Hosts
+  ein grüner Haken „Gesichert“. Der Balken ist nur Anzeige; gesichert heißt
+  weiterhin erst der bestätigte Zielbeleg.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

@@ -1,7 +1,10 @@
 //! One source pass per current target/admission. Reconnect or explicit rescan
 //! rediscovers source inventories; idle links do not keep rehashing the disk.
 use crate::{
-    archive_session::{Access, Channels, Event, Incoming, during_io, live, send, while_live},
+    archive_session::{
+        Access, Channels, Event, Incoming, Progress, during_io, live, offered_total, send,
+        while_live,
+    },
     original_sender::{Frame, Input, Output, SendContext},
     original_transfer::ReceiveContext,
     original_worker::{Input as ReceiveInput, Worker},
@@ -131,6 +134,7 @@ async fn transfer(
             Event::Status("Eigene Originale werden zum Host übertragen …".into()),
         );
         let mut next = true;
+        let mut progress: Option<Progress> = None;
         loop {
             let message = if next {
                 match incoming.try_recv() {
@@ -183,6 +187,11 @@ async fn transfer(
                     let files = channels.files.as_ref().ok_or(Error::Cancelled)?;
                     match frame {
                         Frame::Control(text) => {
+                            if let Some(total) = offered_total(&text) {
+                                let (started, event) = Progress::start(total);
+                                progress = Some(started);
+                                emit(generation, event);
+                            }
                             while_live(access, stop, generation, async {
                                 control.send_text(&text).await.map_err(|_| Error::Cancelled)
                             })
@@ -203,6 +212,11 @@ async fn transfer(
                                     .map_err(|_| Error::Cancelled)
                             })
                             .await?;
+                            if let Some(event) =
+                                progress.as_mut().and_then(|p| p.add(length as u64))
+                            {
+                                emit(generation, event);
+                            }
                             while_live(access, stop, generation, async {
                                 tokio::time::sleep(Duration::from_secs_f64(
                                     length as f64 / 2_000_000.0,
@@ -220,6 +234,7 @@ async fn transfer(
                 Output::Completed(_) => {
                     *active = None;
                     emit(generation,Event::Status("Hostbestand bestätigt, Zielbeleg gespeichert. Eigene Originale bleiben erhalten.".into()));
+                    emit(generation, Event::Done);
                     break;
                 }
                 Output::Cancelled => return Err(Error::Cancelled),

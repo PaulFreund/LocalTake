@@ -468,9 +468,10 @@ impl ScreenUi {
         // screen does not block sharing (live now, recorded from the next
         // take; Paul 01.12.).
         if room
-            && self.app.upgrade().is_some_and(|app| {
-                app.get_recording_phase() == 0 || !app.get_screen_in_take()
-            })
+            && self
+                .app
+                .upgrade()
+                .is_some_and(|app| app.get_recording_phase() == 0 || !app.get_screen_in_take())
         {
             return true;
         }

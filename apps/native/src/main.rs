@@ -1383,6 +1383,17 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
                 .map(|link| link.archive_status.clone())
                 .unwrap_or_default()
                 .into(),
+            progress: state
+                .links
+                .iter()
+                .find(|link| link.peer_id == p.id)
+                .and_then(|link| link.archive_progress)
+                .filter(|(_, total)| *total > 0)
+                .map_or(-1., |(done, total)| (done as f64 / total as f64) as f32),
+            done: state
+                .links
+                .iter()
+                .any(|link| link.peer_id == p.id && link.archive_done),
         })
         .collect();
     app.set_transfer_count(people.iter().filter(|r| !r.transfer.is_empty()).count() as i32);

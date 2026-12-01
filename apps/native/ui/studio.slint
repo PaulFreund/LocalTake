@@ -14,7 +14,9 @@ export struct VideoPeerRow { key: string, name: string, connected: bool }
 export struct RemoteVideoRow { peer-key: string, label: string, note: string, has-frame: bool, image: image }
 // One own source in "Deine Quellen": kind 0 camera, 1 microphone, 2 screen.
 export struct OwnSourceRow { title: string, kind: int, live: bool, has-frame: bool, image: image, note: string }
-export struct ParticipantRow { name: string, detail: string, connected: bool, own: bool, initial: string, role: string, state: string, transfer: string }
+// progress: 0..1 of the current recording's bytes, -1 without a byte count;
+// done: the receiver confirmed it (Paul 01.12.: visible bar and check mark).
+export struct ParticipantRow { name: string, detail: string, connected: bool, own: bool, initial: string, role: string, state: string, transfer: string, progress: float, done: bool }
 
 // Nested device sections must reserve the wrapped height even when the
 // inventory and source rows are absent, before the following section.
@@ -1427,7 +1429,27 @@ export component StudioWindow inherits Window {
                                         Rectangle { width: 28px; height: 28px; border-radius: 14px; background: Theme.raised; Text { text: person.initial; color: Theme.text; font-size: 12px; } }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            Text { text: person.name + " · " + person.role; color: Theme.text; font-size: 13px; overflow: elide; }
+                                            spacing: 4px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text { text: person.name + " · " + person.role; color: Theme.text; font-size: 13px; overflow: elide; horizontal-stretch: 1; }
+                                                if person.done: Icon { source: @image-url("icons/check.svg"); colorize: Tone.good; width: 16px; height: 16px; }
+                                                if person.done: Text { text: "Gesichert"; color: Tone.good; font-size: 12px; vertical-alignment: center; }
+                                                if !person.done && person.progress >= 0: Text { text: Math.round(person.progress * 100) + " %"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                            }
+                                            // Byte progress of the current recording; the check mark
+                                            // only follows the receiver's confirmation.
+                                            if person.progress >= 0 || person.done: Rectangle {
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: Theme.raised;
+                                                Rectangle {
+                                                    x: 0;
+                                                    width: parent.width * (person.done ? 1 : max(0, min(1, person.progress)));
+                                                    border-radius: 3px;
+                                                    background: person.done ? Tone.good : Theme.accent;
+                                                }
+                                            }
                                             Hint { text: person.transfer; }
                                         }
                                     }
