@@ -1213,6 +1213,26 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   behalten den Fehler (nur Springen im Player betroffen, Bild vollständig).
 - Deploy `3aecd91` (Abbild `caf24321…`) auf Pauls Freigabe trotz offener
   Browserverbindungen. Web 417/417.
+
+## Mac-Geräte im Hauptfenster, Windows-Neuzeichnen (B46, m21, 01.12.)
+
+- **Mac-Rechte gingen bei jedem Build verloren:** Ad-hoc-Signatur ⇒ die
+  Anforderung von TCC war der cdhash. Jetzt stabile eigene Identität
+  „LocalTake Development“ (Schlüsselbund nur für die Signatur), Freigaben
+  einmal zurückgesetzt; folgende Builds behalten sie.
+- **Kamera/Mikrofon in der Vorschau, aber im Hauptfenster „Kamera wählen …“
+  (PRIDE):** Die Mac-Quellenwahl aktualisierte nur die Quellenliste, nicht die
+  Felder im Hauptfenster. Jetzt läuft jede Mac-Auswahl über
+  `DeviceUi::selected` wie unter Windows; Regressionstest in
+  `camera_source_tests.rs` (scheitert ohne die Korrektur).
+- **Windows: nach Minimieren blieben Teile schwarz:** Slints Softwarerenderer
+  zeichnet nur geänderte Bereiche; nach dem Wiederherstellen erschienen nur
+  Kamerabild und Pegel. `window_repaint.rs` erkennt das Wiederherstellen und
+  erzwingt zwei vollständige Bilder (Hintergrundwechsel unter der
+  Wahrnehmungsgrenze). Echtfenster-Probe (`work/task218-minimize-probe.ps1`,
+  Wegwerfprofil): B45 81–84 % abweichend (schwarz), korrigiert 1,6–2,6 %
+  (nur Livebild und Pegel). Größe ändern und DPI-Wechsel zeichnen ohnehin
+  vollständig; Überdecken durch andere Fenster verliert unter DWM nichts.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

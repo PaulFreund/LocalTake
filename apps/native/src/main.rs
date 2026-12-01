@@ -90,6 +90,8 @@ mod macos_screen;
 mod macos_security;
 #[cfg(target_os = "macos")]
 mod macos_screen_permission;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod window_repaint;
 pub(crate) mod media_recorder;
 #[allow(dead_code)]
 mod media_take;
@@ -511,6 +513,8 @@ fn launch_with(
         macos_microphone::bind_sources(&app, devices.clone(), lifecycle.clone(), selection.clone());
     #[cfg(target_os = "macos")]
     let _screen_permission = macos_screen_permission::bind(&app);
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let _repaint = window_repaint::bind(&app);
     #[cfg(target_os = "ios")]
     let audio_permission_ui = ios_audio::bind_sources(
         &app,

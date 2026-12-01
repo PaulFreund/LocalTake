@@ -152,6 +152,8 @@ fn camera_ui_uses_its_own_permission_and_selection_does_not_open_or_request_anyt
         h.app.invoke_authorize_camera(0);
         assert_eq!(h.app.get_source_error(), "");
         assert_eq!(h.app.get_source_count(), 1);
+        // 01.12.: the lobby field shows the chosen camera, not "Kamera wählen".
+        assert_eq!((h.app.get_camera_source(), h.app.get_camera_choice()), (0, 0));
         assert_eq!(h.calls.load(Ordering::Acquire), 0);
         assert_eq!(h.fake.asks.get(), 0);
         let (specs, room) = source_choices::freeze(h.selection.clone()).unwrap();

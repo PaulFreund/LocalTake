@@ -753,7 +753,12 @@ export component StudioWindow inherits Window {
     private property <bool> library-busy: root.export-running || root.web-check-running || root.web-original-running || root.repair-running;
     private property <bool> no-devices: root.camera-source < 0 && root.microphone-source < 0;
     private property <color> tone-color: root.status-tone == 3 ? Theme.record : root.status-tone == 2 ? Theme.warning : root.status-tone == 1 ? Theme.good : Theme.muted;
-    background: Theme.bg;
+    // Toggled by the application to force one complete repaint (window
+    // restored from minimized, 01.12.): the software renderer only redraws
+    // dirty regions, and Windows does not keep the buffer while minimized. The
+    // two colors differ by about one shade, which is not visible.
+    in-out property <bool> repaint-all;
+    background: root.repaint-all ? Theme.bg.mix(#ffffff, 0.996) : Theme.bg;
     init => { Palette.color-scheme = ColorScheme.dark; root.keep-back-focus(); }
     changed connected => {
         if root.connected {

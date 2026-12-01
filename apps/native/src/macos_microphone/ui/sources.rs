@@ -1,7 +1,7 @@
 use crate::{
     StudioWindow,
     audio_source::macos_input::{Builder, Input},
-    device_ui::{DeviceUi, render_selection},
+    device_ui::DeviceUi,
     source_choices::Selection,
 };
 use localtake_native_core::Lifecycle;
@@ -44,8 +44,11 @@ impl Sources {
     pub(super) fn camera_supported(&self) -> bool {
         self.camera_builder.is_some()
     }
+    /// Source rows and the lobby's camera/microphone fields together (01.12.:
+    /// on the Mac only the rows were refreshed, so the lobby kept showing
+    /// "Kamera wählen …" while the preview already ran the chosen camera).
     pub(super) fn render(&self, app: &StudioWindow) {
-        render_selection(app, &self.selection);
+        self.devices.selected(app);
     }
     pub(super) fn revoke_cameras(&self) {
         self.selection.lock().unwrap().revoke_macos_cameras();
@@ -81,7 +84,7 @@ impl Sources {
             .lock()
             .unwrap()
             .set_macos_camera(index, camera, label)?;
-        render_selection(app, &self.selection);
+        self.devices.selected(app);
         Ok(())
     }
     pub(super) fn revoke_inputs(&self) {
@@ -121,7 +124,7 @@ impl Sources {
             .lock()
             .unwrap()
             .set_mac_input(index, input, label)?;
-        render_selection(app, &self.selection);
+        self.devices.selected(app);
         Ok(())
     }
 }
