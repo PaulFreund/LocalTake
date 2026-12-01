@@ -4,10 +4,10 @@ import {
   EncodedPacketSink,
   EncodedVideoPacketSource,
   Input,
-  Mp4OutputFormat,
   Output,
   StreamTarget,
 } from "mediabunny";
+import { remuxFormat } from "./mp4-remux.js";
 import { z } from "zod";
 import {
   directory,
@@ -379,7 +379,7 @@ async function exportRecordingUnlocked(
           }),
         );
         const output = new Output({
-          format: new Mp4OutputFormat({ fastStart: "fragmented" }),
+          format: remuxFormat(),
           target,
         });
         const source = new EncodedVideoPacketSource("avc");
