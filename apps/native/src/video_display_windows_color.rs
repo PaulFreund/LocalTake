@@ -60,6 +60,58 @@ pub(super) fn resolve(output: Color, missing: Option<MissingTransfer>, source: C
     output
 }
 
+/// Display-only last resort when the strict rules above leave Unknown (Paul
+/// 02.12.: browser cameras showed in black and white on Windows). Same rule as
+/// the Mac receive path: explicit SPS facts win; otherwise the decoder's own
+/// matrix/range, BT.601 primaries (SMPTE-C, EBU) are accepted and omitted
+/// matrix/primaries/transfer mean BT.709 limited. Explicit other facts
+/// (BT.2020, HDR transfers, …) stay luma only. Capture is unaffected.
+pub(super) fn lenient(media: &IMFMediaType, source: Color) -> Color {
+    if source != Color::Unknown {
+        return source;
+    }
+    let get = |key| unsafe { media.GetUINT32(key) }.ok();
+    if let Some(p) = get(&MF_MT_VIDEO_PRIMARIES) {
+        let known = [
+            MFVideoPrimaries_Unknown,
+            MFVideoPrimaries_BT709,
+            MFVideoPrimaries_SMPTE170M,
+            MFVideoPrimaries_SMPTE_C,
+            MFVideoPrimaries_BT470_2_SysBG,
+            MFVideoPrimaries_EBU3213,
+        ];
+        if !known.iter().any(|k| k.0 as u32 == p) {
+            return Color::Unknown;
+        }
+    }
+    let transfer = match get(&MF_MT_TRANSFER_FUNCTION) {
+        None => Transfer::Bt709,
+        Some(t) if t == MFVideoTransFunc_Unknown.0 as u32 || t == MFVideoTransFunc_709.0 as u32 => {
+            Transfer::Bt709
+        }
+        Some(t) if t == MFVideoTransFunc_sRGB.0 as u32 => Transfer::Srgb,
+        Some(_) => return Color::Unknown,
+    };
+    let matrix601 = match get(&MF_MT_YUV_MATRIX) {
+        Some(m) if m == MFVideoTransferMatrix_BT601.0 as u32 => true,
+        None => false,
+        Some(m)
+            if m == MFVideoTransferMatrix_BT709.0 as u32
+                || m == MFVideoTransferMatrix_Unknown.0 as u32 =>
+        {
+            false
+        }
+        Some(_) => return Color::Unknown,
+    };
+    let full = get(&MF_MT_VIDEO_NOMINAL_RANGE) == Some(MFNominalRange_0_255.0 as u32);
+    match (matrix601, full) {
+        (true, true) => Color::Bt601Full(transfer),
+        (true, false) => Color::Bt601Limited(transfer),
+        (false, true) => Color::Bt709Full(transfer),
+        (false, false) => Color::Bt709Limited(transfer),
+    }
+}
+
 // The SPS reader is shared with the Android receive path (video_display_vui.rs).
 pub(super) use super::super::vui::sps;
 

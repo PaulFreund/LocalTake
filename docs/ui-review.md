@@ -1287,6 +1287,18 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   Fenster) blieb für drei Knöpfe zu wenig Platz; sie zeigten nur Symbole.
   „Einstellungen“ stand doppelt (auch im Kopf) und ist aus der Zeile entfernt;
   „Geräte“ und „Bildschirm“ haben nun Platz für ihre Beschriftung.
+- **Browser-Kamera auf Windows schwarzweiß (B49):** Die Windows-Anzeige
+  verlangte vollständige Farbangaben mit BT.709-Primärfarben; Browserkameras
+  liefern oft keine Farbbeschreibung oder BT.601-Primärfarben. Wie auf dem Mac
+  gilt nun nur für die Anzeige: ausdrückliche SPS-Angaben zuerst, sonst die
+  Decoderangaben großzügig (SMPTE-C/EBU zulässig, Fehlendes = BT.709, Bereich
+  aus dem Decoder). BT.2020/HDR bleiben Luma. Aufnahme unverändert. Test
+  `lenient_display_color_…`.
+- **Firewall-Abfrage bei jedem Update:** Jede Version lag in einem eigenen
+  Ordner; Windows merkt sich die Freigabe je Programmpfad (AMBOSS hatte je eine
+  Regel für B39, B46, B47, B48). Ab B49 liegt das Programm auf AMBOSS unter
+  einem festen Pfad (`%LOCALAPPDATA%\Programs\LocalTake\localtake-native.exe`,
+  Versionen weiter als Kopie unter `releases\`); einmal zulassen genügt.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

@@ -198,3 +198,33 @@ fn color_association_bound_and_rejected_duplicate_do_not_replace_current_source(
     assert_eq!(p.output(16).unwrap(), Color::Unknown);
     assert_eq!(p.output(0).unwrap(), a);
 }
+#[test]
+fn lenient_display_color_accepts_601_primaries_and_omitted_tags_but_not_explicit_other_facts() {
+    // Paul 02.12.: browser cameras showed in black and white on Windows.
+    let _runtime = super::super::Runtime::new().unwrap();
+    let typed = |pairs: &[(windows_core::GUID, u32)]| {
+        let m = unsafe { MFCreateMediaType() }.unwrap();
+        for (key, value) in pairs {
+            unsafe { m.SetUINT32(key, *value) }.unwrap();
+        }
+        m
+    };
+    assert_eq!(
+        lenient(&typed(&[]), Color::Unknown),
+        Color::Bt709Limited(Transfer::Bt709)
+    );
+    let smpte = typed(&[
+        (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_SMPTE170M.0 as u32),
+        (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32),
+        (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+    ]);
+    assert_eq!(Color::from_media_type(&smpte), Color::Unknown);
+    assert_eq!(
+        lenient(&smpte, Color::Unknown),
+        Color::Bt601Limited(Transfer::Bt709)
+    );
+    let sps_wins = Color::Bt709Full(Transfer::Srgb);
+    assert_eq!(lenient(&smpte, sps_wins), sps_wins);
+    let hdr = typed(&[(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32)]);
+    assert_eq!(lenient(&hdr, Color::Unknown), Color::Unknown);
+}

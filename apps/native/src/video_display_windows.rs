@@ -94,6 +94,8 @@ struct Format {
     stride: usize,
     color: Color,
     missing_transfer: Option<color::MissingTransfer>,
+    /// Display fallback when the strict rules leave Unknown (see lenient).
+    lenient: Color,
 }
 fn format(media: &IMFMediaType) -> Result<Format> {
     if native(unsafe { media.GetGUID(&MF_MT_SUBTYPE) })? != MFVideoFormat_NV12 {
@@ -151,6 +153,7 @@ fn format(media: &IMFMediaType) -> Result<Format> {
         stride,
         color,
         missing_transfer: color::missing(media),
+        lenient: color::lenient(media, Color::Unknown),
     })
 }
 pub(super) struct Decoder {
@@ -279,6 +282,14 @@ impl Decoder {
             if display && timing.fresh(std::time::Instant::now()) {
                 let mut format = self.format.ok_or("Dekoderformat fehlt.")?;
                 format.color = color::resolve(format.color, format.missing_transfer, source_color);
+                if format.color == Color::Unknown {
+                    // Explicit SPS facts first, then the decoder type leniently.
+                    format.color = if source_color != Color::Unknown {
+                        source_color
+                    } else {
+                        format.lenient
+                    };
+                }
                 let mut decoded = pixels(sample, format)?;
                 decoded.timing = Some(timing);
                 frame = Some(decoded);
