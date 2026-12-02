@@ -52,11 +52,7 @@ pub(crate) fn render(app: &StudioWindow, state: &preview::State) {
         .into(),
     );
     app.set_preview_image(match &state.frame {
-        Some(f) => slint::Image::from_rgb8(
-            slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
-                &f.rgb, f.width, f.height,
-            ),
-        ),
+        Some(f) => super::video_display_ui::rgb_image(&f.rgb, f.width, f.height),
         None => slint::Image::default(),
     });
 }

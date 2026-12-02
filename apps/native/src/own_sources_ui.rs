@@ -3,15 +3,11 @@
 //! shows the own preview, the shared screen its own view, other cameras the
 //! small pictures a running take taps (`preview::side`). Opens no device.
 use super::{OwnSourceRow, StudioWindow, devices::Kind, preview, source_choices::Selection};
-use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 use std::time::Duration;
 
 fn image(frame: &preview::Frame) -> Image {
-    Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-        &frame.rgb,
-        frame.width,
-        frame.height,
-    ))
+    super::video_display_ui::rgb_image(&frame.rgb, frame.width, frame.height)
 }
 
 fn rows(app: &StudioWindow, selection: &Selection) -> Vec<OwnSourceRow> {

@@ -230,13 +230,11 @@ impl<P: Platform + 'static> Ui<P> {
             && let Some((_, port)) = self.preview_port.borrow().as_ref()
         {
             if let Some(image) = port.take() {
-                app.set_screen_image(slint::Image::from_rgb8(slint::SharedPixelBuffer::<
-                    slint::Rgb8Pixel,
-                >::clone_from_slice(
+                app.set_screen_image(crate::video_display_ui::rgb_image(
                     &image.rgb,
                     image.width,
                     image.height,
-                )));
+                ));
                 app.set_screen_has_frame(true);
             }
         }

@@ -178,11 +178,7 @@ impl ScreenUi {
         if let Some(p) = super::live_camera::own_screen::newer(self.own_serial.get()) {
             self.own_serial.set(p.serial);
             if p.at.elapsed() < Duration::from_secs(2) {
-                app.set_screen_image(slint::Image::from_rgb8(
-                    slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
-                        &p.rgb, p.width, p.height,
-                    ),
-                ));
+                app.set_screen_image(super::video_display_ui::rgb_image(&p.rgb, p.width, p.height));
                 app.set_screen_has_frame(true);
                 self.own_shown.set(true);
                 return;

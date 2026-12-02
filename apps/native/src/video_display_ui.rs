@@ -124,16 +124,34 @@ fn image(screen: bool, peer: Uuid, frame: Option<&Arc<Frame>>) -> slint::Image {
         {
             return image.clone();
         }
-        let image = slint::Image::from_rgb8(
-            slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
-                &frame.rgb,
-                frame.width,
-                frame.height,
-            ),
-        );
+        let image = rgb_image(&frame.rgb, frame.width, frame.height);
         images.insert((screen, peer), (frame.clone(), image.clone()));
         image
     })
+}
+/// A Slint image from tightly packed RGB pixels. Skia (macOS/iOS) has no
+/// 24-bit format: Slint expanded every RGB picture to RGBA with a per-byte
+/// iterator on the UI thread at upload, 63 % of the MacBook Air's UI-thread
+/// samples in a room (m30, symbolized sample 02.12.). There this hands over
+/// RGBA filled by a tight loop; the software renderer keeps RGB.
+pub(crate) fn rgb_image(rgb: &[u8], width: u32, height: u32) -> slint::Image {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+        for (dst, src) in buffer
+            .make_mut_bytes()
+            .chunks_exact_mut(4)
+            .zip(rgb.chunks_exact(3))
+        {
+            dst[..3].copy_from_slice(src);
+            dst[3] = 255;
+        }
+        slint::Image::from_rgba8(buffer)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+        rgb, width, height,
+    ))
 }
 /// Measured delay of the shown picture, for automation readers: sender
 /// wall clock (RTCP) to now, and how much of it was spent locally (receive to
