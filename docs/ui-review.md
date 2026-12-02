@@ -1432,6 +1432,38 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   - **Zeitbasis:** Die virtuelle Rückkamera lag 27,8 ms vor der Systemzeit
     (Toleranz 5 ms) bzw. hatte keine REALTIME-Zeitbasis. Das ist eine
     Emulator-Eigenheit; die Toleranz bleibt.
+## Abend 02.12.: Mac-CPU und Latenz gemessen (B55/B56, m30–m32)
+
+Gemessen im echten Raum „Testraum123“ (AMBOSS, PRIDE, Browser). Beide
+Clients wurden per UI Automation bzw. AX gesteuert; Paul hatte das erlaubt.
+
+| Stand (Mac im Raum, 2 Fernkameras) | CPU gesamt | UI-Thread |
+| --- | ---: | ---: |
+| m28 (Softwarerenderer) | 88 % | ~50 % |
+| m29 (Skia/Metal) | 79 % | ~50 % |
+| m30 (30-Hz-Takt, keine Gesten-Reaktionen) | 62 % | ~33 % |
+| m31/m32 (RGBA statt RGB) | 49 % | ~11 % |
+
+- **Ursache des Rest-UI-Threads in m30:** Gemessen mit symbolisiertem
+  Zwillingsbuild und `sample`: 63 % der UI-Thread-Proben lagen in Slints
+  Skia-Bild-Upload (`cached_image::as_skia_image`). Skia kennt kein 24-Bit-RGB,
+  deshalb erweiterte Slint jedes Bild Byte für Byte per Iterator. Unter
+  macOS/iOS bekommt Slint jetzt RGBA aus einer engen Schleife (`rgb_image`).
+- **Latenz:** Die Kacheln tragen eine Verzögerungsdiagnose, nur für
+  Bedienhilfen bzw. Automatisierung lesbar. Sie misst die Zeit von der
+  Senderuhr (RTCP-NTP) bis jetzt, davon den lokalen Anteil und den
+  Lippensynchron-Halt.
+  - Windows → Mac: 587 ms gesamt, davon 417 ms lokal, Halt 0 ms.
+  - Browser → Mac: 19 ms lokal.
+  - Ursache: VideoToolbox hielt Windows-Bilder zurück, weil
+    Media-Foundation-Live-Streams keine `bitstream_restriction` tragen. Ab
+    m32 bekommt auch VideoToolbox die SPS-Ergänzung, danach Windows → Mac
+    191–224 ms gesamt, davon 12–46 ms lokal.
+  - Die Gesamtwerte hängen an den Systemuhren: AMBOSS +73 ms gegen
+    time.windows.com, PRIDE ±0,3 ms. Die NTP-Zeit des Browsers ist keine
+    Systemzeit, deshalb zeigt dessen Gesamtwert gleichbleibend etwa 1 s.
+- **Offen:** Der verbleibende Sender- und Netzanteil (Capture-Karte,
+  MF-Encoder) und die Antwort auf Schlüsselbild-Anforderungen.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
