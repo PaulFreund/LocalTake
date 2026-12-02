@@ -110,9 +110,13 @@ public final class CameraCapture {
     }
     /** Live captures only, before frames flow: skip instead of overrun. */
     public void liveDropWhenFull() {mailbox.dropWhenFull();}
-    private void formatStop(String detail) {
+    /** Refusal sub-reasons, so the room can name the failing fact instead of a
+     * bare code 4 (Paul 02.12.: Android camera stayed empty without a reason). */
+    public static final int FORMAT_ORIENTATION=41, FORMAT_PLAN=42, FORMAT_TIMEBASE=43, FORMAT_SIZE=44, FORMAT_RATE=45, FORMAT_DURATION=46;
+    private void formatStop(String detail) {formatStop(FORMAT,detail);}
+    private void formatStop(int reason,String detail) {
         android.util.Log.w("LocalTakeCamera", "Camera "+id+" format refused: "+detail);
-        requestStop(FORMAT);
+        requestStop(reason);
     }
     private boolean authorized() {
         return !stopping&&OWNERS.allowed(generation,this)&&allowed.getAsBoolean()
@@ -241,10 +245,10 @@ public final class CameraCapture {
             Integer angle=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
             StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Range<Integer>[] rates=c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-            if(angle==null){formatStop("no sensor orientation");return;}
+            if(angle==null){formatStop(FORMAT_ORIENTATION,"no sensor orientation");return;}
             CameraCoordinates chosen;
             try {chosen=CameraCoordinates.plan(width,height,angle,c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),physicalOrientations(manager,c));}
-            catch(IllegalArgumentException failure){formatStop("plan "+width+"x"+height+" at "+angle+": "+failure.getMessage());return;}
+            catch(IllegalArgumentException failure){formatStop(FORMAT_PLAN,"plan "+width+"x"+height+" at "+angle+": "+failure.getMessage());return;}
             Size size=new Size(chosen.width,chosen.height);
             Size[] sizes=map==null?null:map.getOutputSizes(ImageFormat.YUV_420_888);
             Range<Integer> rate=new Range<>(fps,fps);
@@ -254,7 +258,11 @@ public final class CameraCapture {
                     ||rates==null||!Arrays.asList(rates).contains(rate)
                     ||map.getOutputMinFrameDuration(ImageFormat.YUV_420_888,size)>1000000000L/fps) {
                 // Names the failing fact (TASK-0261: a camera stayed empty with only code 4).
-                formatStop("request "+width+"x"+height+"@"+fps+" raw "+size+" angle "+angle+" source "+source
+                int reason=source==null||source!=CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME?FORMAT_TIMEBASE
+                        :angle==null||!(angle==0||angle==90||angle==180||angle==270)?FORMAT_ORIENTATION
+                        :sizes==null||!Arrays.asList(sizes).contains(size)?FORMAT_SIZE
+                        :rates==null||!Arrays.asList(rates).contains(rate)?FORMAT_RATE:FORMAT_DURATION;
+                formatStop(reason,"request "+width+"x"+height+"@"+fps+" raw "+size+" angle "+angle+" source "+source
                         +" sizes "+(sizes==null?"none":Arrays.toString(sizes))+" rates "+(rates==null?"none":Arrays.toString(rates))
                         +" minDuration "+(map==null||sizes==null||!Arrays.asList(sizes).contains(size)?-1:map.getOutputMinFrameDuration(ImageFormat.YUV_420_888,size)));
                 return;

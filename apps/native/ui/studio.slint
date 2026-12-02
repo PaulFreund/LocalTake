@@ -452,6 +452,12 @@ export component StudioWindow inherits Window {
     in property <bool> lobby-preview-supported;
     private property <bool> camera-expected: root.camera-source >= 0 && root.preview-enabled && !root.preview-failed && (root.in-room ? root.live-allowed && root.live-enabled : root.lobby-preview-supported && root.showing-lobby && !root.busy && root.page != 2);
     private property <string> camera-stalled-text: "Die Kamera liefert gerade keine Bilder und wird automatisch neu gestartet. Bleibt das Bild aus: Kamera aus- und wieder einschalten oder das Kabel prüfen.";
+    // A camera failure in a room, shown on the stage (the small own tile hides notes).
+    private property <string> camera-problem: !root.in-room ? ""
+        : root.live-error != "" ? "Kamera: " + root.live-error
+        : root.preview-failed && root.preview-note != "" ? "Kamera: " + root.preview-note
+        : root.camera-stalled && root.camera-expected ? root.camera-stalled-text
+        : "";
     changed preview-has-frame => {
         if root.preview-has-frame {
             root.camera-stalled = false;
@@ -1442,6 +1448,16 @@ export component StudioWindow inherits Window {
                                 if root.remote-video-available && !root.remote-video-enabled: Pill { text: "Kamerabilder pausiert"; }
                                 if root.remote-screen-available && !root.remote-screen-enabled: Pill { text: "Bildschirmbilder pausiert"; }
                                 if root.original-audio-muted || root.original-video-muted: Pill { text: "Im Original stumm/schwarz"; dot: Tone.warning; }
+                                // Paul 02.12.: on Android the camera stayed empty with no
+                                // reason anywhere in the room; the live error had no place.
+                                if root.camera-problem != "": Rectangle {
+                                    background: #000000c8;
+                                    border-radius: 10px;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        Text { text: root.camera-problem; color: white; font-size: 12px; wrap: word-wrap; }
+                                    }
+                                }
                             }
                             // Transfer after stopping: calm, not modal, never auto-closing.
                             if root.transfer-count > 0 && root.recording-phase == 0 && !root.transfer-hidden: Rectangle {

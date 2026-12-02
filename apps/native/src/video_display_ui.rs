@@ -248,5 +248,42 @@ async fn forward_role(app: slint::Weak<StudioWindow>, controls: Controls, screen
             }
         }
         controls.changed().await;
+        frame_tick().await;
+    }
+}
+/// Picture updates of all sources (remote cameras, screens, own preview) are
+/// handed to the UI on one shared 30 Hz grid, so they coalesce into a single
+/// window render instead of one per source frame. Two 30 fps cameras out of
+/// phase caused up to 60 full scene renders per second; on the MacBook Air
+/// that kept the UI thread at ~50 % (Paul 02.12., sampled in a room).
+/// The first update after a quiet slot goes out at once (no added latency);
+/// updates inside the following 33 ms join the next shared slot.
+pub(crate) async fn frame_tick() {
+    use std::sync::atomic::AtomicU64;
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static NEXT_US: AtomicU64 = AtomicU64::new(0);
+    const PERIOD_US: u64 = 33_333;
+    let origin = *ORIGIN.get_or_init(std::time::Instant::now);
+    loop {
+        let now = origin.elapsed().as_micros() as u64;
+        let slot = NEXT_US.load(Ordering::Acquire);
+        if now < slot {
+            tokio::time::sleep_until((origin + std::time::Duration::from_micros(slot)).into())
+                .await;
+            // This slot is now taken; later arrivals wait for the next one.
+            let _ = NEXT_US.compare_exchange(
+                slot,
+                slot + PERIOD_US,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return;
+        }
+        if NEXT_US
+            .compare_exchange(slot, now + PERIOD_US, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
     }
 }

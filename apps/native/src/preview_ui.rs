@@ -81,5 +81,6 @@ pub(crate) async fn forward(app: slint::Weak<StudioWindow>, hub: preview::Hub) {
             }
         }
         hub.changed().await;
+        super::video_display_ui::frame_tick().await;
     }
 }

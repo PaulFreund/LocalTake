@@ -50,6 +50,24 @@ impl Drop for Signal {
         registry().retire(self.0);
     }
 }
+/// Names the CameraCapture stop reason for the room (shown as "<step>
+/// fehlgeschlagen (0x…)"), instead of a bare code (Paul 02.12.).
+fn camera_step(code: i32) -> &'static str {
+    match code {
+        1 => "Android-Kamera: Zugriff (Berechtigung oder Freigabe)",
+        4 => "Android-Kamera: Format",
+        5 => "Android-Kamera: Gerät (getrennt oder von anderer App belegt)",
+        6 => "Android-Kamera: Aufnahmesitzung",
+        7 => "Android-Kamera: App im Hintergrund",
+        41 => "Android-Kamera: Sensorausrichtung unbekannt",
+        42 => "Android-Kamera: Ausrichtung der Kamera (Mehrfachkamera)",
+        43 => "Android-Kamera: Zeitbasis (keine REALTIME-Zeitstempel)",
+        44 => "Android-Kamera: Bildgröße nicht angeboten",
+        45 => "Android-Kamera: Bildrate nicht angeboten",
+        46 => "Android-Kamera: Bildrate bei dieser Größe zu hoch",
+        _ => "Android-Kamera",
+    }
+}
 fn jni_error() -> Error {
     Error::Platform("Android-Kamera-JNI", -1)
 }
@@ -336,7 +354,7 @@ impl Capture {
         if code == 0 {
             Ok(())
         } else {
-            Err(Error::Platform("Android-Kamera", code))
+            Err(Error::Platform(camera_step(code), code))
         }
     }
     pub(crate) fn prepare(&self, deadline: Instant) -> Result<bool> {
