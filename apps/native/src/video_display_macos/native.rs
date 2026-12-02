@@ -71,8 +71,13 @@ impl Session for Native {
         if self.registration.is_some() {
             return Err("Apple-Dekoder wurde bereits initialisiert.");
         }
-        let pointers = [format.sps.as_ptr(), format.pps.as_ptr()];
-        let sizes = [format.sps.len(), format.pps.len()];
+        // State "no reordering" so VideoToolbox releases each picture at once:
+        // Windows (Media Foundation) live streams carry no bitstream_restriction,
+        // and the Mac held their pictures ~417 ms (measured in a room, 02.12.).
+        let low_latency = super::super::sps::without_reordering(&format.sps);
+        let sps = low_latency.as_deref().unwrap_or(&format.sps);
+        let pointers = [sps.as_ptr(), format.pps.as_ptr()];
+        let sizes = [sps.len(), format.pps.len()];
         let mut raw_format = ptr::null_mut();
         let code = unsafe {
             CMVideoFormatDescriptionCreateFromH264ParameterSets(

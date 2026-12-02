@@ -22,8 +22,9 @@ mod h264;
 mod macos;
 #[path = "video_display_schedule.rs"]
 mod schedule;
-// Windows since 27.11.; Android since 02.12. (no Mac picture on Android).
-#[cfg(any(windows, target_os = "android", test))]
+// Windows since 27.11.; Android since 02.12. (no Mac picture on Android);
+// macOS/iOS since 02.12. evening (Windows pictures held ~417 ms on the Mac).
+#[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
 #[path = "video_display_sps.rs"]
 mod sps;
 #[path = "video_display_timing.rs"]
