@@ -162,6 +162,22 @@ fn image(
 /// samples in a room (m30, symbolized sample 02.12.). There this hands over
 /// RGBA filled by a tight loop; the software renderer keeps RGB.
 pub(crate) fn rgb_image(rgb: &[u8], width: u32, height: u32) -> slint::Image {
+    #[cfg(target_os = "macos")]
+    {
+        let pixels = rgb.as_chunks::<3>().0;
+        if pixels.len() == width as usize * height as usize {
+            // Collect the opaque pixels directly so Slint need only copy
+            // them. Creating a zero-initialized Slint buffer was hot in
+            // both the room and lobby profiles on PRIDE.
+            let rgba: Vec<_> = pixels.iter().map(|&[r, g, b]| [r, g, b, 255]).collect();
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                rgba.as_flattened(),
+                width,
+                height,
+            );
+            return slint::Image::from_rgba8(buffer);
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
@@ -180,6 +196,17 @@ pub(crate) fn rgb_image(rgb: &[u8], width: u32, height: u32) -> slint::Image {
         rgb, width, height,
     ))
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_rgb_image_keeps_opaque_pixels_and_the_partial_buffer_fallback() {
+    let full = rgb_image(&[1, 2, 3, 5, 6, 7], 2, 1).to_rgba8().unwrap();
+    assert_eq!(full.as_bytes(), [1, 2, 3, 255, 5, 6, 7, 255]);
+
+    let partial = rgb_image(&[1, 2, 3, 5], 2, 1).to_rgba8().unwrap();
+    assert_eq!(partial.as_bytes(), [1, 2, 3, 255, 0, 0, 0, 0]);
+}
+
 /// Measured delay of the shown picture, for automation readers: sender
 /// wall clock (RTCP) to now, and how much of it was spent locally (receive to
 /// now, of which the lip-sync hold). Paul 02.12.: native felt slower than the
