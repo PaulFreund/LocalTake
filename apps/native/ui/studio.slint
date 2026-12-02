@@ -439,6 +439,18 @@ export component StudioWindow inherits Window {
     in property <string> recording-id;
     in property <image> preview-image;
     in property <bool> preview-has-frame;
+    in property <bool> preview-failed;
+    // Paul 02.12.: a camera that another app holds (AMBOSS: the browser with
+    // the same capture card) opens without error but delivers no pictures.
+    private property <bool> camera-stalled;
+    in property <bool> lobby-preview-supported;
+    private property <bool> camera-expected: root.camera-source >= 0 && root.preview-enabled && !root.preview-failed && (root.in-room ? root.live-allowed && root.live-enabled : root.lobby-preview-supported && root.showing-lobby && !root.busy && root.page != 2);
+    private property <string> camera-stalled-text: "Die Kamera liefert gerade keine Bilder und wird automatisch neu gestartet. Bleibt das Bild aus: Kamera aus- und wieder einschalten oder das Kabel prüfen.";
+    changed preview-has-frame => {
+        if root.preview-has-frame {
+            root.camera-stalled = false;
+        }
+    }
     // Lobby device check (before a room): microphone level 0..1 and notes.
     in property <float> lobby-level;
     in property <bool> lobby-meter;
@@ -1077,7 +1089,7 @@ export component StudioWindow inherits Window {
                                                 alignment: center;
                                                 spacing: 4px;
                                                 Text { text: root.camera-choice >= 0 && root.camera-choice < root.camera-labels.length ? root.camera-labels[root.camera-choice] : "Keine Kamera gewählt"; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
-                                                if root.lobby-camera-note != "": Hint { text: root.lobby-camera-note; }
+                                                if root.lobby-camera-note != "" || (root.camera-stalled && root.camera-expected): Hint { text: root.lobby-camera-note != "" ? root.lobby-camera-note : root.camera-stalled-text; }
                                             }
                                         }
                                     }
@@ -1393,7 +1405,7 @@ export component StudioWindow inherits Window {
                                 fill: root.tile-fill;
                                 self-has-frame: root.preview-has-frame;
                                 self-image: root.preview-image;
-                                self-note: root.preview-note != "" ? root.preview-note : "Keine eigene Vorschau";
+                                self-note: root.camera-stalled && root.camera-expected ? root.camera-stalled-text : root.preview-note != "" ? root.preview-note : "Keine eigene Vorschau";
                                 empty-text: root.remote-video-status + "\n" + root.remote-screen-status;
                                 mode: root.stage-mode;
                                 focus-index <=> root.stage-focus-index;
@@ -2471,6 +2483,13 @@ export component StudioWindow inherits Window {
         interval: 300ms;
         running: root.screen-auto || root.screen-ending;
         triggered => { root.screen-step(); }
+    }
+
+    // No picture 6 s after the camera was expected to deliver one.
+    Timer {
+        interval: 6s;
+        running: root.camera-expected && !root.preview-has-frame && !root.camera-stalled;
+        triggered => { root.camera-stalled = true; }
     }
 
     // Default devices in the lobby (see auto-pick); idle once both are chosen.

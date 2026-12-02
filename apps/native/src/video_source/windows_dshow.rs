@@ -309,11 +309,25 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
         let mut timeline = None;
         state.frames.lock().unwrap().accepting = true;
         native("DirectShow-Start", unsafe { media_control.Run() })?;
+        // Same stall rule as the Media Foundation path (capture cards).
+        let mut recording = false;
+        let mut last_picture: Option<Instant> = None;
+        let opened = Instant::now();
         while !control.stopped() {
+            if !recording {
+                let stalled = match last_picture {
+                    Some(at) => at.elapsed() > super::STALL_AFTER_PICTURE,
+                    None => opened.elapsed() > super::STALL_BEFORE_PICTURE,
+                };
+                if stalled {
+                    return Err(Error::Timeout);
+                }
+            }
             if timeline.is_none() {
                 if let Some(start) = control.take_capture() {
                     let mut next = match start {
                         super::super::CaptureStart::Recording(start) => {
+                            recording = true;
                             Timeline::new(&start, control.settings)?
                         }
                         super::super::CaptureStart::Live(start_us) => {
@@ -335,6 +349,7 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
                     frames.queue.pop_front()
                 };
                 if let Some((time, bytes)) = next {
+                    last_picture = Some(Instant::now());
                     if let Some(timeline) = timeline.as_mut() {
                         let now_us = u64::try_from(control.plan.origin().elapsed().as_micros())
                             .map_err(|_| Error::Timestamp)?;

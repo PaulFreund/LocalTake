@@ -155,6 +155,23 @@ impl Hub {
             .collect();
         self.changed.notify_one();
     }
+    /// Automatic "pause and resume" of the current local capture revision after
+    /// its capture ended; the shown picture stays until the next one arrives.
+    pub(crate) fn restart(&self, revision: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed
+            || !inner.state.enabled
+            || !inner.state.idle_allowed
+            || inner.input_revision != revision
+        {
+            return false;
+        }
+        inner.state.error.clear();
+        inner.input_revision = inner.input_revision.wrapping_add(1);
+        self.inputs.send_replace(inner.input_revision);
+        self.changed.notify_one();
+        true
+    }
     pub(crate) async fn changed(&self) {
         self.changed.notified().await;
     }

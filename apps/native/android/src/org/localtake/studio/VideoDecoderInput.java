@@ -3,7 +3,8 @@ import java.nio.ByteBuffer;
 
 /** Bounded AVC-to-Annex-B copy. Start codes are bytes, never native-order ints. */
 final class VideoDecoderInput {
-    static final int MAX_INPUT=1024*1024;
+    /** Same bound as the room's incoming access units (2 MiB, 4K keyframes). */
+    static final int MAX_INPUT=2*1024*1024;
     static void copy(ByteBuffer destination,byte[] bytes) {
         if(bytes==null||bytes.length==0||bytes.length>MAX_INPUT||destination==null
                 ||destination.isReadOnly()||destination.remaining()<bytes.length)

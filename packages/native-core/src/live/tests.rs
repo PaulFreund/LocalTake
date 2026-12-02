@@ -1,5 +1,25 @@
 use super::*;
 #[test]
+fn restart_gives_the_current_enabled_attempt_a_fresh_revision_without_changing_consent() {
+    let camera = Camera::default();
+    assert!(!camera.restart(0));
+    camera.set_enabled(true);
+    let first = camera.capture_revision().unwrap();
+    let mut source = camera.source(&config()).unwrap();
+    source.frame(1, true, &picture(true, 20));
+    assert!(camera.state().active);
+    assert!(camera.restart(first));
+    let second = camera.capture_revision().unwrap();
+    assert_ne!(first, second);
+    assert!(camera.state().enabled && !camera.state().active && camera.state().error.is_empty());
+    // The old publisher is retired; stale or paused callers change nothing.
+    assert!(!camera.restart(first));
+    assert!(camera.preparing(second));
+    camera.set_enabled(false);
+    assert!(!camera.restart(camera.capture_revision().unwrap_or(second)));
+    drop(source);
+}
+#[test]
 fn preparing_clears_only_current_inactive_enabled_attempt_and_publishes_no_media() {
     let camera = Camera::default();
     assert!(!camera.preparing(0));

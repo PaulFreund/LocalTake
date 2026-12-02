@@ -2,8 +2,12 @@
 //! Explicit pause/prepare/shutdown retire observers before actual child joins.
 use super::{live_camera, media_recorder::Spec, preview, video_source};
 use localtake_native_core::live::Camera;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// Automatic reopenings of an ended idle capture within RESTART_WINDOW.
+const RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Request {
@@ -17,6 +21,7 @@ pub(crate) struct IdleVideo {
     source: Option<(video_source::Source, watch::Receiver<video_source::State>)>,
     worker: Option<live_camera::Worker>,
     attempted: Option<Request>,
+    restarts: Vec<Instant>,
 }
 impl IdleVideo {
     pub(crate) fn new(specs: &[Spec], preview: Option<preview::Hub>) -> Self {
@@ -64,6 +69,7 @@ impl IdleVideo {
             source: None,
             worker: None,
             attempted: None,
+            restarts: Vec::new(),
         }
     }
     fn request(&self, camera: &Camera) -> Option<Request> {
@@ -190,9 +196,33 @@ impl IdleVideo {
             _ => Ok(()),
         };
         if let Err(reason) = result {
-            self.failed(request, camera, &reason.to_string());
+            let ended = matches!(state, video_source::State::Ended(_));
             self.close().await;
+            // A capture that ended by itself (driver stall, capture-card
+            // signal change) is reopened like a manual "Kamera aus/an", at
+            // most RESTARTS times a minute; only then is the failure shown
+            // (Paul, 02.12.). Takes do not use this idle owner.
+            let now = Instant::now();
+            self.restarts.retain(|at| now.duration_since(*at) < RESTART_WINDOW);
+            if ended && channel_open && self.restarts.len() < RESTARTS && self.restart(request, camera) {
+                self.restarts.push(now);
+                self.attempted = None;
+            } else {
+                self.failed(request, camera, &reason.to_string());
+            }
         }
+    }
+    /// New capture revisions for the same consent, so the next reconcile opens
+    /// a fresh source. False when the request is no longer current.
+    fn restart(&self, request: Request, camera: &Camera) -> bool {
+        let mut restarted = false;
+        if let Some(rev) = request.live {
+            restarted |= camera.restart(rev);
+        }
+        if let (Some(hub), Some(rev)) = (&self.preview, request.local) {
+            restarted |= hub.restart(rev);
+        }
+        restarted
     }
     pub(crate) fn request_close(&self) {
         if let Some((source, _)) = &self.source {

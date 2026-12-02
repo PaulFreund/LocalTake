@@ -77,11 +77,19 @@ fn pause_replacement_old_failures_and_closed_sources_cannot_revive_images() {
     assert!(next.submit(current, unit(true, 1)));
     let b = v.take(current).unwrap().pop().unwrap();
     v.publish(peer, b.stream, current, b.epoch, frame());
-    assert!(v.state().rows[0].frame.is_some());
+    let frozen = v.state().rows[0].frame.clone().unwrap();
     next.lost();
+    // Loss keeps the last picture frozen; the stale epoch cannot replace it.
     next.submit(current, unit(true, 1));
     v.publish(peer, b.stream, current, b.epoch, frame());
-    assert!(v.state().rows[0].frame.is_none());
+    assert!(std::sync::Arc::ptr_eq(
+        &frozen,
+        v.state().rows[0].frame.as_ref().unwrap()
+    ));
+    v.reset_stream(peer, b.stream, current, b.epoch + 1, None);
+    assert!(v.state().rows[0].frame.is_some() && v.state().rows[0].error.is_empty());
+    v.reset_stream(peer, b.stream, current, b.epoch + 2, Some("kaputt"));
+    assert!(v.state().rows[0].frame.is_none() && v.state().rows[0].error == "kaputt");
     let held = v.0.inner.lock().unwrap();
     assert!(!next.submit(current, unit(true, 1)));
     drop(held);

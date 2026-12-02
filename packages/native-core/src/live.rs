@@ -247,6 +247,25 @@ impl Video {
             self.notify(&inner);
         }
     }
+    /// Automatic "pause and resume" of the current enabled revision after its
+    /// capture ended outside a take: a new revision with a cleared state, the
+    /// enabled consent unchanged. Stale or paused callers change nothing.
+    pub fn restart(&self, revision: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.state.enabled || inner.revision != revision {
+            return false;
+        }
+        inner.revision = inner.revision.wrapping_add(1);
+        inner
+            .stamp
+            .revision
+            .store(inner.revision, Ordering::Release);
+        inner.clear();
+        inner.source = None;
+        inner.state.error.clear();
+        self.notify(&inner);
+        true
+    }
     /// The returned source is the sole current publisher. A stale owner's Drop
     /// cannot retire its replacement. Invalid/unsupported config affects live
     /// output only; the caller must retain its independent original writer.

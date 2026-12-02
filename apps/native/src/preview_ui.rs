@@ -35,6 +35,7 @@ pub(crate) fn render(app: &StudioWindow, state: &preview::State) {
     app.set_preview_idle_allowed(state.idle_allowed);
     app.set_preview_label(state.label.clone().into());
     app.set_preview_has_frame(state.frame.is_some());
+    app.set_preview_failed(!state.error.is_empty());
     app.set_preview_note(
         if !state.enabled {
             "Vorschau pausiert."

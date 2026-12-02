@@ -98,6 +98,7 @@ pub(crate) struct Lobby {
 
 impl Lobby {
     pub(crate) fn bind(app: &StudioWindow, selection: Selection, hub: preview::Hub) -> Rc<Self> {
+        app.set_lobby_preview_supported(SUPPORTED);
         let (sender, receiver) = mpsc::unbounded_channel();
         let peak = Arc::new(AtomicU32::new(0));
         let live = Arc::new(AtomicBool::new(false));

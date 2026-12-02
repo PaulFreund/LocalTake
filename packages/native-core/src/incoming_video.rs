@@ -323,10 +323,13 @@ impl Video {
         {
             s.units.clear();
             s.timing.latest = None;
-            s.row.frame = None;
             s.waiting = true;
             s.epoch += 1;
+            // A transient reset (late unit, missing reference) keeps the last
+            // picture frozen until the next keyframe instead of a grey tile
+            // (Paul, 02.12.). Older epochs still cannot publish over it.
             if let Some(error) = error {
+                s.row.frame = None;
                 s.row.error = error.into();
                 s.failed = true;
             }
@@ -362,9 +365,9 @@ impl Source {
             .get_mut(&self.peer)
             .filter(|s| s.row.stream == self.id)
         {
+            // Packet loss: the last picture stays frozen until the next keyframe.
             s.units.clear();
             s.timing.latest = None;
-            s.row.frame = None;
             s.waiting = true;
             s.epoch += 1;
             self.video.0.notify();
@@ -391,9 +394,9 @@ impl Source {
             return false;
         };
         if s.units.len() == UNITS {
+            // Overflow is a transient stall; keep the frozen last picture.
             s.units.clear();
             s.timing.latest = None;
-            s.row.frame = None;
             s.waiting = true;
             s.epoch += 1;
             self.video.0.notify();

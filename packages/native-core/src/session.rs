@@ -1900,7 +1900,18 @@ async fn connection(
             _ = heartbeat.tick() => {
                 if (!welcomed && Instant::now() >= welcome_deadline) || Instant::now().duration_since(last_reply) > Duration::from_secs(20) { return Err(ConnectionError::Retry); }
                 if welcomed {
-                    if burst_left == 0 { probe_clock(&mut socket, clock, state).await?; }
+                    if burst_left == 0 {
+                        probe_clock(&mut socket, clock, state).await?;
+                        // Re-measure in the background before the mapping goes
+                        // stale, so a synchronized room never shows "Raumzeit
+                        // wird abgeglichen" again just because one heartbeat
+                        // reply was slow (Paul, 02.12.).
+                        let current = clock.state(clock.now_ms());
+                        if current.age_ms.is_some_and(|age| age >= crate::clock::REFRESH_AGE_MS) {
+                            burst_left = 3;
+                            next_probe = Some(Instant::now() + Duration::from_millis(150));
+                        }
+                    }
                     else { publish_clock(state, clock); }
                     flush_recorder(&mut socket,clock,state,advertised_archive,&mut advertised_ready,
                         #[cfg(all(feature = "rtc", feature = "originals"))] recorder).await?;

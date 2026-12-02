@@ -11,16 +11,20 @@ pub(super) fn color(standard: i32, range: i32, transfer: i32, sps: Color) -> Col
     if sps != Color::Unknown {
         return sps;
     }
-    // Without SPS facts, MediaCodec's complete matrix and range decide (the
-    // codec's own interpretation, also used by Android's renderer); an absent
-    // transfer means SDR video. HDR, BT.2020 or missing keys stay black and
-    // white (TASK-0261: the web stream stayed black and white).
+    // Without SPS facts, MediaCodec's matrix and range decide (the codec's own
+    // interpretation, also used by Android's renderer). Like the Windows and
+    // macOS receivers (B49/m24), absent keys mean the common case: BT.709
+    // matrix, video range, SDR. Only explicit HDR transfers or BT.2020 stay
+    // black and white (Paul, 02.12.: the browser stream was black and white).
     let sdr = Transfer::Bt709;
-    match (standard, range, transfer) {
-        (1, 1, 0 | 3) => Color::Bt709Full(sdr),
-        (1, 2, 0 | 3) => Color::Bt709Limited(sdr),
-        (2 | 4, 1, 0 | 3) => Color::Bt601Full(sdr),
-        (2 | 4, 2, 0 | 3) => Color::Bt601Limited(sdr),
+    if !matches!(transfer, 0 | 3) {
+        return Color::Unknown;
+    }
+    match (standard, range) {
+        (0 | 1, 1) => Color::Bt709Full(sdr),
+        (0 | 1, 0 | 2) => Color::Bt709Limited(sdr),
+        (2 | 4, 1) => Color::Bt601Full(sdr),
+        (2 | 4, 0 | 2) => Color::Bt601Limited(sdr),
         _ => Color::Unknown,
     }
 }

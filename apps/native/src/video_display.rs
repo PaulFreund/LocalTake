@@ -44,6 +44,10 @@ pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 /// of credit lets a picture that arrives early through, so network jitter does
 /// not halve a 30 fps camera; faster sources are thinned.
 const DISPLAY_INTERVAL: Duration = Duration::from_millis(33);
+/// Decoder failures of one source within this window before its stream is
+/// shown as failed; fewer are recovered at the next keyframe.
+const FAILURE_LIMIT: u32 = 3;
+const FAILURE_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) trait Decoder {
     fn decode(&mut self, unit: &port::Unit, display: bool) -> Result<Option<Frame>>;
     fn needs_poll(&self) -> bool {
@@ -251,6 +255,8 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
     // or a pending presentation. Reference decoding continues while waiting.
     let mut displayed = HashMap::<Uuid, (Uuid, Instant)>::new();
     let mut pending = schedule::Pending::default();
+    // Recent decoder failures per source: (stream, count, first in window).
+    let mut failures = HashMap::<Uuid, (Uuid, u32, Instant)>::new();
     let mut revision = None;
     loop {
         let state = video.state();
@@ -260,6 +266,7 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
         if revision != Some(state.revision) {
             peers.clear();
             displayed.clear();
+            failures.clear();
             pending = Default::default();
             revision = Some(state.revision);
         }
@@ -316,7 +323,7 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
                             batch.epoch,
                             None,
                         );
-                        return Ok(());
+                        return Ok(false);
                     }
                     peers.insert(
                         batch.peer,
@@ -338,6 +345,7 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
                     Some(unit) => peer.decoder.decode(unit, display)?,
                     None => peer.decoder.poll(display)?,
                 };
+                let produced = frame.is_some();
                 if let Some(frame) = frame {
                     if display {
                         // The popped unit is no longer needed; only its source
@@ -358,20 +366,38 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
                         displayed.insert(batch.peer, (batch.stream, next + DISPLAY_INTERVAL));
                     }
                 }
-                Ok(())
+                Ok(produced)
             })();
-            if let Err(message) = result {
-                #[cfg(all(target_os = "android", debug_assertions))]
-                super::android_platform::audio_diagnostic(&format!("display decoder failed: {message}"));
-                peers.remove(&batch.peer);
-                pending.remove(batch.peer);
-                video.reset_stream(
-                    batch.peer,
-                    batch.stream,
-                    state.revision,
-                    batch.epoch,
-                    Some(message),
-                );
+            match result {
+                Ok(true) => {
+                    failures.remove(&batch.peer);
+                }
+                Ok(false) => {}
+                Err(message) => {
+                    #[cfg(all(target_os = "android", debug_assertions))]
+                    super::android_platform::audio_diagnostic(&format!("display decoder failed: {message}"));
+                    peers.remove(&batch.peer);
+                    pending.remove(batch.peer);
+                    // A single decoder failure (late output, a refused input,
+                    // a resolution ramp) reopens the decoder at the next
+                    // keyframe and keeps the last picture frozen; only
+                    // repeated failures without any picture end the stream
+                    // with its message (Paul, 02.12.: Android stayed dead).
+                    let now = Instant::now();
+                    let entry = failures.entry(batch.peer).or_insert((batch.stream, 0, now));
+                    if entry.0 != batch.stream || now.duration_since(entry.2) > FAILURE_WINDOW {
+                        *entry = (batch.stream, 0, now);
+                    }
+                    entry.1 += 1;
+                    let fatal = entry.1 >= FAILURE_LIMIT;
+                    video.reset_stream(
+                        batch.peer,
+                        batch.stream,
+                        state.revision,
+                        batch.epoch,
+                        fatal.then_some(message),
+                    );
+                }
             }
         }
         pending.present(&video, &audio, state.revision);

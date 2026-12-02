@@ -18,9 +18,14 @@ public final class VideoDecoder {
     private Output output;
     private long lastToken=-1;
     private boolean started,failed,closed;
+    /** Live goes up to the source quality (screens up to 4K); the device's own
+     * decoder capabilities decide below. The former 1280x720 bound refused
+     * every Full-HD camera and ramped-up browser stream (Paul, 02.12.). */
+    private static final int MAX_LONG=3840,MAX_SHORT=2160,ALIGN=64;
+    private static boolean outside(int w,int h){return Math.max(w,h)>MAX_LONG+ALIGN||Math.min(w,h)>MAX_SHORT+ALIGN;}
     private VideoDecoder(MediaCodec codec,int width,int height){this.codec=codec;this.width=width;this.height=height;}
     public static VideoDecoder open(int width,int height,byte[] sps,byte[] pps)throws Exception {
-        if(width<48||height<48||Math.max(width,height)>1280||Math.min(width,height)>720||(width&1)!=0||(height&1)!=0
+        if(width<48||height<48||Math.max(width,height)>MAX_LONG||Math.min(width,height)>MAX_SHORT||(width&1)!=0||(height&1)!=0
                 ||sps==null||pps==null||sps.length<4||sps.length>4096||pps.length<1||pps.length>4096
                 ||(sps[0]&31)!=7||(sps[1]&255)!=66||(pps[0]&31)!=8)
             throw new IllegalArgumentException("Decoder Baseline format");
@@ -77,7 +82,7 @@ public final class VideoDecoder {
     }
     private void format(MediaFormat format){
         int w=format.getInteger(MediaFormat.KEY_WIDTH),h=format.getInteger(MediaFormat.KEY_HEIGHT);
-        if(w<width||h<height||Math.max(w,h)>1280||Math.min(w,h)>720||(w&1)!=0||(h&1)!=0)throw new IllegalStateException("Decoder changed dimensions");
+        if(w<width||h<height||outside(w,h)||(w&1)!=0||(h&1)!=0)throw new IllegalStateException("Decoder changed dimensions");
     }
     private static int color(MediaFormat format,String key){return format.containsKey(key)?format.getInteger(key):0;}
     public Output pollOutput() {
@@ -95,8 +100,8 @@ public final class VideoDecoder {
             if(info.size==0){int empty=acquired;acquired=-1;codec.releaseOutputBuffer(empty,false);output=new Output(1,-1,0,null,0,0,0);return output;}
             MediaFormat actual=codec.getOutputFormat(index);format(actual);
             image=codec.getOutputImage(index);
-            if(image==null||image.getFormat()!=ImageFormat.YUV_420_888||image.getWidth()<width||Math.max(image.getWidth(),image.getHeight())>1280
-                    ||image.getHeight()<height||Math.min(image.getWidth(),image.getHeight())>720)throw new IllegalStateException("Decoder YUV Image unavailable");
+            if(image==null||image.getFormat()!=ImageFormat.YUV_420_888||image.getWidth()<width
+                    ||image.getHeight()<height||outside(image.getWidth(),image.getHeight()))throw new IllegalStateException("Decoder YUV Image unavailable");
             Rect crop=image.getCropRect();
             if(crop.left<0||crop.top<0||(crop.left&1)!=0||(crop.top&1)!=0||crop.width()!=width||crop.height()!=height
                     ||crop.right>image.getWidth()||crop.bottom>image.getHeight())throw new IllegalStateException("Decoder crop");

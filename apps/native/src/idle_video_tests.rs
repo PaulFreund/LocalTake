@@ -144,7 +144,7 @@ async fn idle_camera_cancelled_join_blocks_replacement_and_prepare_until_actual_
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn idle_camera_provider_failure_joins_encoder_and_retains_error_until_explicit_retry() {
+async fn idle_camera_provider_failure_reopens_a_bounded_number_of_times_then_retains_error() {
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
     let factory: video_source::LiveFactory = Arc::new(move |origin| {
@@ -161,19 +161,27 @@ async fn idle_camera_provider_failure_joins_encoder_and_retains_error_until_expl
     camera.set_enabled(true);
     let origin = Instant::now();
     let mut idle = IdleVideo::new(&[spec(Some(factory))], None);
-    idle.reconcile(origin, &camera, || true).await;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while idle.source.is_some() {
-            let open = idle.changed().await;
-            idle.advance(&camera, open).await;
+    // Paul, 02.12.: an ended capture is reopened like "Kamera aus/an", at most
+    // three times a minute; afterwards the failure stays until an explicit retry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            idle.reconcile(origin, &camera, || true).await;
+            if idle.source.is_none() {
+                break;
+            }
+            while idle.source.is_some() {
+                let open = idle.changed().await;
+                idle.advance(&camera, open).await;
+            }
         }
     })
     .await
     .unwrap();
     assert!(idle.worker.is_none());
     assert!(!camera.state().active && !camera.state().error.is_empty());
+    assert_eq!(count.load(Ordering::Acquire), 4);
     idle.reconcile(origin, &camera, || true).await;
-    assert_eq!(count.load(Ordering::Acquire), 1);
+    assert_eq!(count.load(Ordering::Acquire), 4);
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -1299,6 +1299,60 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   Regel für B39, B46, B47, B48). Ab B49 liegt das Programm auf AMBOSS unter
   einem festen Pfad (`%LOCALAPPDATA%\Programs\LocalTake\localtake-native.exe`,
   Versionen weiter als Kopie unter `releases\`); einmal zulassen genügt.
+
+## Pauls Rückmeldung vom 02.12. mittags (B51, m27, APK B51)
+
+- **Kurze graue Aussetzer statt eingefrorenem Bild (Windows, macOS):** Jeder
+  kurze Stream-Reset (verspätetes Paket, Paketverlust, volle Warteschlange)
+  verwarf das zuletzt gezeigte Bild. Jetzt bleibt es stehen, bis nach dem
+  nächsten Schlüsselbild ein neues kommt. Grau bzw. ein Hinweis erscheint nur
+  noch bei echtem Fehler, Pause oder neuer Quelle. Ältere Epochen können das
+  stehende Bild weiterhin nicht überschreiben (Tests `incoming_video_tests`,
+  `media_clock_tests`).
+- **Einzelner Dekoderfehler beendete die Quelle dauerhaft:** Dafür gibt es
+  jetzt eine Wiederaufnahme auf allen Plattformen. Ein Fehler öffnet den
+  Dekoder beim nächsten Schlüsselbild neu; das letzte Bild bleibt stehen. Erst
+  drei Fehler innerhalb von 10 s ohne neues Bild zeigen die Meldung.
+- **Android: kein Fernbild, „Video-JNI fehlgeschlagen“, „Dekoderausgabe
+  blieb über die Empfangsfrist aus“:**
+  - Der Android-Empfangsdekoder nahm nur Ströme bis 1280×720 an. Seit Live in
+    Quellqualität läuft (Full HD, Bildschirme bis 4K), scheiterte jedes
+    größere Bild schon beim Öffnen. Browser steigern ihre Auflösung, deshalb
+    kam deren Bild nur kurz.
+  - Neue Grenze: bis 3840×2160, soweit der Hardwaredekoder des Geräts das
+    Format meldet. Eingabe bis 2 MiB wie im Raum.
+  - Das erste Bild eines frisch geöffneten Dekoders darf 1 s brauchen;
+    danach gilt weiter 250 ms.
+- **Android: Browserbild schwarzweiß:** Fehlen die Farbangaben, gilt BT.709
+  im Videobereich, wie seit B49/m24 auf Windows und macOS. Ausdrückliches HDR
+  und BT.2020 bleiben schwarzweiß.
+- **„Raumzeit wird abgeglichen“ / „… richtet noch Geräte ein“ trotz Ruhe:**
+  - Ursache: Eine Antwort zählte nur dann als Bestätigung des Uhrenabgleichs,
+    wenn sie höchstens 10 ms langsamer war als die schnellste der letzten
+    2 Minuten. Im WLAN fehlt so eine Antwort leicht 15 s lang. Dann galt die
+    Raumzeit als veraltet und der Teilnehmer kurz als nicht bereit.
+  - Jetzt bestätigt auch eine langsamere Antwort den Abgleich, wenn ihre
+    eigene Fehlergrenze (halbe Laufzeit) im 50-ms-Budget liegt und ihr Versatz
+    zum Modell passt. Das Modell selbst rechnet weiter nur mit den schnellsten
+    Antworten.
+  - Ab 8 s Alter misst die Sitzung im Hintergrund in einer kurzen Serie nach.
+    Widersprechende oder zu langsame Antworten bestätigen weiterhin nichts
+    (Test `consistent_jittery_replies_…`).
+- **AMBOSS-Kamera ohne Bild, bis Kamera aus/an:** Es liegt nicht am Browser.
+  Kein Exklusivmodus, laut Paul. Die Windows-Aufnahme (Media Foundation und
+  DirectShow für Capture-Karten) hatte außerhalb einer Aufnahme keinen
+  Wächter:
+  - Bleiben Bilder aus, endet die Quelle jetzt nach 4 s (vor dem ersten Bild
+    nach 10 s).
+  - Eine von selbst beendete Live-/Vorschauquelle wird wie „Kamera aus/an“
+    automatisch neu geöffnet, höchstens dreimal pro Minute. Erst danach zeigt
+    sie den Fehler.
+  - In einer laufenden Aufnahme gelten unverändert die strengen Lückenregeln.
+  - Bleibt das eigene Bild 6 s aus, erklärt ein Hinweis den automatischen
+    Neustart.
+- **Analyse:** Ein Unterticket mit gpt-6.2-astra (max) untersucht Aufnahme und
+  Streaming auf allen Plattformen, einschließlich der hohen CPU- und
+  Energielast unter macOS.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

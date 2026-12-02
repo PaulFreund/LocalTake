@@ -8,6 +8,11 @@ const MAX_PENDING: usize = 8;
 const MAX_SAMPLES: usize = 120;
 const MAX_RTT_MS: f64 = 5000.;
 const MAX_AGE_MS: f64 = 15000.;
+/// Largest accepted mapping uncertainty for a synchronized room clock.
+const SYNC_BUDGET_MS: f64 = 50.;
+/// Clock age after which the session re-measures in a short burst so the
+/// room stays synchronized without a visible interruption.
+pub(crate) const REFRESH_AGE_MS: f64 = 8000.;
 const SAMPLE_WINDOW_MS: f64 = 120000.;
 const MAX_TIME: f64 = 9_007_199_254_740_991.;
 
@@ -203,10 +208,6 @@ impl SessionClock {
             .iter()
             .filter(|s| s.rtt <= min_rtt + 10.)
             .collect::<Vec<_>>();
-        // An excluded slow reply must not freshen an old calibration or make a
-        // reconnected socket usable before a selected reply from that socket.
-        self.last_reply = selected.iter().map(|s| s.received).max_by(f64::total_cmp);
-        self.replied = selected.iter().any(|s| s.connection == self.connection);
         let count = selected.len() as f64;
         let x = selected.iter().map(|s| s.local).sum::<f64>() / count;
         let y = selected.iter().map(|s| s.offset).sum::<f64>() / count;
@@ -233,7 +234,7 @@ impl SessionClock {
             .iter()
             .map(|s| (s.offset - (y + slope * (s.local - x))).abs())
             .fold(0., f64::max);
-        self.model = Some(ClockMapping {
+        let model = ClockMapping {
             id: Uuid::new_v4(),
             epoch: self.epoch.clone().unwrap(),
             // Keep the stored reference on an actually selected measurement;
@@ -243,7 +244,31 @@ impl SessionClock {
             drift: 1. + slope,
             uncertainty_ms: min_rtt / 2. + residual,
             samples: selected.len() as u64,
-        });
+        };
+        // A reply confirms the calibration when it is selected, or when its own
+        // error bound (half its RTT) is within the sync budget and its offset
+        // agrees with the model within both bounds. On a jittery Wi-Fi path the
+        // fastest replies are rare; without this the clock went stale every
+        // ~15 s and the room flickered "Raumzeit wird abgeglichen" (Paul,
+        // 02.12.). A truly slow or contradicting reply still freshens nothing,
+        // and a reconnected socket still needs such a reply of its own.
+        let confirms = |s: &Sample| {
+            s.rtt <= min_rtt + 10.
+                || (s.rtt / 2. <= SYNC_BUDGET_MS
+                    && (s.offset - (model.offset_ms + slope * (s.local - last))).abs()
+                        <= s.rtt / 2. + model.uncertainty_ms)
+        };
+        self.last_reply = self
+            .samples
+            .iter()
+            .filter(|s| confirms(s))
+            .map(|s| s.received)
+            .max_by(f64::total_cmp);
+        self.replied = self
+            .samples
+            .iter()
+            .any(|s| s.connection == self.connection && confirms(s));
+        self.model = Some(model);
         self.min_rtt = Some(min_rtt);
     }
     pub fn state(&self, now: f64) -> ClockState {
@@ -263,7 +288,7 @@ impl SessionClock {
                 && self
                     .model
                     .as_ref()
-                    .is_some_and(|m| m.samples >= 3 && m.uncertainty_ms <= 50.),
+                    .is_some_and(|m| m.samples >= 3 && m.uncertainty_ms <= SYNC_BUDGET_MS),
         }
     }
     /// No identity fallback when unsynchronized, stale or in another epoch.
@@ -429,6 +454,32 @@ mod tests {
         exchange(&mut clock, 20000., 200., 0., 100.);
         assert!(clock.mapping(20210.).is_none());
         assert!(clock.state(20210.).age_ms.unwrap() > MAX_AGE_MS);
+    }
+    #[test]
+    fn consistent_jittery_replies_keep_the_clock_synchronized_but_contradicting_ones_do_not() {
+        let mut clock = SessionClock::new();
+        clock.welcome("epoch-a");
+        for now in [10., 160., 310.] {
+            exchange(&mut clock, now, 200., 0., 2.);
+        }
+        let model = clock.mapping(320.).unwrap();
+        // Wi-Fi jitter: 60 ms RTT replies that agree with the model keep it
+        // fresh without moving its anchor or offset.
+        for now in [10000., 20000., 30000.] {
+            exchange(&mut clock, now, 200., 0., 30.);
+        }
+        let kept = clock.mapping(30100.).unwrap();
+        assert_eq!((kept.local_ms, kept.offset_ms), (model.local_ms, model.offset_ms));
+        // A reply that contradicts the model by more than both bounds cannot.
+        exchange(&mut clock, 40000., 400., 0., 30.);
+        assert!(clock.mapping(46100.).is_none());
+        // Neither can a reconnected socket be rearmed by such a reply.
+        clock.disconnected();
+        clock.welcome("epoch-a");
+        exchange(&mut clock, 46200., 400., 0., 30.);
+        assert!(clock.mapping(46300.).is_none());
+        exchange(&mut clock, 46400., 200., 0., 30.);
+        assert!(clock.mapping(46500.).is_some());
     }
     #[test]
     fn stored_clock_reference_keeps_the_selected_probe_when_a_later_reply_is_excluded() {

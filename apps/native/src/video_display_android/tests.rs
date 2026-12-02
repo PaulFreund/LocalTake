@@ -247,10 +247,23 @@ fn missing_output_expires_and_never_keeps_the_room_polling_forever() {
     s.lock().unwrap().auto = false;
     assert!(c.decode(&unit(true, 0), true).unwrap().is_none());
     assert!(c.needs_poll());
+    // The very first picture of a fresh codec may take up to a second.
     std::thread::sleep(Duration::from_millis(270));
+    assert!(c.poll(true).unwrap().is_none());
+    std::thread::sleep(Duration::from_millis(760));
     assert!(c.poll(true).is_err());
     assert!(!c.needs_poll());
     assert_eq!(s.lock().unwrap().releases, 0);
+}
+#[test]
+fn after_the_first_picture_missing_output_keeps_the_short_receive_deadline() {
+    let (mut c, s) = codec();
+    assert!(c.decode(&unit(true, 0), true).unwrap().is_some());
+    s.lock().unwrap().auto = false;
+    assert!(c.decode(&unit(false, 3000), true).unwrap().is_none());
+    std::thread::sleep(Duration::from_millis(270));
+    assert!(c.poll(true).is_err());
+    assert!(!c.needs_poll());
 }
 #[test]
 fn stale_delayed_output_is_not_refreshed_by_a_newly_accepted_input() {
@@ -494,18 +507,20 @@ fn truncated_stride_crop_and_pixel_bounds_fail_before_output() {
     }
 }
 #[test]
-fn unknown_primaries_hdr_transfer_and_missing_range_remain_explicit_monochrome() {
+fn missing_keys_mean_bt709_video_range_but_hdr_and_bt2020_stay_monochrome() {
     assert!(matches!(planes::color(1, 1, 3, Color::Unknown), Color::Bt709Full(_)));
     assert!(matches!(planes::color(1, 2, 3, Color::Unknown), Color::Bt709Limited(_)));
     // TASK-0261: complete BT.601/BT.709 keys with SDR or absent transfer show colour.
     assert!(matches!(planes::color(4, 2, 0, Color::Unknown), Color::Bt601Limited(_)));
     assert!(matches!(planes::color(2, 1, 3, Color::Unknown), Color::Bt601Full(_)));
     assert!(matches!(planes::color(1, 2, 0, Color::Unknown), Color::Bt709Limited(_)));
+    // Paul, 02.12.: absent matrix or range keys are the common SDR case.
+    assert!(matches!(planes::color(0, 2, 3, Color::Unknown), Color::Bt709Limited(_)));
+    assert!(matches!(planes::color(1, 0, 3, Color::Unknown), Color::Bt709Limited(_)));
+    assert!(matches!(planes::color(0, 0, 0, Color::Unknown), Color::Bt709Limited(_)));
+    assert!(matches!(planes::color(4, 0, 0, Color::Unknown), Color::Bt601Limited(_)));
     for args in [
-        (0, 2, 3),
         (6, 2, 3),
-        (1, 0, 3),
-        (0, 0, 0),
         (1, 2, 6),
         (1, 2, 7),
         (1, 2, 1),

@@ -371,7 +371,11 @@ fn decoded_frame_timing_survives_publication_and_cannot_refresh_stale_or_retired
         batch.epoch,
         frame(Instant::now(), 90),
     );
-    assert!(v.state().rows[0].frame.is_none());
+    // Loss freezes the last picture; the stale epoch cannot replace it.
+    assert!(std::sync::Arc::ptr_eq(
+        &original,
+        v.state().rows[0].frame.as_ref().unwrap()
+    ));
     let replacement = v.source(peer).unwrap();
     assert!(replacement.submit(
         revision,

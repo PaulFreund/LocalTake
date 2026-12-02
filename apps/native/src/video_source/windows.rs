@@ -18,6 +18,11 @@ use std::{
 #[path = "windows_dshow.rs"]
 mod dshow;
 
+/// Outside a take: no picture for this long ends the capture for a reopen.
+const STALL_AFTER_PICTURE: Duration = Duration::from_secs(4);
+/// A webcam needs up to about a second to its first picture; be generous.
+const STALL_BEFORE_PICTURE: Duration = Duration::from_secs(10);
+
 fn native<T>(step: &'static str, value: ::windows::core::Result<T>) -> Result<T> {
     value.map_err(|e| Error::Platform(step, e.code().0))
 }
@@ -367,11 +372,28 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
         let qpc = unsafe { MFGetSystemTime() };
         let clock = DeviceClock::new(control.plan.origin(), before, qpc, Instant::now())?;
         let mut timeline = None;
+        // Outside a take a capture that stops delivering (capture card signal
+        // blip, driver stall) ends with a timeout, so the room owner reopens
+        // it like "Kamera aus/an" (Paul, 02.12.: AMBOSS stayed without a
+        // picture until toggled). A take keeps its own strict gap rules.
+        let mut recording = false;
+        let mut last_picture: Option<Instant> = None;
+        let opened = Instant::now();
         while !control.stopped() {
+            if !recording {
+                let stalled = match last_picture {
+                    Some(at) => at.elapsed() > STALL_AFTER_PICTURE,
+                    None => opened.elapsed() > STALL_BEFORE_PICTURE,
+                };
+                if stalled {
+                    return Err(Error::Timeout);
+                }
+            }
             if timeline.is_none() {
                 if let Some(start) = control.take_capture() {
                     let mut next = match start {
                         super::CaptureStart::Recording(start) => {
+                            recording = true;
                             Timeline::new(&start, control.settings)?
                         }
                         super::CaptureStart::Live(start_us) => {
@@ -399,6 +421,7 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
                     let Some((time, bytes)) = value? else {
                         break;
                     };
+                    last_picture = Some(Instant::now());
                     if let Some(timeline) = timeline.as_mut() {
                         let now_us = u64::try_from(control.plan.origin().elapsed().as_micros())
                             .map_err(|_| Error::Timestamp)?;

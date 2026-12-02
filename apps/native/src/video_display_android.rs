@@ -27,6 +27,8 @@ pub(crate) struct Codec<S: Session> {
     format: Option<Format>,
     timing: timing::Pending,
     failed: bool,
+    /// The codec has produced at least one picture lease.
+    output: bool,
 }
 impl<S: Session> Codec<S> {
     fn with_session(session: S) -> Self {
@@ -35,6 +37,7 @@ impl<S: Session> Codec<S> {
             format: None,
             timing: Default::default(),
             failed: false,
+            output: false,
         }
     }
     fn drain(&mut self, display: bool) -> Result<Option<port::Frame>> {
@@ -52,11 +55,13 @@ impl<S: Session> Codec<S> {
                 Event::Idle => return Ok(latest),
                 Event::Progress => {}
                 Event::Picture(Some(mut frame)) => {
+                    self.output = true;
                     frame.timing =
                         Some(association.ok_or("Android-Ausgabe ohne angenommene Eingabe.")?);
                     latest = Some(frame);
                 }
                 Event::Picture(None) => {
+                    self.output = true;
                     if association.is_none() {
                         return Err("Android-Ausgabe ohne Verarbeitungszeit.");
                     }
@@ -67,10 +72,14 @@ impl<S: Session> Codec<S> {
     }
     fn poll_inner(&mut self, display: bool) -> Result<Option<port::Frame>> {
         let frame = self.drain(display)?;
+        // A freshly opened hardware decoder may need longer for its very
+        // first picture (Full HD, Paul's phone 02.12.); later outputs keep
+        // the 250 ms receive deadline.
+        let deadline = std::time::Duration::from_millis(if self.output { 250 } else { 1000 });
         if self
             .timing
             .oldest_received()
-            .is_some_and(|at| at.elapsed() > std::time::Duration::from_millis(250))
+            .is_some_and(|at| at.elapsed() > deadline)
         {
             return Err("Android-Dekoderausgabe blieb über die Empfangsfrist aus.");
         }
