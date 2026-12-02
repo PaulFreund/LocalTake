@@ -1274,6 +1274,19 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
   Gesamtgröße, auf Sender- und Hostseite) und nach der Bestätigung des Hosts
   ein grüner Haken „Gesichert“. Der Balken ist nur Anzeige; gesichert heißt
   weiterhin erst der bestätigte Zielbeleg.
+
+## Pauls Rückmeldung vom 02.12. (B48, m24)
+
+- **Schnelles Minimieren/Wiederherstellen ließ das Fenster wieder schwarz:**
+  Die 250-ms-Abfrage von B46/B47 sah ein kurzes Minimieren nie. Unter Windows
+  kommt das Wiederherstellen jetzt aus den Fensternachrichten selbst
+  (`WM_SIZE` minimiert → wiederhergestellt, Fenster-Subclass), danach zwei
+  vollständige Bilder. Echtfenster-Probe mit 80 ms minimiert: B47 81 % schwarz
+  in einer von drei Runden, korrigiert < 1 %.
+- **Lobby-Knöpfe ohne Beschriftung:** In der zweispaltigen Lobby (breites
+  Fenster) blieb für drei Knöpfe zu wenig Platz; sie zeigten nur Symbole.
+  „Einstellungen“ stand doppelt (auch im Kopf) und ist aus der Zeile entfernt;
+  „Geräte“ und „Bildschirm“ haben nun Platz für ihre Beschriftung.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

@@ -1298,11 +1298,12 @@ export component StudioWindow inherits Window {
                                     if root.lobby-mode == 1 && root.invite-text == "": Hint { text: "Einladungslink fehlt. Du bekommst ihn vom Host."; }
                                     if root.lobby-mode == 0 && root.new-room && root.server-text == "": Hint { text: "Server-Adresse fehlt."; }
                                     // Equal buttons across the column; never wider than the card.
+                                    // Settings live in the header (Paul 02.12.: in the two-column
+                                    // lobby three buttons left no room for their labels).
                                     HorizontalLayout {
                                         spacing: 8px;
                                         ActionButton { share-row: true; icon: @image-url("icons/plus.svg"); text: "Geräte"; description: "Weitere Geräte"; clicked => { root.open-setup(1); } }
                                         if root.screen-section: ActionButton { share-row: true; icon: @image-url("icons/monitor.svg"); text: "Bildschirm"; clicked => { root.open-setup(3); } }
-                                        ActionButton { share-row: true; icon: @image-url("icons/settings.svg"); text: "Einstellungen"; description: "Alle Einstellungen"; clicked => { root.open-setup(0); } }
                                     }
                                 }
                             }
