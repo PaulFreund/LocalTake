@@ -379,7 +379,10 @@ export component StudioWindow inherits Window {
     // step instead of asking again at once (TASK-0260, 27.11.).
     private property <bool> camera-asked;
     private property <bool> microphone-asked;
-    private property <bool> permissions-missing: (root.camera-permission-required && !root.camera-permission-granted) || (root.microphone-permission-required && !root.microphone-permission-granted) || (root.screen-permission-required && !root.screen-permission-granted);
+    private property <string> missing-permissions: ((root.camera-permission-required && !root.camera-permission-granted) ? "Kamera" : "")
+        + ((root.microphone-permission-required && !root.microphone-permission-granted) ? ((root.camera-permission-required && !root.camera-permission-granted) ? ", Mikrofon" : "Mikrofon") : "")
+        + ((root.screen-permission-required && !root.screen-permission-granted) ? (((root.camera-permission-required && !root.camera-permission-granted) || (root.microphone-permission-required && !root.microphone-permission-granted)) ? ", Bildschirmaufnahme" : "Bildschirmaufnahme") : "");
+    private property <bool> permissions-missing:(root.camera-permission-required && !root.camera-permission-granted) || (root.microphone-permission-required && !root.microphone-permission-granted) || (root.screen-permission-required && !root.screen-permission-granted);
     // One click asks every missing permission in turn; each next system
     // question follows when the previous one was answered.
     function continue-permissions() {
@@ -1195,7 +1198,9 @@ export component StudioWindow inherits Window {
                                     // Devices: choosing an entry is the explicit choice; nothing is preselected.
                                     if root.permissions-missing: HorizontalLayout {
                                         spacing: 8px;
-                                        Hint { text: root.screen-permission-required ? "Kamera, Mikrofon und Bildschirmfreigabe zuerst erlauben." : "Für Kamera und Mikrofon zuerst den Zugriff erlauben."; horizontal-stretch: 1; vertical-alignment: center; }
+                                        // Name only what is actually missing (Paul 02.12.: with camera
+                                        // and microphone allowed it still named both).
+                                        Hint { text: "Noch nicht erlaubt: " + root.missing-permissions + "."; horizontal-stretch: 1; vertical-alignment: center; }
                                         // Asks the system directly (camera first, then microphone);
                                         // settings only when no request is possible any more.
                                         ActionButton {
@@ -1286,6 +1291,10 @@ export component StudioWindow inherits Window {
                                         text: root.lobby-mode == 1 ? (root.no-devices ? "Ohne Geräte beitreten" : "Studio betreten") : root.new-room ? (root.no-devices ? "Raum ohne Geräte erstellen" : "Raum erstellen") : (root.no-devices ? "Raum ohne Geräte öffnen" : "Raum öffnen");
                                         enabled: !root.action-busy && !root.connected && (root.lobby-mode == 1 ? root.invite-text != "" : !root.new-room || root.server-text != "");
                                         clicked => {
+                                            // Paul 02.12.: right after a start the default devices
+                                            // were not chosen yet and the room opened without them.
+                                            // A deliberate "Keine Kamera" stays (auto-pick runs once).
+                                            root.auto-pick();
                                             if root.lobby-mode == 1 {
                                                 root.join-room(root.invite-text, name.text);
                                             } else if root.new-room {
