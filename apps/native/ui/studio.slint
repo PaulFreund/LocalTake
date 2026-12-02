@@ -11,7 +11,7 @@ export struct OriginalRow { recording-key: string, participant-key: string, labe
 export struct SessionRow { recording-key: string, label: string }
 export struct WebArchiveRow { recording-key: string, participant-key: string, room-key: string, take-key: string, catalog-key: string, label: string }
 export struct VideoPeerRow { key: string, name: string, connected: bool }
-export struct RemoteVideoRow { peer-key: string, label: string, note: string, has-frame: bool, image: image }
+export struct RemoteVideoRow { peer-key: string, label: string, note: string, has-frame: bool, image: image, detail: string }
 // One own source in "Deine Quellen": kind 0 camera, 1 microphone, 2 screen.
 export struct OwnSourceRow { title: string, kind: int, live: bool, has-frame: bool, image: image, note: string }
 // progress: 0..1 of the current recording's bytes, -1 without a byte count;
@@ -120,6 +120,7 @@ component Stage inherits Rectangle {
         note: row.note;
         has-frame: row.has-frame;
         source: row.image;
+        detail: row.detail;
         fill: root.fill;
         focused: root.fokus && i == root.focused;
         show-note: self.width >= 360px && row.note != "Letztes empfangenes Kamerabild" && row.note != "Letztes empfangenes Bildschirmbild";
@@ -138,6 +139,7 @@ component Stage inherits Rectangle {
         note: row.note;
         has-frame: row.has-frame;
         source: row.image;
+        detail: row.detail;
         focused: root.fokus && root.nv + i == root.focused;
         show-note: self.width >= 360px && row.note != "Letztes empfangenes Kamerabild" && row.note != "Letztes empfangenes Bildschirmbild";
         activated => {

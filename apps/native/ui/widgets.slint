@@ -421,6 +421,8 @@ export component Tile inherits Rectangle {
     in property <bool> focused;
     in property <bool> outlined;
     in property <bool> show-note;
+    // Diagnostics for assistive/automation readers only (e.g. measured delay).
+    in property <string> detail;
     in property <bool> interactive: true;
     // Fill crops to the tile (cameras only, view only); fit shows the whole picture.
     in property <bool> fill;
@@ -431,7 +433,7 @@ export component Tile inherits Rectangle {
     clip: true;
     accessible-role: button;
     accessible-label: root.label;
-    accessible-description: root.note;
+    accessible-description: root.detail != "" ? root.note + " · " + root.detail : root.note;
     accessible-action-default => { if root.interactive { root.activated(); } }
     if root.has-frame: Image {
         width: root.width;

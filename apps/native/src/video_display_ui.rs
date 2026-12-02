@@ -135,6 +135,25 @@ fn image(screen: bool, peer: Uuid, frame: Option<&Arc<Frame>>) -> slint::Image {
         image
     })
 }
+/// Measured delay of the shown picture, for automation readers: sender
+/// wall clock (RTCP) to now, and how much of it was spent locally (receive to
+/// now, of which the lip-sync hold). Paul 02.12.: native felt slower than the
+/// browser; this names where the time goes. Needs NTP-synced system clocks.
+fn delay(frame: &Frame) -> Option<slint::SharedString> {
+    let timing = frame.timing?;
+    let sender = timing.sender_time?.unix_micros()?;
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_micros(),
+    )
+    .ok()?;
+    let total = (now - sender) / 1000;
+    let local = timing.received.elapsed().as_millis();
+    let held = frame.presentation.map_or(0, |p| p.held.as_millis());
+    Some(format!("Verzögerung {total} ms, davon lokal {local} ms (Lippensynchron-Halt {held} ms)").into())
+}
 /// Physical size of the tile each source is shown in, as conversion bound.
 fn targets(app: &StudioWindow, peers: impl Iterator<Item = Uuid>, screen: bool) -> HashMap<Uuid, (u32, u32)> {
     let scale = app.window().scale_factor();
@@ -207,6 +226,7 @@ fn render_role(app: &StudioWindow, controls: &Controls, screen: bool) {
                         },
                         has_frame: frame.is_some(),
                         image: image(screen, row.peer, frame),
+                        detail: frame.and_then(|f| delay(f)).unwrap_or_default(),
                     }
                 })
                 .collect()

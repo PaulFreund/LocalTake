@@ -28,6 +28,15 @@ impl SenderTime {
     }
     /// Comparable only within the same actual link and SDES CNAME. Modular
     /// subtraction handles NTP era wrap; distant/corrupt clocks are not paired.
+    /// The sender's wall-clock time (RTCP NTP format) in Unix microseconds.
+    /// Only as precise as the two machines' system clocks: a diagnostic for
+    /// end-to-end delay, never a timeline or synchronization input.
+    pub fn unix_micros(self) -> Option<i64> {
+        const NTP_TO_UNIX: i64 = 2_208_988_800;
+        let seconds = (self.ntp >> 32) as i64 - NTP_TO_UNIX;
+        let fraction = ((self.ntp & 0xffff_ffff) * 1_000_000) >> 32;
+        (seconds > 0).then(|| seconds * 1_000_000 + fraction as i64)
+    }
     pub fn difference_us(self, other: Self) -> Option<i64> {
         if self.link != other.link || self.cname != other.cname {
             return None;

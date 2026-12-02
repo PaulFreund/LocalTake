@@ -3,6 +3,18 @@ fn ntp(seconds: u32, millis: u32) -> u64 {
     (u64::from(seconds) << 32).wrapping_add((u64::from(millis) << 32) / 1000)
 }
 #[test]
+fn sender_wall_clock_converts_from_ntp_to_unix_micros() {
+    let at = |seconds: u32, millis: u32| SenderTime {
+        link: Uuid::new_v4(),
+        cname: [1; 32],
+        ntp: ntp(seconds, millis),
+    };
+    // 2026-12-02T00:00:00Z is Unix 1_796_169_600 (+ 2_208_988_800 NTP offset).
+    let unix = at(1_796_169_600 + 2_208_988_800, 500).unix_micros().unwrap();
+    assert!((unix - 1_796_169_600_500_000).abs() <= 1);
+    assert!(at(1000, 0).unix_micros().is_none());
+}
+#[test]
 fn fractional_audio_positions_keep_nominal_time_through_rtp_and_ntp_wrap() {
     let sender = SenderTime {
         link: Uuid::new_v4(),
