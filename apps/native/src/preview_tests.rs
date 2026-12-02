@@ -176,6 +176,43 @@ fn display_sampling_keeps_spatial_chroma_pairs_and_aspect_after_transfer() {
 }
 
 #[test]
+fn near_size_filter_keeps_the_rounded_box_mean_for_strided_planes() {
+    let (w, h) = (8usize, 6usize);
+    let stride = 12;
+    let mut luma = vec![255; stride * h];
+    for row in 0..h {
+        for col in 0..w {
+            luma[row * stride + col] = (32 + 11 * row + 9 * col) as u8;
+        }
+    }
+    let chroma = vec![128; stride * h / 2];
+    let frame = thumbnail_within_planes(
+        (w as u32, h as u32),
+        Color::Unknown,
+        (&luma, stride),
+        (&chroma, stride),
+        (7, 5),
+    );
+    assert_eq!((frame.width, frame.height), (6, 5));
+    for (index, pixel) in frame.rgb.chunks_exact(3).enumerate() {
+        let (row, col) = (index / 6, index % 6);
+        let top = row * h / 5;
+        let bottom = (row + 1) * h / 5;
+        let left = col * w / 6;
+        let right = (col + 1) * w / 6;
+        let count = (bottom - top) * (right - left);
+        let mut sum = 0;
+        for row in top..bottom {
+            sum += luma[row * stride + left..row * stride + right]
+                .iter()
+                .map(|&y| usize::from(y))
+                .sum::<usize>();
+        }
+        assert_eq!(pixel, [((sum + count / 2) / count) as u8; 3]);
+    }
+}
+
+#[test]
 fn cropped_strided_preview_keeps_the_same_pixels_as_the_tight_visible_frame() {
     let s = settings(186, 110);
     let (w, h) = (s.width as usize, s.height as usize);

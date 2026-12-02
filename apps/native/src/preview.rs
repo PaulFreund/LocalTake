@@ -605,6 +605,7 @@ fn thumbnail_planes(
     };
     let upscaling = width > w || height > h;
     let rescaling = (width, height) != input.size;
+    let small_boxes = rescaling && !upscaling && width > w / 2 && height > h / 2;
     // Downscaling averages every source luma sample of the output pixel's area
     // (box filter), so any ratio stays smooth instead of aliasing.
     let columns: Vec<u32> = if rescaling && !upscaling {
@@ -612,7 +613,7 @@ fn thumbnail_planes(
     } else {
         Vec::new()
     };
-    let mut sums = vec![0_u32; if columns.is_empty() { 0 } else { w as usize }];
+    let mut sums = vec![0_u32; if columns.is_empty() || small_boxes { 0 } else { w as usize }];
     // Enlarging: two source taps per output pixel centre and the weight of the
     // second one in 1/256.
     let taps = |n: u32, source: u32| -> Vec<(u32, u32, i32)> {
@@ -673,17 +674,42 @@ fn thumbnail_planes(
             (lumas.as_slice(), y0)
         } else {
             let (sy, sy_end) = (y * h / height, (y + 1) * h / height);
-            sums.fill(0);
-            for row in input.luma_rows(sy, sy_end) {
-                for (sum, &value) in sums.iter_mut().zip(row) {
-                    *sum += u32::from(value);
+            if small_boxes {
+                // Near the source size, each box spans one or two samples per
+                // axis. Duplicating a single sample preserves the rounded
+                // mean and avoids a row-sum pass and per-pixel division.
+                let top = input.luma_row(sy);
+                if sy_end == sy + 1 {
+                    for (luma, cols) in lumas.iter_mut().zip(columns.windows(2)) {
+                        let left = cols[0] as usize;
+                        let right = cols[1] as usize - 1;
+                        *luma = ((u16::from(top[left]) + u16::from(top[right]) + 1) >> 1) as u8;
+                    }
+                } else {
+                    let bottom = input.luma_row(sy + 1);
+                    for (luma, cols) in lumas.iter_mut().zip(columns.windows(2)) {
+                        let left = cols[0] as usize;
+                        let right = cols[1] as usize - 1;
+                        let total = u16::from(top[left])
+                            + u16::from(top[right])
+                            + u16::from(bottom[left])
+                            + u16::from(bottom[right]);
+                        *luma = ((total + 2) >> 2) as u8;
+                    }
                 }
-            }
-            for (x, luma) in lumas.iter_mut().enumerate() {
-                let (sx, sx_end) = (columns[x], columns[x + 1]);
-                let count = (sx_end - sx) * (sy_end - sy);
-                let total: u32 = sums[sx as usize..sx_end as usize].iter().sum();
-                *luma = ((total + count / 2) / count) as u8;
+            } else {
+                sums.fill(0);
+                for row in input.luma_rows(sy, sy_end) {
+                    for (sum, &value) in sums.iter_mut().zip(row) {
+                        *sum += u32::from(value);
+                    }
+                }
+                for (x, luma) in lumas.iter_mut().enumerate() {
+                    let (sx, sx_end) = (columns[x], columns[x + 1]);
+                    let count = (sx_end - sx) * (sy_end - sy);
+                    let total: u32 = sums[sx as usize..sx_end as usize].iter().sum();
+                    *luma = ((total + count / 2) / count) as u8;
+                }
             }
             (lumas.as_slice(), sy)
         };
