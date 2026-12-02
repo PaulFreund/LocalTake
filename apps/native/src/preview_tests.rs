@@ -176,6 +176,43 @@ fn display_sampling_keeps_spatial_chroma_pairs_and_aspect_after_transfer() {
 }
 
 #[test]
+fn cropped_strided_preview_keeps_the_same_pixels_as_the_tight_visible_frame() {
+    let s = settings(186, 110);
+    let (w, h) = (s.width as usize, s.height as usize);
+    let ys = w + 62;
+    let uvs = w + 38;
+    let mut y = vec![255; ys * (h + 2)];
+    let mut uv = vec![0; uvs * (h / 2 + 1)];
+    let mut tight = Vec::new();
+    for (plane, stride, rows) in [(&mut y, ys, h), (&mut uv, uvs, h / 2)] {
+        for (row, line) in plane.chunks_exact_mut(stride).take(rows).enumerate() {
+            for (column, pixel) in line[..w].iter_mut().enumerate() {
+                *pixel = (23 * column + 17 * row) as u8;
+            }
+            tight.extend_from_slice(&line[..w]);
+        }
+    }
+
+    for color in [
+        Color::Bt709Limited(Transfer::Bt709),
+        Color::Bt601Full(Transfer::Srgb),
+        Color::Unknown,
+    ] {
+        for target in [(200, 200), (113, 90), (143, 50)] {
+            let packed = thumbnail_within(s, color, &tight, target).unwrap();
+            let borrowed =
+                thumbnail_within_planes((s.width, s.height), color, (&y, ys), (&uv, uvs), target);
+            assert_eq!(
+                (borrowed.width, borrowed.height),
+                (packed.width, packed.height)
+            );
+            assert_eq!(borrowed.monochrome, packed.monochrome);
+            assert_eq!(borrowed.rgb, packed.rgb);
+        }
+    }
+}
+
+#[test]
 fn local_preview_consent_is_separate_and_rejects_old_frames_errors_and_late_conversion() {
     let hub = Hub::new();
     assert!(hub.capture_revision().is_none());
