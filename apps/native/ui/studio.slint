@@ -170,7 +170,9 @@ component Stage inherits Rectangle {
         x: root.n == 0 ? (root.width - self.width) / 2 : mod(root.self-corner, 2) == 0 ? 10px : (root.fokus && root.landscape ? root.main-w : root.width) - self.width - 10px;
         y: root.n == 0 ? (root.height - self.height) / 2 : root.self-corner < 2 ? 10px : (root.fokus && !root.landscape ? root.main-h : root.height) - self.height - 10px;
         label: root.n == 0 ? "Du · eigene Vorschau" : "Du";
-        note: root.n == 0 ? root.self-note : "Keine Vorschau";
+        // Paul 02.12.: with others in the room the reason (camera error, no
+        // pictures) was hidden behind "Keine Vorschau".
+        note: root.self-note;
         has-frame: root.self-has-frame;
         source: root.self-image;
         outlined: root.n > 0;
