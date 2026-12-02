@@ -300,6 +300,31 @@ fn resize_averaged(input: Settings, output: Settings, bytes: &[u8]) -> Option<Ve
     }
     Some(out)
 }
+/// The live room needs Constrained Baseline (constraint_set1). Some Android
+/// encoders (Pixel 8, Paul 02.12.: "H.264-Konfiguration nicht unterstützt")
+/// mark plain Baseline even though MediaCodec encoders never use what
+/// Constrained Baseline excludes (FMO, ASO, redundant slices), so the flag
+/// states a fact of their stream. Only the live description is adjusted;
+/// originals keep the encoder's own SPS. Other platforms pass unchanged.
+fn live_description(description: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // avcC: version, profile, constraints, level, 0xff, 0xe1, SPS length,
+    // SPS (NAL header, profile, constraints, ...).
+    let applies = cfg!(any(target_os = "android", test))
+        && description.len() > 10
+        && description[0] == 1
+        && description[1] == 66
+        && description[5] == 0xe1
+        && description[9] == 66
+        && description[2] == description[10]
+        && description[2] & 0x40 == 0;
+    if !applies {
+        return std::borrow::Cow::Borrowed(description);
+    }
+    let mut owned = description.to_vec();
+    owned[2] |= 0x40;
+    owned[10] |= 0x40;
+    std::borrow::Cow::Owned(owned)
+}
 fn resize(input: Settings, output: Settings, bytes: &[u8]) -> Option<Vec<u8>> {
     if input.frame_bytes().ok()? != bytes.len() {
         return None;
@@ -807,10 +832,10 @@ fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_enc
                         });
                         let e = encoding.as_mut().unwrap();
                         e.encoder.prime()?;
-                        let description = e.encoder.description()?;
+                        let description = live_description(e.encoder.description()?);
                         e.source = mailbox
                             .camera
-                            .source_at_revision(frame.revision, description);
+                            .source_at_revision(frame.revision, &description);
                         let Some(source) = &e.source else {
                             if mailbox.camera.capture_revision() == Some(frame.revision)
                                 && !mailbox.camera.state().error.is_empty()
@@ -1111,3 +1136,22 @@ mod screen_tests;
 #[cfg(test)]
 #[path = "live_camera/tests.rs"]
 pub(crate) mod tests;
+#[cfg(test)]
+mod live_description_tests {
+    use super::live_description;
+    #[test]
+    fn plain_baseline_gains_constraint_set1_and_others_pass_unchanged() {
+        // avcC with SPS [0x67, 66, 0x00, 30, ...] and a PPS.
+        let plain = [1, 66, 0x00, 30, 0xff, 0xe1, 0, 4, 0x67, 66, 0x00, 30, 1, 0, 2, 0x68, 0xce];
+        let fixed = live_description(&plain);
+        assert_eq!(fixed[2], 0x40);
+        assert_eq!(fixed[10], 0x40);
+        assert_eq!(&fixed[..2], &plain[..2]);
+        assert_eq!(&fixed[3..10], &plain[3..10]);
+        assert_eq!(&fixed[11..], &plain[11..]);
+        let constrained = [1, 66, 0xc0, 30, 0xff, 0xe1, 0, 4, 0x67, 66, 0xc0, 30, 1, 0, 2, 0x68, 0xce];
+        assert!(matches!(live_description(&constrained), std::borrow::Cow::Borrowed(_)));
+        let high = [1, 100, 0x00, 40, 0xff, 0xe1, 0, 4, 0x67, 100, 0x00, 40, 1, 0, 2, 0x68, 0xce];
+        assert!(matches!(live_description(&high), std::borrow::Cow::Borrowed(_)));
+    }
+}
