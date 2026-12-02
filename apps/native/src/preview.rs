@@ -537,6 +537,27 @@ impl Nv12<'_> {
 #[derive(Clone, Copy)]
 struct Matrix([i32; 6]);
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "preview_neon.rs"]
+mod neon;
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn convert_bt709_row(
+    rgb: &mut [[u8; 3]],
+    luma: &[u8],
+    chroma: &[[u8; 2]],
+    chroma_columns: Option<&[usize]>,
+    matrix: Matrix,
+    table: &[u8; 4097],
+) {
+    convert_row(rgb, luma, chroma, chroma_columns, matrix, |code| {
+        table[((code + 2040) / 4080) as usize]
+    });
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use neon::convert_bt709_row;
+
 impl Matrix {
     fn chroma(self, [u, v]: [u8; 2]) -> [i32; 3] {
         let [_, rv, gu, gv, bu, _] = self.0;
@@ -578,6 +599,58 @@ fn convert_row(
                 matrix.pixel(y1, uv, transfer),
             ];
         }
+    }
+}
+
+struct BoxAverage {
+    divisor: u32,
+    reciprocal: u64,
+}
+
+impl BoxAverage {
+    fn new(divisor: u32) -> Self {
+        Self {
+            divisor,
+            reciprocal: (1_u64 << 32).div_ceil(u64::from(divisor)),
+        }
+    }
+
+    fn rounded(&self, sum: u32) -> u8 {
+        let numerator = sum + self.divisor / 2;
+        // The rounded-up reciprocal can overestimate the floor by one.
+        // Check the product to keep exactly the ordinary rounded average.
+        let estimate = ((u64::from(numerator) * self.reciprocal) >> 32) as u32;
+        (estimate - u32::from(estimate * self.divisor > numerator)) as u8
+    }
+}
+
+fn box_luma_row(sums: &[u32], columns: &[u32], rows: u32, luma: &mut [u8]) {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && sums.len() < 5 * luma.len() {
+        let base_width = sums.len() / luma.len();
+        // Edges from floor(x * w / width) produce two possible span widths.
+        // Precompute both divisors once for this group of input rows.
+        let averages = [
+            BoxAverage::new(rows * base_width as u32),
+            BoxAverage::new(rows * (base_width + 1) as u32),
+        ];
+        for (pixel, endpoints) in luma.iter_mut().zip(columns.windows(2)) {
+            let area = &sums[endpoints[0] as usize..endpoints[1] as usize];
+            let total = match area {
+                [a] => *a,
+                [a, b] => a + b,
+                [a, b, c] => a + b + c,
+                [a, b, c, d] => a + b + c + d,
+                _ => area.iter().sum(),
+            };
+            *pixel = averages[usize::from(area.len() != base_width)].rounded(total);
+        }
+        return;
+    }
+    for (x, pixel) in luma.iter_mut().enumerate() {
+        let (sx, sx_end) = (columns[x], columns[x + 1]);
+        let count = (sx_end - sx) * rows;
+        let total: u32 = sums[sx as usize..sx_end as usize].iter().sum();
+        *pixel = ((total + count / 2) / count) as u8;
     }
 }
 
@@ -655,6 +728,10 @@ fn thumbnail_planes(
             Some(t),
         ),
     };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let chroma_plan = (transfer == Some(Transfer::Bt709))
+        .then(|| neon::ChromaPlan::new(w, width, chroma_columns.as_deref()))
+        .flatten();
     let mut rgb = vec![0; width as usize * height as usize * 3];
     for (y, rgb_row) in (0..height).zip(rgb.as_chunks_mut::<3>().0.chunks_exact_mut(width as usize))
     {
@@ -679,22 +756,19 @@ fn thumbnail_planes(
                     *sum += u32::from(value);
                 }
             }
-            for (x, luma) in lumas.iter_mut().enumerate() {
-                let (sx, sx_end) = (columns[x], columns[x + 1]);
-                let count = (sx_end - sx) * (sy_end - sy);
-                let total: u32 = sums[sx as usize..sx_end as usize].iter().sum();
-                *luma = ((total + count / 2) / count) as u8;
-            }
+            box_luma_row(&sums, &columns, sy_end - sy, &mut lumas);
             (lumas.as_slice(), sy)
         };
         match (matrix, transfer) {
-            (Some(matrix), Some(Transfer::Bt709)) => convert_row(
+            (Some(matrix), Some(Transfer::Bt709)) => convert_bt709_row(
                 rgb_row,
                 luma,
                 input.chroma_row(sy),
                 chroma_columns.as_deref(),
                 matrix,
-                |code| display[((code + 2040) / 4080) as usize],
+                display,
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                chroma_plan.as_ref(),
             ),
             (Some(matrix), _) => convert_row(
                 rgb_row,

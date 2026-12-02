@@ -213,6 +213,24 @@ fn cropped_strided_preview_keeps_the_same_pixels_as_the_tight_visible_frame() {
 }
 
 #[test]
+fn box_filter_reciprocal_preserves_all_rounded_byte_boundaries() {
+    for divisor in [1, 2, 3, 4, 5, 6, 9, 127, 4096, 3840 * 2160] {
+        let average = BoxAverage::new(divisor);
+        for pixel in 0..=255 {
+            let boundary = (pixel * divisor).saturating_sub(divisor / 2);
+            for sum in [boundary.saturating_sub(1), boundary, boundary + 1] {
+                if sum <= 255 * divisor {
+                    assert_eq!(
+                        u32::from(average.rounded(sum)),
+                        (sum + divisor / 2) / divisor
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn local_preview_consent_is_separate_and_rejects_old_frames_errors_and_late_conversion() {
     let hub = Hub::new();
     assert!(hub.capture_revision().is_none());
