@@ -11,7 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RATE: u32 = 15;
+/// Live camera pictures per second. 15 made remote cameras visibly choppier
+/// than a browser participant's (Paul, 02.12.); cameras deliver 30.
+const RATE: u32 = 30;
+/// Shared screens stay at 15: a 4K BT.709 conversion alone takes ~74 ms.
+const SCREEN_RATE: u32 = 15;
+fn live_rate(screen: bool) -> u32 {
+    if screen { SCREEN_RATE } else { RATE }
+}
 const BITRATE: u32 = 750_000;
 /// Shared screens carry text: 720p live at least (Paul, 24.11.: 640x360 was
 /// unreadable), stepping up to the source, at most 4K (Paul, 25.11.).
@@ -78,7 +85,7 @@ fn steps(input: Settings, screen: bool) -> Result<Vec<Step>, video_encoder::Erro
         let output = Settings {
             width,
             height,
-            rate_num: RATE,
+            rate_num: live_rate(screen),
             rate_den: 1,
             bitrate,
         };
@@ -128,7 +135,7 @@ pub(crate) fn live_bitrate(target: Option<u64>, screen: bool, both: bool) -> u32
         output: Settings {
             width: row.0,
             height: row.1,
-            rate_num: RATE,
+            rate_num: live_rate(screen),
             rate_den: 1,
             bitrate: if screen { SCREEN_BITRATE } else { BITRATE },
         },
@@ -354,12 +361,14 @@ fn resize(input: Settings, output: Settings, bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 impl Mailbox {
-    fn failed(&self, revision: u64) {
+    fn failed(&self, revision: u64, error: &video_encoder::Error) {
         // Retire publication before a potentially slow native codec Drop.
         // A late failure must not clear a newer user revision or its queue.
         // Keep a cause the core already reported (e.g. a refused H.264
-        // configuration, 27.11.); the generic text alone hid it.
-        let cause = self.camera.state().error;
+        // configuration, 27.11.); otherwise name the encoder's own error
+        // (Pixel 8, 02.12.: the generic text alone left no cause).
+        let reported = self.camera.state().error;
+        let cause = if reported.is_empty() { error.to_string() } else { reported };
         self.camera.failed(
             revision,
             &format!(
@@ -505,16 +514,20 @@ impl Input {
                 q.held = None;
                 q.reset = true;
             }
-            if at_us < q.next_us {
+            // A camera at the live rate jitters around its slot; a quarter
+            // interval of tolerance keeps every picture instead of dropping
+            // the early ones (which halved 30 fps). An early picture takes
+            // its slot, so the cadence stays on the grid.
+            let rate = u128::from(live_rate(self.mailbox.screen_origin.is_some()));
+            let interval = (1_000_000 / rate) as u64;
+            if at_us.saturating_add(interval / 4) < q.next_us {
                 return;
             }
-            let elapsed = at_us.saturating_sub(q.anchor);
-            let mut next = (u128::from(elapsed) * u128::from(RATE) / 1_000_000) + 1;
-            let at = |n: u128| {
-                q.anchor
-                    .saturating_add((n * 1_000_000 / u128::from(RATE)) as u64)
-            };
-            if at(next) <= at_us {
+            let slot = at_us.max(q.next_us);
+            let elapsed = slot.saturating_sub(q.anchor);
+            let mut next = (u128::from(elapsed) * rate / 1_000_000) + 1;
+            let at = |n: u128| q.anchor.saturating_add((n * 1_000_000 / rate) as u64);
+            if at(next) <= slot {
                 next += 1;
             }
             q.next_us = at(next);
@@ -765,211 +778,232 @@ fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_enc
         rate_at_us: u64,
         /// Size this encoder (and its SPS) was created for.
         output: Settings,
+        /// End of the encoder's own seamless timeline (see below).
+        end_us: Option<u64>,
+        /// (encoder time, capture time) of pictures awaiting their packet.
+        times: std::collections::VecDeque<(u64, u64)>,
     }
     let screen = mailbox.screen_origin.is_some();
     let size = |s: &Settings| (s.width, s.height);
     let stepped = mailbox.steps.len() > 1;
     let mut up_checks = 0u32;
     let mut encoding: Option<Encoding> = None;
-    let mut pending: Option<Frame> = None;
+    // (revision, time) of the last encoded picture. A picture is encoded as
+    // soon as it arrives; waiting for the following picture to learn its exact
+    // duration held every live picture back one interval (67 ms at 15 fps,
+    // 02.12.). Encoders require a seamless timeline (each picture starts where
+    // the previous one ended), so each picture gets the interval before it as
+    // its duration on the encoder's own timeline, and its packet is mapped
+    // back to the capture time (live H.264 has no reordering).
+    let nominal = 1_000_000 / u64::from(live_rate(screen));
+    let mut last: Option<(u64, u64)> = None;
     while let Some(event) = mailbox.next() {
         let Some(frame) = event else {
-            pending = None;
+            last = None;
             encoding = None;
             continue;
         };
         if mailbox.camera.capture_revision() != Some(frame.revision) {
-            pending = None;
+            last = None;
             encoding = None;
             continue;
         }
-        if pending
-            .as_ref()
-            .is_some_and(|p| p.revision != frame.revision)
-        {
-            pending = None;
+        if last.is_some_and(|(revision, _)| revision != frame.revision) {
+            last = None;
             encoding = None;
         }
-        if let Some(previous) = pending.take() {
-            let duration = frame
-                .at_us
-                .checked_sub(previous.at_us)
-                .filter(|n| *n > 0 && *n <= 1_000_000);
-            if let Some(duration) = duration {
-                // A camera step changes the picture size: a new encoder with
-                // its own SPS and keyframe replaces the old publication.
-                if encoding
-                    .as_ref()
-                    .is_some_and(|e| size(&e.output) != size(&previous.output))
-                {
+        // Not a picture after its predecessor (clock step back, or a gap
+        // over a second): restart on a fresh encoder at the nominal duration.
+        let duration = match last {
+            None => nominal,
+            Some((_, at)) => match frame.at_us.checked_sub(at) {
+                Some(n) if n > 0 && n <= 1_000_000 => n,
+                _ => {
                     encoding = None;
+                    nominal
                 }
-                // Keep the codec outside this fallible operation so its actual
-                // destruction follows publication retirement on every failure.
-                let result = (|| -> Result<(), video_encoder::Error> {
-                    if encoding.is_none() {
-                        let active = Active::new(screen);
-                        let step = mailbox.steps[mailbox.step_of(&previous.output)];
-                        let bitrate = step_bitrate(
-                            mailbox.camera.link_target_bps(),
-                            screen,
-                            active.other(),
-                            &step,
-                        );
-                        let settings = Settings {
-                            bitrate,
-                            ..previous.output
-                        };
-                        encoding = Some(Encoding {
-                            encoder: factory.create(settings, screen)?,
-                            source: None,
-                            revision: frame.revision,
-                            next_key_us: previous.at_us.saturating_add(2_000_000),
-                            active,
-                            bitrate,
-                            rate_at_us: previous.at_us,
-                            output: previous.output,
-                        });
-                        let e = encoding.as_mut().unwrap();
-                        e.encoder.prime()?;
-                        let description = live_description(e.encoder.description()?);
-                        e.source = mailbox
-                            .camera
-                            .source_at_revision(frame.revision, &description);
-                        let Some(source) = &e.source else {
-                            if mailbox.camera.capture_revision() == Some(frame.revision)
-                                && !mailbox.camera.state().error.is_empty()
-                            {
-                                return Err(video_encoder::Error::Bitstream);
-                            }
-                            encoding = None;
-                            return Ok(());
-                        };
-                        let mut q = mailbox.queue.lock().unwrap();
-                        if q.closed {
-                            source.stopper().close();
-                            return Ok(());
-                        }
-                        q.stop = Some(source.stopper());
-                    }
-                    let e = encoding.as_mut().unwrap();
-                    let Encoding {
-                        encoder,
-                        source,
-                        revision,
-                        next_key_us,
-                        active,
-                        bitrate,
-                        rate_at_us,
-                        output,
-                    } = e;
-                    // Follow the link estimate once per second; ignore
-                    // changes below 8 % so the rate does not flutter. A
-                    // refused change keeps the previous rate (not a failure).
-                    if previous.at_us >= rate_at_us.saturating_add(1_000_000) {
-                        *rate_at_us = previous.at_us;
-                        let target = mailbox.camera.link_target_bps();
-                        let both = active.other();
-                        // Size step: up one step after steady headroom, down
-                        // at once to the highest step the link still carries.
-                        if stepped {
-                            use std::sync::atomic::Ordering::{Acquire, Release};
-                            let steps = &mailbox.steps;
-                            let level = mailbox.level.load(Acquire).min(steps.len() - 1);
-                            match live_share(target, screen, both) {
-                                Some(s) if level + 1 < steps.len() && s >= steps[level + 1].up => {
-                                    up_checks += 1;
-                                    if up_checks >= UP_CHECKS {
-                                        mailbox.level.store(level + 1, Release);
-                                        up_checks = 0;
-                                    }
-                                }
-                                Some(s) if level > 0 && s < steps[level].down => {
-                                    let fits = (1..level).rev().find(|&i| s >= steps[i].down);
-                                    mailbox.level.store(fits.unwrap_or(0), Release);
-                                    up_checks = 0;
-                                }
-                                None if level > 0 => mailbox.level.store(0, Release),
-                                _ => up_checks = 0,
-                            }
-                        }
-                        let step = mailbox.steps[mailbox.step_of(output)];
-                        let want = step_bitrate(target, screen, both, &step);
-                        if want.abs_diff(*bitrate) > *bitrate / 12
-                            && encoder.set_bitrate(want).is_ok()
-                        {
-                            *bitrate = want;
-                        }
-                    }
-                    let revision = *revision;
-                    let source = source.as_mut().unwrap();
-                    if mailbox.screen_origin.is_some() && previous.at_us >= *next_key_us {
-                        encoder.request_keyframe()?;
-                        *next_key_us = previous.at_us.saturating_add(2_000_000);
-                    }
-                    // Only Windows' source-derived BT.709 Screen tap is converted.
-                    // The encoder advertises sRGB for these new live pixels; camera
-                    // inputs and durable originals retain their own color contract.
-                    #[cfg(windows)]
-                    let converted = mailbox
-                        .screen_origin
-                        .map(|_| screen_color::from_bt709(previous.output, &previous.bytes))
-                        .transpose()?;
-                    #[cfg(windows)]
-                    let bytes = converted.as_deref().unwrap_or(&previous.bytes);
-                    // Kept out of the synthetic codec timing tests; the tap
-                    // itself is covered by own_screen's own test.
-                    #[cfg(all(windows, not(test)))]
-                    if converted.is_some() {
-                        own_screen::offer(previous.output.width, previous.output.height, bytes);
-                    }
-                    #[cfg(not(windows))]
-                    let bytes = &previous.bytes;
-                    encoder.push(
-                        bytes,
-                        Time {
-                            timestamp_us: previous.at_us,
-                            duration_us: duration as u32,
-                        },
-                        &mut |packet| {
-                            source.frame_at_revision(
-                                revision,
-                                packet.timestamp_us,
-                                packet.key,
-                                &packet.bytes,
-                            );
-                            #[cfg(test)]
-                            {
-                                let mut proof = mailbox.packets.lock().unwrap();
-                                if proof.len() < 128 {
-                                    proof.push((
-                                        packet.timestamp_us,
-                                        packet.key,
-                                        packet.bytes.len(),
-                                    ));
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    if mailbox.camera.capture_revision() == Some(revision)
+            },
+        };
+        // A camera step changes the picture size: a new encoder with
+        // its own SPS and keyframe replaces the old publication.
+        if encoding
+            .as_ref()
+            .is_some_and(|e| size(&e.output) != size(&frame.output))
+        {
+            encoding = None;
+        }
+        // Keep the codec outside this fallible operation so its actual
+        // destruction follows publication retirement on every failure.
+        let result = (|| -> Result<(), video_encoder::Error> {
+            if encoding.is_none() {
+                let active = Active::new(screen);
+                let step = mailbox.steps[mailbox.step_of(&frame.output)];
+                let bitrate = step_bitrate(
+                    mailbox.camera.link_target_bps(),
+                    screen,
+                    active.other(),
+                    &step,
+                );
+                let settings = Settings {
+                    bitrate,
+                    ..frame.output
+                };
+                encoding = Some(Encoding {
+                    encoder: factory.create(settings, screen)?,
+                    source: None,
+                    revision: frame.revision,
+                    next_key_us: frame.at_us.saturating_add(2_000_000),
+                    active,
+                    bitrate,
+                    rate_at_us: frame.at_us,
+                    output: frame.output,
+                    end_us: None,
+                    times: std::collections::VecDeque::new(),
+                });
+                let e = encoding.as_mut().unwrap();
+                e.encoder.prime()?;
+                let description = live_description(e.encoder.description()?);
+                e.source = mailbox
+                    .camera
+                    .source_at_revision(frame.revision, &description);
+                let Some(source) = &e.source else {
+                    if mailbox.camera.capture_revision() == Some(frame.revision)
                         && !mailbox.camera.state().error.is_empty()
                     {
                         return Err(video_encoder::Error::Bitstream);
                     }
-                    Ok(())
-                })();
-                if result.is_err() {
-                    mailbox.failed(frame.revision);
-                    pending = None;
                     encoding = None;
-                    continue;
+                    return Ok(());
+                };
+                let mut q = mailbox.queue.lock().unwrap();
+                if q.closed {
+                    source.stopper().close();
+                    return Ok(());
                 }
-            } else {
-                encoding = None;
+                q.stop = Some(source.stopper());
             }
+            let e = encoding.as_mut().unwrap();
+            let Encoding {
+                encoder,
+                source,
+                revision,
+                next_key_us,
+                active,
+                bitrate,
+                rate_at_us,
+                output,
+                end_us,
+                times,
+            } = e;
+            // Follow the link estimate once per second; ignore
+            // changes below 8 % so the rate does not flutter. A
+            // refused change keeps the frame rate (not a failure).
+            if frame.at_us >= rate_at_us.saturating_add(1_000_000) {
+                *rate_at_us = frame.at_us;
+                let target = mailbox.camera.link_target_bps();
+                let both = active.other();
+                // Size step: up one step after steady headroom, down
+                // at once to the highest step the link still carries.
+                if stepped {
+                    use std::sync::atomic::Ordering::{Acquire, Release};
+                    let steps = &mailbox.steps;
+                    let level = mailbox.level.load(Acquire).min(steps.len() - 1);
+                    match live_share(target, screen, both) {
+                        Some(s) if level + 1 < steps.len() && s >= steps[level + 1].up => {
+                            up_checks += 1;
+                            if up_checks >= UP_CHECKS {
+                                mailbox.level.store(level + 1, Release);
+                                up_checks = 0;
+                            }
+                        }
+                        Some(s) if level > 0 && s < steps[level].down => {
+                            let fits = (1..level).rev().find(|&i| s >= steps[i].down);
+                            mailbox.level.store(fits.unwrap_or(0), Release);
+                            up_checks = 0;
+                        }
+                        None if level > 0 => mailbox.level.store(0, Release),
+                        _ => up_checks = 0,
+                    }
+                }
+                let step = mailbox.steps[mailbox.step_of(output)];
+                let want = step_bitrate(target, screen, both, &step);
+                if want.abs_diff(*bitrate) > *bitrate / 12 && encoder.set_bitrate(want).is_ok() {
+                    *bitrate = want;
+                }
+            }
+            let revision = *revision;
+            let source = source.as_mut().unwrap();
+            if mailbox.screen_origin.is_some() && frame.at_us >= *next_key_us {
+                encoder.request_keyframe()?;
+                *next_key_us = frame.at_us.saturating_add(2_000_000);
+            }
+            // Only Windows' source-derived BT.709 Screen tap is converted.
+            // The encoder advertises sRGB for these new live pixels; camera
+            // inputs and durable originals retain their own color contract.
+            #[cfg(windows)]
+            let converted = mailbox
+                .screen_origin
+                .map(|_| screen_color::from_bt709(frame.output, &frame.bytes))
+                .transpose()?;
+            #[cfg(windows)]
+            let bytes = converted.as_deref().unwrap_or(&frame.bytes);
+            // Kept out of the synthetic codec timing tests; the tap
+            // itself is covered by own_screen's own test.
+            #[cfg(all(windows, not(test)))]
+            if converted.is_some() {
+                own_screen::offer(frame.output.width, frame.output.height, bytes);
+            }
+            #[cfg(not(windows))]
+            let bytes = &frame.bytes;
+            let at = end_us.unwrap_or(frame.at_us);
+            *end_us = Some(at + duration);
+            if times.len() >= 64 {
+                times.pop_front();
+            }
+            times.push_back((at, frame.at_us));
+            encoder.push(
+                bytes,
+                Time {
+                    timestamp_us: at,
+                    duration_us: duration as u32,
+                },
+                &mut |packet| {
+                    // Packets leave in input order; skip pictures the encoder
+                    // dropped and publish this one at its capture time.
+                    let captured = loop {
+                        match times.pop_front() {
+                            Some((encoded, captured)) if encoded == packet.timestamp_us => {
+                                break captured;
+                            }
+                            Some((encoded, _)) if encoded < packet.timestamp_us => {}
+                            _ => return Err(video_encoder::Error::Timing),
+                        }
+                    };
+                    source.frame_at_revision(revision, captured, packet.key, &packet.bytes);
+                    #[cfg(test)]
+                    {
+                        let mut proof = mailbox.packets.lock().unwrap();
+                        if proof.len() < 128 {
+                            proof.push((captured, packet.key, packet.bytes.len()));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if mailbox.camera.capture_revision() == Some(revision)
+                && !mailbox.camera.state().error.is_empty()
+            {
+                return Err(video_encoder::Error::Bitstream);
+            }
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            mailbox.failed(frame.revision, error);
+            last = None;
+            encoding = None;
+            continue;
         }
-        pending = Some(frame);
+        last = Some((frame.revision, frame.at_us));
     }
     // Live has no durable tail. Drop releases the actual codec on this owning
     // thread; close retired its source before waiting for actual destruction.

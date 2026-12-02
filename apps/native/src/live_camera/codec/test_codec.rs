@@ -87,7 +87,7 @@ impl Test {
         // the real-encoder test; B33's 1080p once passed here but failed
         // there). Rates follow the link within the bands of the size steps.
         assert!(
-            settings.rate_num == 15
+            settings.rate_num == if screen { 15 } else { 30 }
                 && settings.rate_den == 1
                 && if screen {
                     settings.width <= 3840
@@ -128,6 +128,7 @@ impl Test {
             ])?
             .description()
             .to_vec(),
+            end: None,
             _local: Rc::new(Cell::new(0)),
         })
     }
@@ -139,6 +140,8 @@ pub(crate) struct Encoder {
     first: bool,
     key: bool,
     description: Vec<u8>,
+    /// Like the real encoders: each picture starts where the previous ended.
+    end: Option<u64>,
     _local: Rc<Cell<u8>>,
 }
 impl Encoder {
@@ -191,6 +194,10 @@ impl Encoder {
     ) -> Result<()> {
         self.check();
         assert_eq!(bytes.len(), self.bytes);
+        if time.duration_us == 0 || self.end.is_some_and(|end| end != time.timestamp_us) {
+            return Err(video_encoder::Error::Timing);
+        }
+        self.end = Some(time.timestamp_us + u64::from(time.duration_us));
         let mut s = self.test.0.0.lock().unwrap();
         s.proof.pushes += 1;
         let fail_once = std::mem::take(&mut s.next_push_failure);

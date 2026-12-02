@@ -254,9 +254,8 @@ fn a_blocked_old_encode_cannot_publish_or_rearm_after_fast_live_pause_resume() {
     let _release = Release(codec.clone());
     let bytes = vec![128; source.frame_bytes().unwrap()];
     let old = screen.capture_revision().unwrap();
+    // The first picture is encoded at once (no wait for its successor).
     input.frame_at_revision(source, 1, &bytes, Some(old));
-    std::thread::sleep(Duration::from_millis(75));
-    input.frame_at_revision(source, 2, &bytes, Some(old));
     codec.wait(|p| p.pushes >= 1);
     screen.set_enabled(false);
     screen.set_enabled(true);
@@ -284,4 +283,39 @@ fn a_blocked_old_encode_cannot_publish_or_rearm_after_fast_live_pause_resume() {
     assert!(screen.state().active);
     close(worker);
     assert_eq!(codec.snapshot().created, codec.snapshot().drops);
+}
+#[test]
+fn live_pictures_encode_at_once_on_a_seamless_timeline_and_publish_at_capture_time() {
+    let screen = Screen::default();
+    screen.set_enabled(true);
+    let source = settings(320, 180);
+    let origin = Instant::now();
+    let codec = Test::default();
+    let (worker, input) =
+        Worker::spawn_screen_test(screen.clone(), source, origin, codec.clone()).unwrap();
+    let _release = Release(codec.clone());
+    let bytes = vec![128; source.frame_bytes().unwrap()];
+    let revision = screen.capture_revision().unwrap();
+    // Uneven intervals: the test codec refuses any gap or overlap in its
+    // timeline, like the real encoders.
+    for (n, pause) in [90u64, 70, 130, 80, 0].into_iter().enumerate() {
+        input.frame_at_revision(source, n as u64, &bytes, Some(revision));
+        // Encoded before the next picture exists.
+        codec.wait(|p| p.frames.len() > n);
+        std::thread::sleep(Duration::from_millis(pause));
+    }
+    let encoded: Vec<u64> = codec.snapshot().frames.iter().map(|f| f.0).collect();
+    let published: Vec<u64> = worker.packet_proof().iter().map(|p| p.0).collect();
+    assert_eq!(encoded.len(), 5);
+    assert_eq!(published.len(), 5);
+    assert_eq!(encoded[0], published[0]);
+    assert!(published.windows(2).all(|w| w[1] > w[0]));
+    // Capture intervals follow the real pauses (encoder timestamps lag them
+    // by one interval estimate instead).
+    let gaps: Vec<u64> = published.windows(2).map(|w| w[1] - w[0]).collect();
+    for (gap, pause) in gaps.iter().zip([90u64, 70, 130, 80]) {
+        assert!(*gap >= pause * 1000, "{gaps:?}");
+    }
+    assert!(screen.state().active);
+    close(worker);
 }

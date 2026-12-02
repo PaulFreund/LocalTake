@@ -149,7 +149,7 @@ fn profile_and_nv12_subsampling_bound_pixels_preserve_uv_pairs_and_leave_origina
     let output = profile(input).unwrap();
     assert_eq!(
         (output.width, output.height, output.rate_num, output.bitrate),
-        (640, 360, 15, 750_000)
+        (640, 360, 30, 750_000)
     );
     let mut bytes = vec![0; input.frame_bytes().unwrap()];
     for y in 0..720 {
@@ -194,7 +194,7 @@ fn profile_and_nv12_subsampling_bound_pixels_preserve_uv_pairs_and_leave_origina
     assert!(profile(settings(31, 32)).is_err());
 }
 #[test]
-fn fifteen_fps_latest_only_and_pause_busy_close_never_queue_original_sized_images() {
+fn thirty_fps_latest_only_and_pause_busy_close_never_queue_original_sized_images() {
     let camera = Camera::default();
     camera.set_enabled(true);
     let settings = settings(1280, 720);
@@ -202,8 +202,9 @@ fn fifteen_fps_latest_only_and_pause_busy_close_never_queue_original_sized_image
     let m = mailbox(settings, camera.clone());
     let input = Input { mailbox: m.clone() };
     let mut admitted = vec![];
-    for index in 0..30u64 {
-        input.frame(settings, index * 1_000_000 / 30, &bytes);
+    // A 60 fps source is thinned to 30 on the grid.
+    for index in 0..60u64 {
+        input.frame(settings, index * 1_000_000 / 60, &bytes);
         let q = m.queue.lock().unwrap();
         let frame = q.latest.as_ref().unwrap();
         assert_eq!(frame.bytes.len(), 345600);
@@ -211,9 +212,9 @@ fn fifteen_fps_latest_only_and_pause_busy_close_never_queue_original_sized_image
             admitted.push(frame.at_us);
         }
     }
-    assert_eq!(admitted.len(), 15);
+    assert_eq!(admitted.len(), 30);
     assert_eq!(admitted[0], 0);
-    assert_eq!(*admitted.last().unwrap(), 933333);
+    assert_eq!(*admitted.last().unwrap(), 966666);
     {
         let _busy = m.queue.lock().unwrap();
         input.frame(settings, 1_000_000, &bytes);
@@ -271,4 +272,27 @@ async fn cancelled_close_retires_publication_before_a_held_real_thread_join() {
     assert!(inactive);
     assert!(unjoined);
     assert_eq!(*worker.joined.0.lock().unwrap(), Some(true));
+}
+#[test]
+fn a_jittery_thirty_fps_camera_keeps_every_picture_on_the_grid() {
+    let camera = Camera::default();
+    camera.set_enabled(true);
+    let settings = settings(320, 180);
+    let bytes = vec![128; settings.frame_bytes().unwrap()];
+    let m = mailbox(settings, camera.clone());
+    let input = Input { mailbox: m.clone() };
+    let mut admitted = 0;
+    let mut last = None;
+    for index in 0..90u64 {
+        // Up to 5 ms early or late around each 33.3 ms slot.
+        let jitter = [0i64, -5_000, 4_000, -3_000, 5_000][index as usize % 5];
+        let at = (index * 1_000_000 / 30) as i64 + 10_000 + jitter;
+        input.frame(settings, at as u64, &bytes);
+        let at_us = m.queue.lock().unwrap().latest.as_ref().map(|f| f.at_us);
+        if at_us != last {
+            admitted += 1;
+            last = at_us;
+        }
+    }
+    assert_eq!(admitted, 90);
 }
