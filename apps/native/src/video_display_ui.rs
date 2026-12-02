@@ -295,23 +295,27 @@ const CAMERA: u8 = 1;
 const SCREEN: u8 = 2;
 const PREVIEW: u8 = 4;
 
-/// Bound the window to 30 picture updates/s under sustained load. An idle
-/// slot lends up to half an interval to the next picture. This lets two nearby
-/// updates through with less delay and charges the early update to the next
-/// slot, without accumulating a burst of redraws after a pause.
+/// Keep a common 30 Hz phase while pictures are arriving. A late timer wake
+/// does not move the next slot, so a 15 fps source remains on every other slot
+/// even with other sources active. After a quiet interval, publish immediately
+/// and start a fresh phase.
 #[derive(Default)]
 struct Cadence(Option<Instant>);
 
 impl Cadence {
-    const PERIOD: Duration = Duration::from_micros(33_333);
-    const EARLY: Duration = Duration::from_micros(16_666);
+    const PERIOD: Duration = Duration::from_nanos(33_333_333);
+    const TIMER_SLOP: Duration = Duration::from_millis(8);
 
     fn ready_at(&self, now: Instant) -> Instant {
-        self.0.map_or(now, |at| at - Self::EARLY)
+        self.0.unwrap_or(now)
     }
 
     fn sent(&mut self, now: Instant) {
-        self.0 = Some(self.0.map_or(now, |at| at.max(now)) + Self::PERIOD);
+        let slot = self
+            .0
+            .filter(|&at| now.saturating_duration_since(at) <= Self::TIMER_SLOP)
+            .unwrap_or(now);
+        self.0 = Some(slot + Self::PERIOD);
     }
 }
 
@@ -374,19 +378,21 @@ pub(crate) async fn forward(
 
 #[cfg(test)]
 #[test]
-fn early_picture_uses_the_next_slots_budget_and_idle_has_no_burst() {
+fn late_wakes_keep_the_phase_and_a_missed_slot_restarts_without_a_burst() {
     let start = Instant::now();
     let mut cadence = Cadence::default();
     assert_eq!(cadence.ready_at(start), start);
     cadence.sent(start);
-    let early = cadence.ready_at(start);
-    assert_eq!(early - start, Cadence::PERIOD - Cadence::EARLY);
-    cadence.sent(early);
-    let next = cadence.ready_at(early);
-    assert_eq!(next - early, Cadence::PERIOD);
+    let first = cadence.ready_at(start);
+    assert_eq!(first - start, Cadence::PERIOD);
+    cadence.sent(first + Duration::from_millis(6));
+    let second = cadence.ready_at(first);
+    assert_eq!(second - first, Cadence::PERIOD);
+    cadence.sent(second + Duration::from_millis(2));
+    assert_eq!(cadence.ready_at(second) - second, Cadence::PERIOD);
 
     let later = start + Duration::from_secs(5);
     assert!(cadence.ready_at(later) <= later);
     cadence.sent(later);
-    assert_eq!(cadence.ready_at(later) - later, Cadence::PERIOD - Cadence::EARLY);
+    assert_eq!(cadence.ready_at(later) - later, Cadence::PERIOD);
 }
