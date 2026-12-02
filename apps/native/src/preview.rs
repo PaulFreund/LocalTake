@@ -424,6 +424,24 @@ pub(crate) fn thumbnail(
     )
 }
 
+/// Remote display picture, bounded by the size of the tile that shows it.
+pub(crate) fn thumbnail_within(
+    settings: Settings,
+    color: Color,
+    bytes: &[u8],
+    (max_w, max_h): (u32, u32),
+) -> Option<Frame> {
+    thumbnail_with_transfer(
+        settings,
+        color,
+        0,
+        bytes,
+        display_transfer(),
+        (max_w.min(PREVIEW_WIDTH), max_h.min(PREVIEW_HEIGHT)),
+        false,
+    )
+}
+
 #[cfg(feature = "android-camera2-source-probe")]
 pub(crate) fn probe_thumbnail(
     settings: Settings,

@@ -152,6 +152,55 @@ async fn three_decoders_pause_recover_and_close_before_binding_release() {
     p.close().await.unwrap();
     assert!(controls.state().is_none());
 }
+#[test]
+fn parameter_sets_take_sps_and_pps_with_three_and_four_byte_start_codes() {
+    let unit = [
+        0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9,
+    ];
+    assert_eq!(
+        parameter_sets(&unit),
+        [0, 0, 0, 3, 0x67, 1, 2, 0, 0, 0, 2, 0x68, 3]
+    );
+    assert!(parameter_sets(&[0, 0, 0, 1, 0x65, 9]).is_empty());
+}
+#[tokio::test]
+async fn keyframes_with_unchanged_parameters_keep_the_decoder() {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    let (o, c) = (opened.clone(), count.clone());
+    let audio = crate::playback::factory_with(Default::default(), Arc::new(|_| panic!("muted")));
+    let mut p = attach_with(
+        audio,
+        Default::default(),
+        Arc::new(move || {
+            o.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Synthetic(c.clone())))
+        }),
+    )();
+    let source = p.video.source(Uuid::new_v4()).unwrap();
+    let key = |sps: u8, at: u32| port::Unit {
+        timestamp: at,
+        sender_time: None,
+        key: true,
+        received: Instant::now(),
+        bytes: vec![0, 0, 0, 1, 0x67, sps, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 2],
+    };
+    for (i, sps) in [7u8, 7, 7, 8].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !source.submit(0, key(sps, i as u32 * 3000)) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            while count.load(Ordering::SeqCst) < i + 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    p.close().await.unwrap();
+    // Three keyframes with the same SPS/PPS share one decoder; a changed SPS opens one more.
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+}
 #[tokio::test]
 async fn stale_decode_after_pause_is_rejected_and_close_waits_for_actual_drop() {
     struct Held {

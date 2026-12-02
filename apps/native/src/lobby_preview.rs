@@ -21,6 +21,9 @@ use tokio::sync::{mpsc, watch};
 /// Platforms whose camera/microphone sources may be opened without a room.
 /// Android and iOS keep their lifecycle-bound permission flows unchanged.
 const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+/// Level meter cadence in the lobby; outside it only the reopen check runs.
+const METER_TICK: Duration = Duration::from_millis(50);
+const IDLE_TICK: Duration = Duration::from_millis(250);
 
 struct Desired {
     generation: u64,
@@ -138,7 +141,7 @@ impl Lobby {
             let (weak_lobby, weak_app) = (Rc::downgrade(&lobby), app.as_weak());
             lobby
                 .timer
-                .start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                .start(slint::TimerMode::Repeated, METER_TICK, move || {
                     if let (Some(lobby), Some(app)) = (weak_lobby.upgrade(), weak_app.upgrade()) {
                         lobby.tick(&app);
                     }
@@ -161,8 +164,20 @@ impl Lobby {
     fn tick(&self, app: &StudioWindow) {
         let ticks = self.ticks.get().wrapping_add(1);
         self.ticks.set(ticks);
-        if ticks % 5 == 0 {
+        let slow = self.timer.interval() >= IDLE_TICK;
+        if slow || ticks % 5 == 0 {
             self.sync(app);
+        }
+        // Outside the lobby (in a room) only the reopen check runs, four
+        // times a second; the 50 ms level meter woke the app for nothing
+        // (Astra 02.12., Mac energy).
+        let quiet = !self.active(app) && self.key.borrow().is_none() && self.shown.get() == 0.0;
+        let wanted = if quiet { IDLE_TICK } else { METER_TICK };
+        if self.timer.interval() != wanted {
+            self.timer.set_interval(wanted);
+        }
+        if quiet {
+            return;
         }
         let peak = f32::from_bits(self.peak.swap(0, Ordering::AcqRel));
         let live = self.live.load(Ordering::Acquire);

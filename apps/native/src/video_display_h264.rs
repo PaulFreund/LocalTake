@@ -131,7 +131,7 @@ const _: () = assert!(
         && preview::PREVIEW_HEIGHT == localtake_native_core::incoming_video::DISPLAY_HEIGHT
 );
 pub(super) fn thumbnail(visible: (u32, u32), color: Color, nv12: &[u8]) -> Result<port::Frame> {
-    let frame = preview::thumbnail(
+    let frame = preview::thumbnail_within(
         Settings {
             width: visible.0,
             height: visible.1,
@@ -140,8 +140,8 @@ pub(super) fn thumbnail(visible: (u32, u32), color: Color, nv12: &[u8]) -> Resul
             bitrate: 100_000,
         },
         color,
-        0,
         nv12,
+        super::display_target(),
     )
     .ok_or("Videovorschaubild ungültig.")?;
     Ok(port::Frame {

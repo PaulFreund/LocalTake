@@ -65,6 +65,12 @@ component Stage inherits Rectangle {
     private property <length> pip-w: max(112px, min(220px, root.width * 0.22));
     // Displayed width of the own picture, so the preview is computed at that size.
     out property <length> self-width: root.n == 0 ? min(root.width - 24px, (root.height - 24px) * 16 / 9) : root.pip-w;
+    // Displayed tile widths, so remote pictures are converted at the size they
+    // are shown (Astra 02.12.: Full-HD RGB for small tiles cost 26-45 ms/frame
+    // on the MacBook Air).
+    out property <length> big-tile-w: root.fokus ? root.big-w : root.grid-w;
+    out property <length> small-tile-w: root.fokus ? root.strip-tile-w : root.grid-w;
+    out property <string> focused-key: root.fokus ? root.key-at(root.focused) : "";
 
     pure function key-at(i: int) -> string {
         return i < root.nv ? "c:" + root.videos[i].peer-key : i < root.nv + root.ns ? "s:" + root.screens[i - root.nv].peer-key : "l:";
@@ -741,7 +747,12 @@ export component StudioWindow inherits Window {
     in property <int> transfer-count;
     private property <int> side-tab: 0;
     private property <bool> tile-fill: false;
+    out property <bool> stage-tile-fill: root.tile-fill;
     private property <length> stage-self-width: 0px;
+    // Shown remote tile widths (logical px) and the focused tile's key.
+    out property <length> stage-big-tile-w: 0px;
+    out property <length> stage-small-tile-w: 0px;
+    out property <string> stage-focused-key;
     // Logical size at which the own preview is shown right now (lobby or stage).
     out property <length> preview-target-width: root.in-room ? root.stage-self-width : lobby-picture.width;
     out property <length> preview-target-height: root.in-room ? root.stage-self-width * 9 / 16 : lobby-picture.height;
@@ -1411,8 +1422,16 @@ export component StudioWindow inherits Window {
                                 focus-index <=> root.stage-focus-index;
                                 focus-key <=> root.stage-focus-key;
                                 focus-requested => { root.stage-mode = 1; studio-keys.focus(); }
-                                init => { root.stage-self-width = self.self-width; }
+                                init => {
+                                    root.stage-self-width = self.self-width;
+                                    root.stage-big-tile-w = self.big-tile-w;
+                                    root.stage-small-tile-w = self.small-tile-w;
+                                    root.stage-focused-key = self.focused-key;
+                                }
                                 changed self-width => { root.stage-self-width = self.self-width; }
+                                changed big-tile-w => { root.stage-big-tile-w = self.big-tile-w; }
+                                changed small-tile-w => { root.stage-small-tile-w = self.small-tile-w; }
+                                changed focused-key => { root.stage-focused-key = self.focused-key; }
                             }
                             VerticalLayout {
                                 x: 10px;

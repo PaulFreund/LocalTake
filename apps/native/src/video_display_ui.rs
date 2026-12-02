@@ -3,12 +3,16 @@ use super::{
     RemoteVideoRow, StudioWindow, VideoPeerRow,
     video_display::{Controls, ScreenControls},
 };
-use localtake_native_core::Snapshot;
-use slint::Model;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use localtake_native_core::{Snapshot, incoming_video::Frame};
+use slint::{ComponentHandle, Model};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+use uuid::Uuid;
 pub(crate) fn bind(app: &StudioWindow, controls: Controls) {
     app.on_toggle_remote_video(move || controls.toggle());
 }
@@ -102,8 +106,60 @@ pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
 pub(crate) fn render_screen(app: &StudioWindow, controls: &ScreenControls) {
     render_role(app, controls.inner(), true);
 }
+thread_local! {
+    /// The Slint image last made from each source's picture. An unchanged
+    /// (also a frozen) picture is not copied again on every UI update.
+    static IMAGES: std::cell::RefCell<HashMap<(bool, Uuid), (Arc<Frame>, slint::Image)>> =
+        Default::default();
+}
+fn image(screen: bool, peer: Uuid, frame: Option<&Arc<Frame>>) -> slint::Image {
+    IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        let Some(frame) = frame else {
+            images.remove(&(screen, peer));
+            return slint::Image::default();
+        };
+        if let Some((cached, image)) = images.get(&(screen, peer))
+            && Arc::ptr_eq(cached, frame)
+        {
+            return image.clone();
+        }
+        let image = slint::Image::from_rgb8(
+            slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+                &frame.rgb,
+                frame.width,
+                frame.height,
+            ),
+        );
+        images.insert((screen, peer), (frame.clone(), image.clone()));
+        image
+    })
+}
+/// Physical size of the tile each source is shown in, as conversion bound.
+fn targets(app: &StudioWindow, peers: impl Iterator<Item = Uuid>, screen: bool) -> HashMap<Uuid, (u32, u32)> {
+    let scale = app.window().scale_factor();
+    let (big, small) = (app.get_stage_big_tile_w(), app.get_stage_small_tile_w());
+    let focused = app.get_stage_focused_key();
+    // Cover mode crops: a square bound keeps portrait sources sharp enough.
+    let fill = app.get_stage_tile_fill() && !screen;
+    peers
+        .filter_map(|peer| {
+            let key = format!("{}:{peer}", if screen { "s" } else { "c" });
+            let width = if focused.as_str() == key { big } else { small };
+            let px = (width * scale).ceil();
+            (px >= 1.).then(|| {
+                let w = px as u32;
+                (w, if fill { w } else { (px * 9. / 16.).ceil() as u32 })
+            })
+            .map(|t| (peer, t))
+        })
+        .collect()
+}
 fn render_role(app: &StudioWindow, controls: &Controls, screen: bool) {
     let state = controls.state();
+    if let Some(s) = &state {
+        controls.set_targets(targets(app, s.rows.iter().map(|r| r.peer), screen));
+    }
     let peers = app.get_video_peers();
     let available = cfg!(any(windows, target_os = "macos", target_os = "android"))
         && state.as_ref().is_some_and(|s| !s.closed);
@@ -150,20 +206,17 @@ fn render_role(app: &StudioWindow, controls: &Controls, screen: bool) {
                             .into()
                         },
                         has_frame: frame.is_some(),
-                        image: frame
-                            .map(|f| {
-                                slint::Image::from_rgb8(
-                                    slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
-                                        &f.rgb, f.width, f.height,
-                                    ),
-                                )
-                            })
-                            .unwrap_or_default(),
+                        image: image(screen, row.peer, frame),
                     }
                 })
                 .collect()
         })
         .unwrap_or_default();
+    IMAGES.with(|images| {
+        images.borrow_mut().retain(|(role, peer), _| {
+            *role != screen || rows.iter().any(|r| r.peer_key.as_str() == peer.to_string())
+        })
+    });
     if screen {
         if let Some(rows) = update_rows(&app.get_remote_screens(), rows) {
             app.set_remote_screens(rows);

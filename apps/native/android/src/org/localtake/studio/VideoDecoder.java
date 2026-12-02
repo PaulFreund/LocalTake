@@ -95,7 +95,9 @@ public final class VideoDecoder {
             if(index==MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED){output=new Output(1,-1,0,null,0,0,0);return output;}
             if(index<0)throw new IllegalStateException("Decoder output status");
             acquired=index;
-            if(info.size<0||info.size>4*1024*1024||info.offset<0||(info.flags&~MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0)
+            // 4K YUV 4:2:0 with alignment padding is about 12.5 MB; the former
+            // 4 MiB bound refused every output above 1080p (Astra 02.12.).
+            if(info.size<0||info.size>16*1024*1024||info.offset<0||(info.flags&~MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0)
                 throw new IllegalStateException("Decoder output flags/bounds");
             if(info.size==0){int empty=acquired;acquired=-1;codec.releaseOutputBuffer(empty,false);output=new Output(1,-1,0,null,0,0,0);return output;}
             MediaFormat actual=codec.getOutputFormat(index);format(actual);

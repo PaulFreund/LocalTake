@@ -353,7 +353,7 @@ fn pixels(sample: &IMFSample, format: Format) -> Result<port::Frame> {
     for y in 0..h / 2 {
         nv12.extend(&raw[uv + y * stride..uv + y * stride + w]);
     }
-    let thumb = preview::thumbnail(
+    let thumb = preview::thumbnail_within(
         Settings {
             width: w as u32,
             height: h as u32,
@@ -362,8 +362,8 @@ fn pixels(sample: &IMFSample, format: Format) -> Result<port::Frame> {
             bitrate: 100_000,
         },
         format.color,
-        0,
         &nv12,
+        super::display_target(),
     )
     .ok_or("Ungültiges Vorschaubild.")?;
     Ok(port::Frame {

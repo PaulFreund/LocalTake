@@ -1353,6 +1353,45 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
 - **Analyse:** Ein Unterticket mit gpt-6.2-astra (max) untersucht Aufnahme und
   Streaming auf allen Plattformen, einschließlich der hohen CPU- und
   Energielast unter macOS.
+
+## Umsetzung der Astra-Analyse (TASK-0269, 02.12.; B52, m28, APK B52)
+
+- **Fernbilder in Kachelgröße:**
+  - Gemessen: Die RGB-Umrechnung eines Full-HD-Bildes kostete auf PRIDE
+    26–45 ms CPU, bei 30 Bildern/s mehr als die verfügbare Zeit.
+  - Bisher wurde jedes Fernbild bis 1920×1080 umgerechnet, auch für kleine
+    Kacheln. Jetzt meldet die Bühne die gezeigten Kachelbreiten (Fokus groß,
+    Leiste bzw. Raster klein). Jede Quelle wird höchstens in der physischen
+    Größe ihrer Kachel umgerechnet. Im Füllmodus gilt eine quadratische
+    Grenze, damit Hochformatquellen scharf bleiben.
+  - Ein unverändertes, auch ein eingefrorenes Bild wird bei UI-Updates nicht
+    mehr neu kopiert, das Slint-Bild wird wiederverwendet.
+  - Die Original-Aufnahme ist davon nicht berührt.
+- **Decoder bleibt bei gleichen Parametern:** Jedes Schlüsselbild legte bisher
+  einen neuen Empfangsdecoder an (alle 2 s; auf Android ein frischer
+  MediaCodec mit Anlaufzeit). Jetzt bleibt der Decoder, solange SPS und PPS
+  gleich sind. Geänderte Parameter öffnen weiterhin einen neuen (Test
+  `keyframes_with_unchanged_parameters_keep_the_decoder`).
+- **Android 1440p/4K:** Auch der Ausgabepuffer des Decoders war auf 4 MiB
+  begrenzt. Er ist jetzt auf 16 MiB angehoben (4K-YUV mit Ausrichtung).
+- **Lobby-Zeitgeber:** Außerhalb der Lobby läuft er mit 250 statt 50 ms und
+  prüft nur noch das Wiederöffnen; der Pegelmesser ruht.
+- **macOS-Build im Release-Profil:** Bisher wurde der Mac im Dev-Profil gebaut
+  (Core und WebRTC unoptimiert, Debug-Prüfungen aktiv). m28 nutzt wie
+  Windows opt-level 3 und behält das Abwickeln bei Panik. Thin-LTO hält die
+  Bauzeit auf dem MacBook Air begrenzt.
+- **Bewusst offen:**
+  - Native Sender beantworten keine Schlüsselbild-Anforderungen (PLI). Nach
+    Paketverlust steht das eingefrorene Bild bis zum nächsten regulären
+    Schlüsselbild (≤ 2 s). Das zu ändern betrifft die Encoder von Windows,
+    macOS und Android.
+  - Der Mac-Originalpfad startet die Kamera erst zum Take-Start. Das ist
+    bewusst so und durch Tests festgelegt; eine Änderung braucht eine Prüfung
+    mit echter Kamera auf PRIDE.
+  - Hochformat über 2160 px (z. B. Handy-Bildschirm 1080×2400) lehnen alle
+    Empfänger ab.
+  - Der SPS-Farbbefund unterscheidet „fehlt“ nicht von „ausdrücklich
+    HDR/BT.2020“.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

@@ -63,12 +63,38 @@ struct ControlState {
     closed: bool,
     current: Option<(Uuid, Video)>,
 }
+/// Largest RGB size per source, from the tile it is shown in (physical px).
+/// Absent sources use the full display bound.
+pub(crate) type Targets = Arc<Mutex<HashMap<Uuid, (u32, u32)>>>;
+thread_local! {
+    static TARGET: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((port::DISPLAY_WIDTH, port::DISPLAY_HEIGHT)) };
+}
+/// The bound for the picture the decoder owner is converting right now. Set
+/// by `run` before each decode/poll on the same thread.
+pub(crate) fn display_target() -> (u32, u32) {
+    TARGET.with(|t| t.get())
+}
+fn bounded_target(target: Option<(u32, u32)>) -> (u32, u32) {
+    match target {
+        Some((w, h)) if w > 0 && h > 0 => (
+            w.clamp(160, port::DISPLAY_WIDTH),
+            h.clamp(90, port::DISPLAY_HEIGHT),
+        ),
+        _ => (port::DISPLAY_WIDTH, port::DISPLAY_HEIGHT),
+    }
+}
 #[derive(Clone, Default)]
 pub(crate) struct Controls {
     state: Arc<Mutex<ControlState>>,
     changed: Arc<Notify>,
+    targets: Targets,
 }
 impl Controls {
+    /// Shown tile sizes per source; later conversions use them as bound.
+    pub(crate) fn set_targets(&self, targets: HashMap<Uuid, (u32, u32)>) {
+        *self.targets.lock().unwrap() = targets;
+    }
     pub(crate) fn state(&self) -> Option<port::State> {
         self.state
             .lock()
@@ -234,7 +260,9 @@ async fn bind_decoder(
     }
     let _binding = Binding(controls.clone(), id);
     let worker_video = video.clone();
-    let mut worker = tokio::task::spawn_blocking(move || run(worker_video, output, backend));
+    let targets = controls.targets.clone();
+    let mut worker =
+        tokio::task::spawn_blocking(move || run(worker_video, output, backend, targets));
     tokio::select! {
         result = &mut worker => { result.expect("video decoder owner panicked"); return; }
         _ = stop.wait_for(|v| *v) => {},
@@ -247,9 +275,40 @@ async fn bind_decoder(
 struct Peer {
     stream: Uuid,
     epoch: u64,
+    /// SPS and PPS NAL units of the keyframe this decoder was opened with.
+    params: Vec<u8>,
     decoder: Box<dyn Decoder>,
 }
-fn run(video: Video, audio: playback::Audio, backend: Backend) {
+/// The SPS (7) and PPS (8) NAL units of an Annex B access unit, each with a
+/// length prefix, in order. Empty when the unit carries none.
+fn parameter_sets(bytes: &[u8]) -> Vec<u8> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+            starts.push((i, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (n, &(_, begin)) in starts.iter().enumerate() {
+        let mut end = starts.get(n + 1).map_or(bytes.len(), |&(at, _)| at);
+        // A four-byte start code leaves one zero before the next three-byte one.
+        while end > begin && bytes[end - 1] == 0 && starts.get(n + 1).is_some() {
+            end -= 1;
+        }
+        if let Some(&header) = bytes.get(begin)
+            && matches!(header & 0x1f, 7 | 8)
+        {
+            out.extend_from_slice(&((end - begin) as u32).to_be_bytes());
+            out.extend_from_slice(&bytes[begin..end]);
+        }
+    }
+    out
+}
+fn run(video: Video, audio: playback::Audio, backend: Backend, targets: Targets) {
     let mut peers = HashMap::<Uuid, Peer>::new();
     // RGB conversion pacing belongs to the source, not a disposable decoder
     // or a pending presentation. Reference decoding continues while waiting.
@@ -296,6 +355,8 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
                 continue;
             }
             work |= unit.is_some();
+            let target = bounded_target(targets.lock().unwrap().get(&batch.peer).copied());
+            TARGET.with(|t| t.set(target));
             if unit
                 .as_ref()
                 .is_some_and(|u| u.received.elapsed() > Duration::from_millis(250))
@@ -311,7 +372,16 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
                 continue;
             }
             let result = (|| {
-                if unit.as_ref().is_some_and(|u| u.key) {
+                // A periodic keyframe with the same parameter sets continues
+                // the existing decoder (Astra 02.12.: every keyframe created a
+                // new one; on Android each restart waited for a fresh codec).
+                // New parameters still open a new decoder.
+                let params = unit.as_ref().filter(|u| u.key).map(|u| parameter_sets(&u.bytes));
+                if let Some(params) = &params
+                    && peers
+                        .get(&batch.peer)
+                        .is_none_or(|p| params.is_empty() || p.params != *params)
+                {
                     peers.remove(&batch.peer);
                 }
                 if !peers.contains_key(&batch.peer) {
@@ -330,6 +400,7 @@ fn run(video: Video, audio: playback::Audio, backend: Backend) {
                         Peer {
                             stream: batch.stream,
                             epoch: batch.epoch,
+                            params: params.clone().unwrap_or_default(),
                             decoder: backend()?,
                         },
                     );
