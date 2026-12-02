@@ -114,7 +114,12 @@ impl Session for Native {
         let vm = java(unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) })?;
         let object = call(&vm, |env| {
             let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-            let sps = java(env.byte_array_from_slice(&format.sps))?;
+            // State "no reordering" so the codec releases each picture at once.
+            // VideoToolbox streams carry no bitstream_restriction; Android then
+            // held Mac pictures past the receive deadline (Paul 02.12.), the
+            // same buffering the Windows MFT showed on 27.11.
+            let low_latency = super::super::sps::without_reordering(&format.sps);
+            let sps = java(env.byte_array_from_slice(low_latency.as_deref().unwrap_or(&format.sps)))?;
             let pps = java(env.byte_array_from_slice(&format.pps))?;
             let object = java(
                 java(env.call_method(

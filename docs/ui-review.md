@@ -1392,6 +1392,29 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
     Empfänger ab.
   - Der SPS-Farbbefund unterscheidet „fehlt“ nicht von „ausdrücklich
     HDR/BT.2020“.
+## Pauls Rückmeldung vom 02.12. nachmittags (m29, APK B53)
+
+- **Mac 88 % CPU (Windows 2,5 %), Energiewirkung > 4000:**
+  - Gemessen auf PRIDE mit `ps -M`/`sample`: Der Hauptthread (Oberfläche)
+    hatte 44 min CPU in gut 90 min Laufzeit.
+  - Slint zeichnete auf dem Mac mit dem Softwarerenderer. Dort entfällt das
+    Teilneuzeichnen, deshalb wurde für jedes Videobild das ganze
+    Retina-Fenster (≈ 2800 × 1800 Pixel) auf der CPU gezeichnet.
+  - Ab m29 nutzt der Mac Skia (Metal/GPU), ohne neue Pakete im Lockfile.
+    Windows und Android bleiben beim Softwarerenderer.
+  - Die höhere Latenz des nativen Mac-Bildes gegenüber dem Browser hat sehr
+    wahrscheinlich dieselbe Ursache: Der Hauptthread ist mit dem Zeichnen
+    ausgelastet, also erscheinen die Bilder verspätet.
+- **Android zeigt das Mac-Bild nicht:**
+  - VideoToolbox schreibt in die SPS keine VUI-`bitstream_restriction`. Der
+    Android-Decoder hält deshalb Bilder für eine mögliche Umsortierung
+    zurück, bis die Empfangsfrist abläuft.
+  - Die Edge-SPS nennt `max_num_reorder_frames = 0` und
+    `max_dec_frame_buffering = 1`, deshalb kamen Browserbilder an.
+  - Die SPS-Ergänzung, die es seit 27.11. für Windows gibt
+    (`video_display_sps.rs`), gilt jetzt auch für den Android-Decoderstart.
+- **Android-Aufnahme:** Ein Findings-Ticket auf AMBOSS reproduziert sie im
+  isolierten Emulator mit synthetischen Geräten.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

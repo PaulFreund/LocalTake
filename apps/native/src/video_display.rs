@@ -22,7 +22,8 @@ mod h264;
 mod macos;
 #[path = "video_display_schedule.rs"]
 mod schedule;
-#[cfg(any(windows, test))]
+// Windows since 27.11.; Android since 02.12. (no Mac picture on Android).
+#[cfg(any(windows, target_os = "android", test))]
 #[path = "video_display_sps.rs"]
 mod sps;
 #[path = "video_display_timing.rs"]

@@ -5,8 +5,7 @@ use std::time::Instant;
 #[path = "video_display_android/native.rs"]
 pub(crate) mod native;
 #[path = "video_display_android/planes.rs"]
-mod planes;
-#[cfg(test)]
+mod planes;#[cfg(test)]
 #[path = "video_display_android/tests.rs"]
 mod tests;
 
