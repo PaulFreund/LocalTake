@@ -90,13 +90,35 @@ fn pause_replacement_old_failures_and_closed_sources_cannot_revive_images() {
     assert!(v.state().rows[0].frame.is_some() && v.state().rows[0].error.is_empty());
     v.reset_stream(peer, b.stream, current, b.epoch + 2, Some("kaputt"));
     assert!(v.state().rows[0].frame.is_none() && v.state().rows[0].error == "kaputt");
-    let held = v.0.inner.lock().unwrap();
     assert!(!next.submit(current, unit(true, 1)));
-    drop(held);
     v.close();
     v.set_enabled(true);
     assert!(v.state().closed && !v.state().enabled && v.state().rows.is_empty());
     assert!(v.source(peer).is_none() && !Video::default().offered());
+}
+#[test]
+fn queue_contention_does_not_discard_a_complete_delta_picture() {
+    let video = Video::available();
+    let source = video.source(Uuid::new_v4()).unwrap();
+    assert!(source.submit(0, unit(true, 1)));
+    assert!(video.take(0).unwrap()[0].unit.as_ref().unwrap().key);
+
+    std::thread::scope(|scope| {
+        let held = video.0.inner.lock().unwrap();
+        let (entered, started) = std::sync::mpsc::sync_channel(0);
+        let (done, result) = std::sync::mpsc::channel();
+        let source = &source;
+        scope.spawn(move || {
+            entered.send(()).unwrap();
+            done.send(source.submit(0, unit(false, 1))).unwrap();
+        });
+        started.recv().unwrap();
+        let early = result.recv_timeout(Duration::from_millis(50));
+        drop(held);
+        assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(result.recv().unwrap());
+        assert!(!video.take(0).unwrap()[0].unit.as_ref().unwrap().key);
+    });
 }
 #[tokio::test]
 async fn audio_and_video_are_both_cancelled_before_either_actual_join() {

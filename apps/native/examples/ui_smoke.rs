@@ -138,7 +138,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let video = frontend::video_display::Controls::default();
     let (preview_stop, preview_stopped) = tokio::sync::oneshot::channel::<()>();
     let preview_app = app.as_weak();
-    let video_app = app.as_weak();
     let forwarding_video = video.clone();
     let forwarding = preview.clone();
     let preview_thread = std::thread::spawn(move || {
@@ -146,7 +145,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async{tokio::select!{_=async{tokio::join!(frontend::preview_ui::forward(preview_app,forwarding),frontend::video_display_ui::forward(video_app,forwarding_video));}=>{},_=preview_stopped=>{}}});
+        runtime.block_on(async {
+            tokio::select! {
+                _ = frontend::video_display_ui::forward(preview_app, forwarding_video, Default::default(), forwarding) => {},
+                _ = preview_stopped => {},
+            }
+        });
     });
     let about = AboutWindow::new()?;
     let playback = frontend::playback::Controls::default();

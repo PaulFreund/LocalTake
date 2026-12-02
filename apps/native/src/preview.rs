@@ -425,6 +425,7 @@ pub(crate) fn thumbnail(
 }
 
 /// Remote display picture, bounded by the size of the tile that shows it.
+#[cfg(any(windows, target_os = "android", test))]
 pub(crate) fn thumbnail_within(
     settings: Settings,
     color: Color,
@@ -436,6 +437,26 @@ pub(crate) fn thumbnail_within(
         color,
         0,
         bytes,
+        display_transfer(),
+        (max_w.min(PREVIEW_WIDTH), max_h.min(PREVIEW_HEIGHT)),
+        false,
+    )
+}
+
+/// Display directly from read-locked decoder planes. Only the visible area
+/// enters the filter, regardless of row padding or an SPS crop at the edges.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) fn thumbnail_within_planes(
+    size: (u32, u32),
+    color: Color,
+    y: (&[u8], usize),
+    uv: (&[u8], usize),
+    (max_w, max_h): (u32, u32),
+) -> Frame {
+    thumbnail_planes(
+        Nv12 { size, y, uv },
+        color,
+        0,
         display_transfer(),
         (max_w.min(PREVIEW_WIDTH), max_h.min(PREVIEW_HEIGHT)),
         false,
@@ -472,103 +493,257 @@ fn thumbnail_with_transfer(
     if settings.frame_bytes().ok()? != bytes.len() {
         return None;
     }
-    let (w, h) = (settings.width, settings.height);
+    let size = (settings.width, settings.height);
+    let stride = size.0 as usize;
+    let (y, uv) = bytes.split_at(stride * size.1 as usize);
+    Some(thumbnail_planes(
+        Nv12 {
+            size,
+            y: (y, stride),
+            uv: (uv, stride),
+        },
+        color,
+        at_us,
+        display,
+        (max_w, max_h),
+        upscale,
+    ))
+}
+
+struct Nv12<'a> {
+    size: (u32, u32),
+    y: (&'a [u8], usize),
+    uv: (&'a [u8], usize),
+}
+
+impl Nv12<'_> {
+    fn luma_row(&self, row: u32) -> &[u8] {
+        let (plane, stride) = self.y;
+        &plane[row as usize * stride..][..self.size.0 as usize]
+    }
+
+    fn luma_rows(&self, first: u32, end: u32) -> impl Iterator<Item = &[u8]> {
+        (first..end).map(|row| self.luma_row(row))
+    }
+
+    fn chroma_row(&self, luma_row: u32) -> &[[u8; 2]] {
+        let (plane, stride) = self.uv;
+        plane[luma_row as usize / 2 * stride..][..self.size.0 as usize]
+            .as_chunks::<2>()
+            .0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Matrix([i32; 6]);
+
+impl Matrix {
+    fn chroma(self, [u, v]: [u8; 2]) -> [i32; 3] {
+        let [_, rv, gu, gv, bu, _] = self.0;
+        let (u, v) = (i32::from(u) - 128, i32::from(v) - 128);
+        [rv * v, gu * u + gv * v, bu * u]
+    }
+
+    fn pixel(self, luma: u8, chroma: [i32; 3], transfer: impl Fn(i32) -> u8) -> [u8; 3] {
+        let [ys, _, _, _, _, offset] = self.0;
+        let y = ys * (i32::from(luma) - offset);
+        chroma.map(|c| transfer((y + c).clamp(0, 255 * 65536)))
+    }
+}
+
+fn convert_row(
+    rgb: &mut [[u8; 3]],
+    luma: &[u8],
+    chroma: &[[u8; 2]],
+    chroma_columns: Option<&[usize]>,
+    matrix: Matrix,
+    transfer: impl Fn(i32) -> u8 + Copy,
+) {
+    if let Some(columns) = chroma_columns {
+        for ((pixel, &y), &x) in rgb.iter_mut().zip(luma).zip(columns) {
+            *pixel = matrix.pixel(y, matrix.chroma(chroma[x]), transfer);
+        }
+    } else {
+        // Full-width rows use one chroma sample for each pair of luma samples.
+        for ((pair, &[y0, y1]), &uv) in rgb
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(luma.as_chunks::<2>().0)
+            .zip(chroma)
+        {
+            let uv = matrix.chroma(uv);
+            *pair = [
+                matrix.pixel(y0, uv, transfer),
+                matrix.pixel(y1, uv, transfer),
+            ];
+        }
+    }
+}
+
+fn thumbnail_planes(
+    input: Nv12<'_>,
+    color: Color,
+    at_us: u64,
+    display: &[u8; 4097],
+    (max_w, max_h): (u32, u32),
+    upscale: bool,
+) -> Frame {
+    let (w, h) = input.size;
     let (width, height) = if u64::from(w) * u64::from(max_h) > u64::from(h) * u64::from(max_w) {
         let width = if upscale { max_w } else { w.min(max_w) };
-        (width, ((u64::from(h) * u64::from(width) / u64::from(w)) as u32).max(1))
+        (
+            width,
+            ((u64::from(h) * u64::from(width) / u64::from(w)) as u32).max(1),
+        )
     } else {
         let height = if upscale { max_h } else { h.min(max_h) };
-        (((u64::from(w) * u64::from(height) / u64::from(h)) as u32).max(1), height)
+        (
+            ((u64::from(w) * u64::from(height) / u64::from(h)) as u32).max(1),
+            height,
+        )
     };
     let upscaling = width > w || height > h;
+    let rescaling = (width, height) != input.size;
+    let small_boxes = rescaling && !upscaling && width > w / 2 && height > h / 2;
     // Downscaling averages every source luma sample of the output pixel's area
     // (box filter), so any ratio stays smooth instead of aliasing.
-    let columns: Vec<u32> = (0..=width).map(|x| x * w / width).collect();
-    let mut sums = vec![0_u32; if upscaling { 0 } else { w as usize }];
+    let columns: Vec<u32> = if rescaling && !upscaling {
+        (0..=width).map(|x| x * w / width).collect()
+    } else {
+        Vec::new()
+    };
+    let mut sums = vec![0_u32; if columns.is_empty() || small_boxes { 0 } else { w as usize }];
     // Enlarging: two source taps per output pixel centre and the weight of the
     // second one in 1/256.
     let taps = |n: u32, source: u32| -> Vec<(u32, u32, i32)> {
         (0..n)
             .map(|i| {
-                let at = (i64::from(2 * i + 1) * i64::from(source) * 256 / i64::from(2 * n) - 128).max(0);
+                let at = (i64::from(2 * i + 1) * i64::from(source) * 256 / i64::from(2 * n) - 128)
+                    .max(0);
                 let first = ((at >> 8) as u32).min(source - 1);
                 (first, (first + 1).min(source - 1), (at & 255) as i32)
             })
             .collect()
     };
-    let (xtaps, ytaps) = if upscaling { (taps(width, w), taps(height, h)) } else { (Vec::new(), Vec::new()) };
-    let chroma_x: Vec<u32> = (0..width as usize)
-        .map(|x| if upscaling { xtaps[x].0 } else { columns[x] })
-        .collect();
-    let mut lumas = vec![0_i32; width as usize];
-    // Select outside the pixel loop; only the bounded thumbnail is converted.
+    let (xtaps, ytaps) = if upscaling {
+        (taps(width, w), taps(height, h))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let chroma_columns: Option<Vec<usize>> = (width != w).then(|| {
+        (0..width as usize)
+            .map(|x| (if upscaling { xtaps[x].0 } else { columns[x] } / 2) as usize)
+            .collect()
+    });
+    let mut lumas = vec![0_u8; if rescaling { width as usize } else { 0 }];
     let (matrix, transfer) = match color {
         Color::Unknown => (None, None),
-        Color::Bt601Limited(t) => (Some([76309, 104597, -25675, -53279, 132201, 16]), Some(t)),
-        Color::Bt601Full(t) => (Some([65536, 91881, -22553, -46802, 116130, 0]), Some(t)),
-        Color::Bt709Limited(t) => (Some([76309, 117489, -13975, -34925, 138438, 16]), Some(t)),
-        Color::Bt709Full(t) => (Some([65536, 103206, -12276, -30679, 121609, 0]), Some(t)),
+        Color::Bt601Limited(t) => (
+            Some(Matrix([76309, 104597, -25675, -53279, 132201, 16])),
+            Some(t),
+        ),
+        Color::Bt601Full(t) => (
+            Some(Matrix([65536, 91881, -22553, -46802, 116130, 0])),
+            Some(t),
+        ),
+        Color::Bt709Limited(t) => (
+            Some(Matrix([76309, 117489, -13975, -34925, 138438, 16])),
+            Some(t),
+        ),
+        Color::Bt709Full(t) => (
+            Some(Matrix([65536, 103206, -12276, -30679, 121609, 0])),
+            Some(t),
+        ),
     };
-    let table = (transfer == Some(Transfer::Bt709)).then_some(display);
     let mut rgb = vec![0; width as usize * height as usize * 3];
-    for y in 0..height {
-        let sy = if upscaling {
+    for (y, rgb_row) in (0..height).zip(rgb.as_chunks_mut::<3>().0.chunks_exact_mut(width as usize))
+    {
+        let (luma, sy) = if !rescaling {
+            (input.luma_row(y), y)
+        } else if upscaling {
             let (y0, y1, fy) = ytaps[y as usize];
-            let top = &bytes[(y0 * w) as usize..][..w as usize];
-            let bottom = &bytes[(y1 * w) as usize..][..w as usize];
+            let top = input.luma_row(y0);
+            let bottom = input.luma_row(y1);
             for (luma, &(x0, x1, fx)) in lumas.iter_mut().zip(&xtaps) {
                 let (x0, x1) = (x0 as usize, x1 as usize);
                 let upper = i32::from(top[x0]) * (256 - fx) + i32::from(top[x1]) * fx;
                 let lower = i32::from(bottom[x0]) * (256 - fx) + i32::from(bottom[x1]) * fx;
-                *luma = (upper * (256 - fy) + lower * fy + 32768) >> 16;
+                *luma = ((upper * (256 - fy) + lower * fy + 32768) >> 16) as u8;
             }
-            y0
+            (lumas.as_slice(), y0)
         } else {
             let (sy, sy_end) = (y * h / height, (y + 1) * h / height);
-            sums.fill(0);
-            for row in bytes[(sy * w) as usize..(sy_end * w) as usize].chunks_exact(w as usize) {
-                for (sum, &value) in sums.iter_mut().zip(row) {
-                    *sum += u32::from(value);
+            if small_boxes {
+                // Near the source size, each box spans one or two samples per
+                // axis. Duplicating a single sample preserves the rounded
+                // mean and avoids a row-sum pass and per-pixel division.
+                let top = input.luma_row(sy);
+                if sy_end == sy + 1 {
+                    for (luma, cols) in lumas.iter_mut().zip(columns.windows(2)) {
+                        let left = cols[0] as usize;
+                        let right = cols[1] as usize - 1;
+                        *luma = ((u16::from(top[left]) + u16::from(top[right]) + 1) >> 1) as u8;
+                    }
+                } else {
+                    let bottom = input.luma_row(sy + 1);
+                    for (luma, cols) in lumas.iter_mut().zip(columns.windows(2)) {
+                        let left = cols[0] as usize;
+                        let right = cols[1] as usize - 1;
+                        let total = u16::from(top[left])
+                            + u16::from(top[right])
+                            + u16::from(bottom[left])
+                            + u16::from(bottom[right]);
+                        *luma = ((total + 2) >> 2) as u8;
+                    }
+                }
+            } else {
+                sums.fill(0);
+                for row in input.luma_rows(sy, sy_end) {
+                    for (sum, &value) in sums.iter_mut().zip(row) {
+                        *sum += u32::from(value);
+                    }
+                }
+                for (x, luma) in lumas.iter_mut().enumerate() {
+                    let (sx, sx_end) = (columns[x], columns[x + 1]);
+                    let count = (sx_end - sx) * (sy_end - sy);
+                    let total: u32 = sums[sx as usize..sx_end as usize].iter().sum();
+                    *luma = ((total + count / 2) / count) as u8;
                 }
             }
-            for (x, luma) in lumas.iter_mut().enumerate() {
-                let (sx, sx_end) = (columns[x], columns[x + 1]);
-                let count = (sx_end - sx) * (sy_end - sy);
-                let total: u32 = sums[sx as usize..sx_end as usize].iter().sum();
-                *luma = ((total + count / 2) / count) as i32;
-            }
-            sy
+            (lumas.as_slice(), sy)
         };
-        for x in 0..width {
-            let luma = lumas[x as usize];
-            let sx = chroma_x[x as usize];
-            let uv = (w * h + sy / 2 * w + sx / 2 * 2) as usize;
-            let u = i32::from(bytes[uv]) - 128;
-            let v = i32::from(bytes[uv + 1]) - 128;
-            let channels = match matrix {
-                None => [luma * 65536; 3],
-                Some([ys, rv, gu, gv, bu, offset]) => {
-                    let c = ys * (luma - offset);
-                    [c + rv * v, c + gu * u + gv * v, c + bu * u]
+        match (matrix, transfer) {
+            (Some(matrix), Some(Transfer::Bt709)) => convert_row(
+                rgb_row,
+                luma,
+                input.chroma_row(sy),
+                chroma_columns.as_deref(),
+                matrix,
+                |code| display[((code + 2040) / 4080) as usize],
+            ),
+            (Some(matrix), _) => convert_row(
+                rgb_row,
+                luma,
+                input.chroma_row(sy),
+                chroma_columns.as_deref(),
+                matrix,
+                |code| ((code + 32768) >> 16) as u8,
+            ),
+            (None, _) => {
+                for (pixel, &y) in rgb_row.iter_mut().zip(luma) {
+                    *pixel = [y; 3];
                 }
-            };
-            let offset = (y * width + x) as usize * 3;
-            for c in 0..3 {
-                let code = channels[c].clamp(0, 255 * 65536);
-                rgb[offset + c] = match table {
-                    Some(table) => table[((code + 2040) / 4080) as usize],
-                    None => ((code + 32768) >> 16) as u8,
-                };
             }
         }
     }
-    Some(Frame {
+    Frame {
         width,
         height,
         rgb,
         at_us,
         monochrome: color == Color::Unknown,
-    })
+    }
 }
 
 #[cfg(test)]

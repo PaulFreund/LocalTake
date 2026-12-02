@@ -1,6 +1,6 @@
 //! Latest-only UI bridge; images are created on the Slint event loop.
 use super::{
-    RemoteVideoRow, StudioWindow, VideoPeerRow,
+    RemoteVideoRow, StudioWindow, VideoPeerRow, preview, preview_ui,
     video_display::{Controls, ScreenControls},
 };
 use localtake_native_core::{Snapshot, incoming_video::Frame};
@@ -9,9 +9,11 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
+    time::Duration,
 };
+use tokio::time::Instant;
 use uuid::Uuid;
 pub(crate) fn bind(app: &StudioWindow, controls: Controls) {
     app.on_toggle_remote_video(move || controls.toggle());
@@ -50,7 +52,15 @@ fn update_rows(
             .all(|(a, b)| a.peer_key == b.peer_key)
     {
         for (index, row) in rows.into_iter().enumerate() {
-            model.set_row_data(index, row);
+            let old = model.row_data(index).unwrap();
+            if old.label != row.label
+                || old.note != row.note
+                || old.has_frame != row.has_frame
+                || old.detail != row.detail
+                || (row.has_frame && old.image != row.image)
+            {
+                model.set_row_data(index, row);
+            }
         }
         return None;
     }
@@ -106,27 +116,44 @@ pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
 pub(crate) fn render_screen(app: &StudioWindow, controls: &ScreenControls) {
     render_role(app, controls.inner(), true);
 }
+struct TileImage {
+    frame: Arc<Frame>,
+    image: slint::Image,
+    detail: slint::SharedString,
+}
 thread_local! {
     /// The Slint image last made from each source's picture. An unchanged
     /// (also a frozen) picture is not copied again on every UI update.
-    static IMAGES: std::cell::RefCell<HashMap<(bool, Uuid), (Arc<Frame>, slint::Image)>> =
+    static IMAGES: std::cell::RefCell<HashMap<(bool, Uuid), TileImage>> =
         Default::default();
 }
-fn image(screen: bool, peer: Uuid, frame: Option<&Arc<Frame>>) -> slint::Image {
+fn image(
+    screen: bool,
+    peer: Uuid,
+    frame: Option<&Arc<Frame>>,
+) -> (slint::Image, slint::SharedString) {
     IMAGES.with(|images| {
         let mut images = images.borrow_mut();
         let Some(frame) = frame else {
             images.remove(&(screen, peer));
-            return slint::Image::default();
+            return Default::default();
         };
-        if let Some((cached, image)) = images.get(&(screen, peer))
-            && Arc::ptr_eq(cached, frame)
+        if let Some(cached) = images.get(&(screen, peer))
+            && Arc::ptr_eq(&cached.frame, frame)
         {
-            return image.clone();
+            return (cached.image.clone(), cached.detail.clone());
         }
         let image = rgb_image(&frame.rgb, frame.width, frame.height);
-        images.insert((screen, peer), (frame.clone(), image.clone()));
-        image
+        let detail = delay(frame).unwrap_or_default();
+        images.insert(
+            (screen, peer),
+            TileImage {
+                frame: frame.clone(),
+                image: image.clone(),
+                detail: detail.clone(),
+            },
+        );
+        (image, detail)
     })
 }
 /// A Slint image from tightly packed RGB pixels. Skia (macOS/iOS) has no
@@ -224,6 +251,7 @@ fn render_role(app: &StudioWindow, controls: &Controls, screen: bool) {
                 .map(|row| {
                     let frame = row.frame.as_ref();
                     let key = row.peer.to_string();
+                    let (image, detail) = image(screen, row.peer, frame);
                     RemoteVideoRow {
                         label: label(&peers, &key, screen),
                         peer_key: key.into(),
@@ -243,8 +271,8 @@ fn render_role(app: &StudioWindow, controls: &Controls, screen: bool) {
                             .into()
                         },
                         has_frame: frame.is_some(),
-                        image: image(screen, row.peer, frame),
-                        detail: frame.and_then(|f| delay(f)).unwrap_or_default(),
+                        image,
+                        detail,
                     }
                 })
                 .collect()
@@ -263,65 +291,108 @@ fn render_role(app: &StudioWindow, controls: &Controls, screen: bool) {
         app.set_remote_videos(rows);
     }
 }
-pub(crate) async fn forward(app: slint::Weak<StudioWindow>, controls: Controls) {
-    forward_role(app, controls, false).await;
+const CAMERA: u8 = 1;
+const SCREEN: u8 = 2;
+const PREVIEW: u8 = 4;
+
+/// Keep a common 30 Hz phase while pictures are arriving. A late timer wake
+/// does not move the next slot, so a 15 fps source remains on every other slot
+/// even with other sources active. After a quiet interval, publish immediately
+/// and start a fresh phase.
+#[derive(Default)]
+struct Cadence(Option<Instant>);
+
+impl Cadence {
+    const PERIOD: Duration = Duration::from_nanos(33_333_333);
+    const TIMER_SLOP: Duration = Duration::from_millis(8);
+
+    fn ready_at(&self, now: Instant) -> Instant {
+        self.0.unwrap_or(now)
+    }
+
+    fn sent(&mut self, now: Instant) {
+        let slot = self
+            .0
+            .filter(|&at| now.saturating_duration_since(at) <= Self::TIMER_SLOP)
+            .unwrap_or(now);
+        self.0 = Some(slot + Self::PERIOD);
+    }
 }
-pub(crate) async fn forward_screen(app: slint::Weak<StudioWindow>, controls: ScreenControls) {
-    forward_role(app, controls.inner().clone(), true).await;
-}
-async fn forward_role(app: slint::Weak<StudioWindow>, controls: Controls, screen: bool) {
-    let queued = Arc::new(AtomicBool::new(false));
+
+pub(crate) async fn forward(
+    app: slint::Weak<StudioWindow>,
+    camera: Controls,
+    screen: ScreenControls,
+    preview: preview::Hub,
+) {
+    let queued = Arc::new(AtomicU8::new(0));
+    let mut dirty = CAMERA | SCREEN | PREVIEW;
+    let mut cadence = Cadence::default();
+    let timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(timer);
     loop {
-        if !queued.swap(true, Ordering::AcqRel) {
-            let latest = controls.clone();
-            let pending = queued.clone();
-            if app
-                .upgrade_in_event_loop(move |app| {
-                    pending.store(false, Ordering::Release);
-                    render_role(&app, &latest, screen);
-                })
-                .is_err()
-            {
-                return;
+        if dirty != 0 {
+            let now = Instant::now();
+            let at = cadence.ready_at(now);
+            if at <= now {
+                // A slow event loop gets one queued callback. It reads the
+                // current sources, including changes made while it was queued.
+                if queued.fetch_or(dirty, Ordering::AcqRel) == 0 {
+                    let pending = queued.clone();
+                    let camera = camera.clone();
+                    let screen = screen.clone();
+                    let preview = preview.clone();
+                    if app
+                        .upgrade_in_event_loop(move |app| {
+                            let updates = pending.swap(0, Ordering::AcqRel);
+                            if updates & CAMERA != 0 {
+                                render(&app, &camera);
+                            }
+                            if updates & SCREEN != 0 {
+                                render_screen(&app, &screen);
+                            }
+                            if updates & PREVIEW != 0 {
+                                preview_ui::render_latest(&app, &preview);
+                            }
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                cadence.sent(now);
+                dirty = 0;
+            } else {
+                timer.as_mut().reset(at);
             }
         }
-        controls.changed().await;
-        frame_tick().await;
+        tokio::select! {
+            biased;
+            _ = &mut timer, if dirty != 0 => {},
+            _ = camera.changed() => dirty |= CAMERA,
+            _ = screen.inner().changed() => dirty |= SCREEN,
+            _ = preview.changed() => dirty |= PREVIEW,
+        }
     }
 }
-/// Picture updates of all sources (remote cameras, screens, own preview) are
-/// handed to the UI on one shared 30 Hz grid, so they coalesce into a single
-/// window render instead of one per source frame. Two 30 fps cameras out of
-/// phase caused up to 60 full scene renders per second; on the MacBook Air
-/// that kept the UI thread at ~50 % (Paul 02.12., sampled in a room).
-/// The first update after a quiet slot goes out at once (no added latency);
-/// updates inside the following 33 ms join the next shared slot.
-pub(crate) async fn frame_tick() {
-    use std::sync::atomic::AtomicU64;
-    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    static NEXT_US: AtomicU64 = AtomicU64::new(0);
-    const PERIOD_US: u64 = 33_333;
-    let origin = *ORIGIN.get_or_init(std::time::Instant::now);
-    loop {
-        let now = origin.elapsed().as_micros() as u64;
-        let slot = NEXT_US.load(Ordering::Acquire);
-        if now < slot {
-            tokio::time::sleep_until((origin + std::time::Duration::from_micros(slot)).into())
-                .await;
-            // This slot is now taken; later arrivals wait for the next one.
-            let _ = NEXT_US.compare_exchange(
-                slot,
-                slot + PERIOD_US,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            return;
-        }
-        if NEXT_US
-            .compare_exchange(slot, now + PERIOD_US, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return;
-        }
-    }
+
+#[cfg(test)]
+#[test]
+fn late_wakes_keep_the_phase_and_a_missed_slot_restarts_without_a_burst() {
+    let start = Instant::now();
+    let mut cadence = Cadence::default();
+    assert_eq!(cadence.ready_at(start), start);
+    cadence.sent(start);
+    let first = cadence.ready_at(start);
+    assert_eq!(first - start, Cadence::PERIOD);
+    cadence.sent(first + Duration::from_millis(6));
+    let second = cadence.ready_at(first);
+    assert_eq!(second - first, Cadence::PERIOD);
+    cadence.sent(second + Duration::from_millis(2));
+    assert_eq!(cadence.ready_at(second) - second, Cadence::PERIOD);
+
+    let later = start + Duration::from_secs(5);
+    assert!(cadence.ready_at(later) <= later);
+    cadence.sent(later);
+    assert_eq!(cadence.ready_at(later) - later, Cadence::PERIOD);
 }

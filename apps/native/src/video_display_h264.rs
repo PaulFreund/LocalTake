@@ -1,7 +1,9 @@
 //! Receive validation and thumbnail path shared by macOS, iOS and Android.
+#[cfg(any(target_os = "android", test))]
+use super::super::video_encoder::Settings;
 use super::super::{
     preview,
-    video_encoder::{self, Config, Settings},
+    video_encoder::{self, Config},
     video_source::Color,
 };
 use super::{Result, port};
@@ -79,8 +81,8 @@ fn nals(unit: &port::Unit) -> Result<Vec<&[u8]>> {
     }
     video_encoder::nals(&unit.bytes).map_err(|_| "Ungültige H.264-Startcodes.")
 }
-/// The SDK returns immutable, read-locked plane slices. Strip only permitted
-/// bottom/right crop and row padding, then use the established color converter.
+/// The SDK returns immutable plane slices. Read the visible area directly
+/// while the caller still owns the CoreVideo lock.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(super) fn pixels(
     visible: (u32, u32),
@@ -114,14 +116,14 @@ pub(super) fn pixels(
     if end(ys, dh).is_none_or(|n| n > y.len()) || end(uvs, dh / 2).is_none_or(|n| n > uv.len()) {
         return Err("NV12-Puffergrenze nicht bestätigt.");
     }
-    let mut nv12 = Vec::with_capacity(w * h * 3 / 2);
-    for row in 0..h {
-        nv12.extend_from_slice(&y[row * ys..row * ys + w]);
-    }
-    for row in 0..h / 2 {
-        nv12.extend_from_slice(&uv[row * uvs..row * uvs + w]);
-    }
-    thumbnail(visible, color, &nv12)
+    let frame = preview::thumbnail_within_planes(
+        visible,
+        color,
+        (y, ys),
+        (uv, uvs),
+        super::display_target(),
+    );
+    Ok(display_frame(frame))
 }
 
 // The remote display picture uses the preview bound; the room accepts exactly
@@ -130,6 +132,7 @@ const _: () = assert!(
     preview::PREVIEW_WIDTH == localtake_native_core::incoming_video::DISPLAY_WIDTH
         && preview::PREVIEW_HEIGHT == localtake_native_core::incoming_video::DISPLAY_HEIGHT
 );
+#[cfg(any(target_os = "android", test))]
 pub(super) fn thumbnail(visible: (u32, u32), color: Color, nv12: &[u8]) -> Result<port::Frame> {
     let frame = preview::thumbnail_within(
         Settings {
@@ -144,12 +147,16 @@ pub(super) fn thumbnail(visible: (u32, u32), color: Color, nv12: &[u8]) -> Resul
         super::display_target(),
     )
     .ok_or("Videovorschaubild ungültig.")?;
-    Ok(port::Frame {
+    Ok(display_frame(frame))
+}
+
+fn display_frame(frame: preview::Frame) -> port::Frame {
+    port::Frame {
         width: frame.width,
         height: frame.height,
         rgb: frame.rgb,
         monochrome: frame.monochrome,
         timing: None,
         presentation: None,
-    })
+    }
 }

@@ -176,6 +176,80 @@ fn display_sampling_keeps_spatial_chroma_pairs_and_aspect_after_transfer() {
 }
 
 #[test]
+fn near_size_filter_keeps_the_rounded_box_mean_for_strided_planes() {
+    let (w, h) = (8usize, 6usize);
+    let stride = 12;
+    let mut luma = vec![255; stride * h];
+    for row in 0..h {
+        for col in 0..w {
+            luma[row * stride + col] = (32 + 11 * row + 9 * col) as u8;
+        }
+    }
+    let chroma = vec![128; stride * h / 2];
+    let frame = thumbnail_within_planes(
+        (w as u32, h as u32),
+        Color::Unknown,
+        (&luma, stride),
+        (&chroma, stride),
+        (7, 5),
+    );
+    assert_eq!((frame.width, frame.height), (6, 5));
+    for (index, pixel) in frame.rgb.chunks_exact(3).enumerate() {
+        let (row, col) = (index / 6, index % 6);
+        let top = row * h / 5;
+        let bottom = (row + 1) * h / 5;
+        let left = col * w / 6;
+        let right = (col + 1) * w / 6;
+        let count = (bottom - top) * (right - left);
+        let mut sum = 0;
+        for row in top..bottom {
+            sum += luma[row * stride + left..row * stride + right]
+                .iter()
+                .map(|&y| usize::from(y))
+                .sum::<usize>();
+        }
+        assert_eq!(pixel, [((sum + count / 2) / count) as u8; 3]);
+    }
+}
+
+#[test]
+fn cropped_strided_preview_keeps_the_same_pixels_as_the_tight_visible_frame() {
+    let s = settings(186, 110);
+    let (w, h) = (s.width as usize, s.height as usize);
+    let ys = w + 62;
+    let uvs = w + 38;
+    let mut y = vec![255; ys * (h + 2)];
+    let mut uv = vec![0; uvs * (h / 2 + 1)];
+    let mut tight = Vec::new();
+    for (plane, stride, rows) in [(&mut y, ys, h), (&mut uv, uvs, h / 2)] {
+        for (row, line) in plane.chunks_exact_mut(stride).take(rows).enumerate() {
+            for (column, pixel) in line[..w].iter_mut().enumerate() {
+                *pixel = (23 * column + 17 * row) as u8;
+            }
+            tight.extend_from_slice(&line[..w]);
+        }
+    }
+
+    for color in [
+        Color::Bt709Limited(Transfer::Bt709),
+        Color::Bt601Full(Transfer::Srgb),
+        Color::Unknown,
+    ] {
+        for target in [(200, 200), (113, 90), (143, 50)] {
+            let packed = thumbnail_within(s, color, &tight, target).unwrap();
+            let borrowed =
+                thumbnail_within_planes((s.width, s.height), color, (&y, ys), (&uv, uvs), target);
+            assert_eq!(
+                (borrowed.width, borrowed.height),
+                (packed.width, packed.height)
+            );
+            assert_eq!(borrowed.monochrome, packed.monochrome);
+            assert_eq!(borrowed.rgb, packed.rgb);
+        }
+    }
+}
+
+#[test]
 fn local_preview_consent_is_separate_and_rejects_old_frames_errors_and_late_conversion() {
     let hub = Hub::new();
     assert!(hub.capture_revision().is_none());
