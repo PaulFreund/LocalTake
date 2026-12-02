@@ -154,6 +154,22 @@ public final class CameraCapture {
     public int rawWidth() {CameraCoordinates c=coordinates;return c==null?0:c.width;}
     public int rawHeight() {CameraCoordinates c=coordinates;return c==null?0:c.height;}
     public boolean fixedOrientation() {return coordinates!=null;}
+    /** Sensor orientations of the physical cameras behind a logical camera, or
+     * null when there are none or any of them cannot be read. */
+    private static int[] physicalOrientations(CameraManager manager,CameraCharacteristics logical) {
+        if(Build.VERSION.SDK_INT<28)return null;
+        try {
+            java.util.Set<String> ids=logical.getPhysicalCameraIds();
+            if(ids==null||ids.isEmpty()||ids.size()>16)return null;
+            int[] out=new int[ids.size()];int i=0;
+            for(String id:ids) {
+                Integer value=manager.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION);
+                if(value==null)return null;
+                out[i++]=value;
+            }
+            return out;
+        } catch(Exception|Error unreadable) {return null;}
+    }
     public boolean untransformed() {return explicitCoordinates;}
     /** This owner only creates default YUV sessions: no custom color space or
      * camera extension/reprocessing. Camera2 documents JFIF-to-RGB as sRGB. */
@@ -227,7 +243,7 @@ public final class CameraCapture {
             Range<Integer>[] rates=c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
             if(angle==null){formatStop("no sensor orientation");return;}
             CameraCoordinates chosen;
-            try {chosen=CameraCoordinates.plan(width,height,angle,c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES));}
+            try {chosen=CameraCoordinates.plan(width,height,angle,c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),physicalOrientations(manager,c));}
             catch(IllegalArgumentException failure){formatStop("plan "+width+"x"+height+" at "+angle+": "+failure.getMessage());return;}
             Size size=new Size(chosen.width,chosen.height);
             Size[] sizes=map==null?null:map.getOutputSizes(ImageFormat.YUV_420_888);

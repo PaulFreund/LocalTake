@@ -48,21 +48,27 @@ public final class CameraOrientationTest {
         byte[] before=bytes(observed);check(!NativeCameraCopy.rotate(w,h,angle,in,out));
         check(Arrays.equals(before,bytes(observed)));rejections++;
     }
-    static void rejectsPlan(int w,int h,int angle,int[] caps){
-        try{CameraCoordinates.plan(w,h,angle,caps);throw new AssertionError("Bad plan admitted");}
+    static void rejectsPlan(int w,int h,int angle,int[] caps){rejectsPlan(w,h,angle,caps,null);}
+    static void rejectsPlan(int w,int h,int angle,int[] caps,int[] physical){
+        try{CameraCoordinates.plan(w,h,angle,caps,physical);throw new AssertionError("Bad plan admitted");}
         catch(IllegalArgumentException expected){}
     }
     public static void main(String[] args){
         check(NativeCameraCopy.available());
         for(int angle:new int[]{0,90,180,270}){
-            CameraCoordinates plan=CameraCoordinates.plan(1280,720,angle,new int[]{0});
+            CameraCoordinates plan=CameraCoordinates.plan(1280,720,angle,new int[]{0},null);
             check(plan.angle==angle&&plan.width==(angle%180==0?1280:720)&&plan.height==(angle%180==0?720:1280));
             for(int[] size:new int[][]{{16,16},{16,32},{34,18},{1280,720},{720,1280},{2160,2160}})
                 sample(size[0],size[1],angle,angle==0?0:5);
         }
         sample(3840,2160,0,3);sample(3840,2160,180,3);
         rejectsPlan(1280,720,45,new int[]{0});rejectsPlan(1280,720,0,null);
-        rejectsPlan(1280,720,90,new int[]{0,11});rejectsPlan(3840,2160,90,new int[]{0});
+        rejectsPlan(1280,720,90,new int[]{0,11});// Since B43 a UHD quarter-turn shares the UHD budget (portrait phones).
+        check(CameraCoordinates.plan(3840,2160,90,new int[]{0},null).width==2160);
+        // A logical camera is admitted only when every physical camera shares its orientation.
+        rejectsPlan(1280,720,90,new int[]{0,11},new int[]{});rejectsPlan(1280,720,90,new int[]{0,11},new int[]{90,270});
+        CameraCoordinates logical=CameraCoordinates.plan(1280,720,90,new int[]{0,11},new int[]{90,90});
+        check(logical.angle==90&&logical.width==720&&logical.height==1280);
         rejectsPlan(1279,720,90,new int[]{0});
         int n=384;ByteBuffer in=direct(n,3),out=direct(n,5);
         refused(16,16,45,in,out,out);refused(15,16,90,in,out,out);

@@ -1413,8 +1413,25 @@ Prüfungen: App 1631/0 (ohne iOS-Simulationstests), Kern 378/378, Server
     `max_dec_frame_buffering = 1`, deshalb kamen Browserbilder an.
   - Die SPS-Ergänzung, die es seit 27.11. für Windows gibt
     (`video_display_sps.rs`), gilt jetzt auch für den Android-Decoderstart.
-- **Android-Aufnahme:** Ein Findings-Ticket auf AMBOSS reproduziert sie im
-  isolierten Emulator mit synthetischen Geräten.
+- **Android-Aufnahme (TASK-0270, Emulator, B52):** Das Audio-Original
+  funktioniert: vollständiges WAV, die PCM-Prüfsummen auf Android und Host
+  stimmen überein. Video scheiterte an drei Stellen:
+  - **Logische Mehrfachkameras:** Sie wurden grundsätzlich abgelehnt („Per-frame
+    physical camera orientation required“). Die Haupt-Rück- und oft auch die
+    Frontkamera heutiger Handys sind solche Kameras, deshalb gab es weder
+    eigenes Bild noch Kamera-Original (APK B54). Zugelassen sind sie jetzt,
+    wenn alle physischen Kameras dahinter dieselbe `SENSOR_ORIENTATION` melden
+    wie die logische; ein Wechsel zwischen ihnen kann das Bild dann nicht
+    drehen. Ist eine unlesbar oder abweichend, wird weiter abgelehnt.
+    Vertragstest `CameraOrientationTest` erweitert; seine veraltete Erwartung
+    zu UHD-Vierteldrehungen (seit B43 zulässig) ist korrigiert.
+  - **1080p:** Der Software-Encoder des Emulators lehnte Baseline bei
+    1080×1920/20 Mbit/s ab. Weil die Take-Vorbereitung gemeinsam abbricht,
+    endete damit auch Audio. Auf Hardware-Encodern echter Geräte ist das
+    unbelegt; bleibt offen.
+  - **Zeitbasis:** Die virtuelle Rückkamera lag 27,8 ms vor der Systemzeit
+    (Toleranz 5 ms) bzw. hatte keine REALTIME-Zeitbasis. Das ist eine
+    Emulator-Eigenheit; die Toleranz bleibt.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
