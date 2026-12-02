@@ -1464,6 +1464,35 @@ Clients wurden per UI Automation bzw. AX gesteuert; Paul hatte das erlaubt.
     Systemzeit, deshalb zeigt dessen Gesamtwert gleichbleibend etwa 1 s.
 - **Offen:** Der verbleibende Sender- und Netzanteil (Capture-Karte,
   MF-Encoder) und die Antwort auf Schlüsselbild-Anforderungen.
+
+## Nacht 02./03.12.: Ruckeln am Sender, Mac-Empfang (TASK-0271, TASK-0272)
+
+Paul: Das Windows-Bild ruckelt auf dem Mac deutlich mehr als das
+Browserbild, und die Latenz ist schlechter. Zwei Teilaufgaben (GPT-6.2-Sol)
+haben gemessen und umgesetzt; TASK-0218 hat zusammengeführt.
+
+- **Ursache des Ruckelns: der Sender.** Alle nativen Clients sendeten die
+  Kamera mit 15 Bildern/s, der Browser mit 30. Dazu wartete jedes Livebild
+  vor dem Encodieren auf das folgende, nur um seine genaue Dauer zu kennen:
+  67 ms zusätzliche Latenz. Jetzt senden Kameras mit 30 Bildern/s und jedes
+  Bild wird sofort encodiert (`live_camera.rs`). Die Encoder verlangen eine
+  lückenlose Zeitachse; die Liveschleife führt deshalb eine eigene (jedes
+  Bild dauert so lange wie das Intervall davor) und veröffentlicht jedes
+  Paket zu seiner Aufnahmezeit. Bildschirmfreigaben bleiben bei 15 Bildern/s
+  (allein die 4K-Farbumrechnung dauert ~74 ms).
+- **Empfang auf dem Mac (TASK-0271):** Im direkten Vergleich desselben Bildes
+  war die native App schon vorher etwa gleichauf mit Brave und danach im
+  Median 12,6 ms schneller. Lokaler Anteil p50 29,2 → 18,7 ms. Behoben: Ein
+  kurz belegter Mutex beim Einreihen eines H.264-Bildes galt als Paketverlust
+  und erzwang ein Schlüsselbild; NV12 wird ohne Kopie gelesen; UI-Updates
+  pro Fenster gebündelt, der 30-Hz-Takt hält seine Phase.
+- **Mac-CPU (TASK-0272):** Farbumrechnung und Boxfilter mit NEON, RGBA ohne
+  doppelte Initialisierung. Raum 50,3 → 48,2 %, Lobby 48,3 → 43,5 %. Das
+  Ziel „deutlich weniger“ ist damit nicht erreicht; mit 30 Bildern/s je
+  Kamera verdoppelt sich zudem die Umrechnung pro Fernkamera. Nächster
+  Schritt: Umrechnung und Skalierung in VideoToolbox statt auf der CPU.
+- **Android:** Der Live-Encoder des Pixel 8 stieg nach dem Kamerawechsel aus,
+  ohne Grund in der Meldung. Die Meldung nennt jetzt den Encoderfehler.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,

@@ -333,6 +333,13 @@ async fn local_preview_and_live_share_one_source_and_live_failure_preserves_loca
     .unwrap();
     assert!(idle.worker.is_some());
     assert_eq!(count.load(Ordering::Acquire), 1);
+    // Live encodes its first picture at once; let that publication settle
+    // so the failure below hits the publishing encoder, not its setup.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !camera.state().active && camera.state().error.is_empty() {
+        assert!(Instant::now() < deadline, "live publication deadline");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let revision = camera.capture_revision().unwrap();
     camera.failed(revision, "synthetic encoder failure");
     idle.reconcile(origin, &camera, || true).await;

@@ -304,6 +304,12 @@ fn live_pictures_encode_at_once_on_a_seamless_timeline_and_publish_at_capture_ti
         codec.wait(|p| p.frames.len() > n);
         std::thread::sleep(Duration::from_millis(pause));
     }
+    // The synthetic codec records a picture just before handing its packet on.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.packet_proof().len() < 5 {
+        assert!(Instant::now() < deadline, "packet publication deadline");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let encoded: Vec<u64> = codec.snapshot().frames.iter().map(|f| f.0).collect();
     let published: Vec<u64> = worker.packet_proof().iter().map(|p| p.0).collect();
     assert_eq!(encoded.len(), 5);
