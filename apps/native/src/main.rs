@@ -637,10 +637,10 @@ fn launch_with(
                 let actor_result = tokio::select! {
                     result = &mut actor => Some(result),
                     _ = stopped => None,
-                    _ = preview_ui::forward(weak_app.clone(), preview) => None,
                     _ = playback_ui::forward(weak_app.clone(), playback.clone()) => None,
-                    _ = video_display_ui::forward(weak_app.clone(), video.clone()) => None,
-                    _ = video_display_ui::forward_screen(weak_app.clone(), received_screen.clone()) => None,
+                    _ = video_display_ui::forward(
+                        weak_app.clone(), video.clone(), received_screen.clone(), preview,
+                    ) => None,
                     _ = async {
                         #[cfg(target_os = "macos")]
                         macos_screen::normal::forward(weak_app.clone(), screen_updates).await;

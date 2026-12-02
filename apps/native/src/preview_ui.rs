@@ -2,10 +2,6 @@
 //! the newest state, so stopped/replaced sources cannot revive a cached frame.
 use super::{StudioWindow, preview};
 use slint::ComponentHandle;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 pub(crate) fn bind(
     app: &StudioWindow,
@@ -56,27 +52,12 @@ pub(crate) fn render(app: &StudioWindow, state: &preview::State) {
         None => slint::Image::default(),
     });
 }
-pub(crate) async fn forward(app: slint::Weak<StudioWindow>, hub: preview::Hub) {
-    let queued = Arc::new(AtomicBool::new(false));
-    loop {
-        if !queued.swap(true, Ordering::AcqRel) {
-            let latest = hub.clone();
-            let pending = queued.clone();
-            if let Err(error) = app.upgrade_in_event_loop(move |app| {
-                pending.store(false, Ordering::Release);
-                // Later frames are computed at the shown physical size.
-                let scale = app.window().scale_factor();
-                latest.set_target(
-                    (app.get_preview_target_width() * scale).ceil() as u32,
-                    (app.get_preview_target_height() * scale).ceil() as u32,
-                );
-                render(&app, &latest.snapshot());
-            }) {
-                eprintln!("Vorschau-UI nicht erreichbar: {error}");
-                return;
-            }
-        }
-        hub.changed().await;
-        super::video_display_ui::frame_tick().await;
-    }
+pub(crate) fn render_latest(app: &StudioWindow, hub: &preview::Hub) {
+    // Later frames are computed at the shown physical size.
+    let scale = app.window().scale_factor();
+    hub.set_target(
+        (app.get_preview_target_width() * scale).ceil() as u32,
+        (app.get_preview_target_height() * scale).ceil() as u32,
+    );
+    render(app, &hub.snapshot());
 }

@@ -151,8 +151,9 @@ impl Video {
         let inner = self.0.inner.lock().unwrap();
         let mut state = inner.state.clone();
         state.rows = inner.streams.values().map(|s| s.row.clone()).collect();
-        state.rows.sort_by_key(|r| r.peer);
         state.timing = inner.streams.values().map(|s| s.timing.clone()).collect();
+        drop(inner);
+        state.rows.sort_by_key(|r| r.peer);
         state.timing.sort_by_key(|t| t.peer);
         state
     }
@@ -380,9 +381,10 @@ impl Source {
         if unit.bytes.is_empty() || unit.bytes.len() > MAX_UNIT {
             return false;
         }
-        let Ok(mut inner) = self.video.0.inner.try_lock() else {
-            return false;
-        };
+        // A concurrent snapshot or decoder dequeue is not packet loss. The
+        // RTP reader already takes this short lock to check the source. Wait
+        // for its queue here too, or contention forces recovery at an IDR.
+        let mut inner = self.video.0.inner.lock().unwrap();
         if !inner.state.enabled || inner.state.closed || inner.state.revision != revision {
             return false;
         }
