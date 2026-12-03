@@ -1493,6 +1493,19 @@ haben gemessen und umgesetzt; TASK-0218 hat zusammengeführt.
   Schritt: Umrechnung und Skalierung in VideoToolbox statt auf der CPU.
 - **Android:** Der Live-Encoder des Pixel 8 stieg nach dem Kamerawechsel aus,
   ohne Grund in der Meldung. Die Meldung nennt jetzt den Encoderfehler.
+- **Android, Ursache (03.12., B59):** Javas `VideoEncoder.openLive` ließ nur das
+  alte feste Liveprofil zu (höchstens 640×360, genau 15 Bilder/s, genau
+  750 kbit/s). Seit Live der Verbindung folgt, scheiterte jeder neu erzeugte
+  Encoder („kurz ein Bild, dann weg“), mit 30 Bildern/s schon der erste. Die
+  Grenzen folgen jetzt den Livestufen, das Level-Hinweis passt zu Größe und
+  Rate, und die Meldung enthält den Text der Java-Ausnahme.
+- **Mac-CPU, Abschluss TASK-0272:** Ein GPU-Pfad (NV12 über IOSurface als
+  WGPU/Metal-Textur, bytegleich zur CPU-Umrechnung) war im Raum schlechter als
+  der CPU-Pfad: 54,6/59,5 % gegen 45,7/47,5 %, mehr Wakeups, mehr Last im
+  Sitzungsthread. In der Lobby brachte Metal 43,0 → 42,15 %. Beides ist nicht
+  übernommen (Branch `task218-maccpu`, e3e2126, bleibt als Referenz). Mit 30
+  Bildern/s je Fernkamera liegt der Mac im Raum bei etwa 46–50 % – also
+  doppelte Bildrate bei gleicher Last wie m32 mit 15 Bildern/s.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
