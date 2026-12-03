@@ -1506,6 +1506,32 @@ haben gemessen und umgesetzt; TASK-0218 hat zusammengeführt.
   übernommen (Branch `task218-maccpu`, e3e2126, bleibt als Referenz). Mit 30
   Bildern/s je Fernkamera liegt der Mac im Raum bei etwa 46–50 % – also
   doppelte Bildrate bei gleicher Last wie m32 mit 15 Bildern/s.
+
+## Abend 03.12.: Live-Audio-Latenz (B60, m34)
+
+Paul fragte, ob die Live-Latenz vor allem beim Ton gut optimiert ist. Sie war
+nie gemessen worden. Der Weg Mikrofon → Lautsprecher im Code (vor B60):
+
+| Stufe | Windows | macOS | Android |
+|---|---|---|---|
+| Aufnahme | ~10 ms (WASAPI-Periode) | 20 ms Puffer + bis 10 ms Abfrage | ~20 ms, AAudio ohne Low-Latency |
+| Opus 20-ms-Rahmen + Lookahead | 26,5 ms | 26,5 ms | 26,5 ms |
+| Jitterpuffer | 40–120 ms | 40–120 ms | 40–120 ms |
+| Ausgabe | 100 ms, immer voll | 3 × 20 ms + 10-ms-Abfrage | 20–40 ms |
+
+Geändert in 8b3657f:
+- Windows-Ausgabe nur bis 30 ms (mindestens drei Geräteperioden) füllen.
+- macOS/iOS-Ausgabe 3 × 13,3 ms; der AudioQueue-Callback weckt den Worker.
+- Sendetakt: Ein Paket wird höchstens 4 ms zurückgehalten. Vorher wuchs die
+  Zurückhaltung bei einer etwas schnelleren Mikrofonuhr unbegrenzt (Millisekunden
+  pro Minute, bis der 200-ms-Ring überlief).
+- Jitterpuffer: Untergrenze nach Aussetzern sinkt alle 4 s (statt 10 s),
+  Ratenkorrektur bis 0,2 % (statt 0,1 %).
+- Diagnose: Kamerakacheln tragen zusätzlich „Ton X ms“ (Senderuhr bis
+  Ausgabe-Lesekopf desselben Teilnehmers, ohne Gerätelatenz danach).
+
+Offen: Messung auf AMBOSS/PRIDE (beide nachts offline), AAudio-Aufnahme im
+Low-Latency-Modus, Opus „Low Delay“, Stille-Vorlauf beim Start.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
