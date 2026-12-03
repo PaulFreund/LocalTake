@@ -150,7 +150,7 @@ pub(super) fn thumbnail(visible: (u32, u32), color: Color, nv12: &[u8]) -> Resul
     Ok(display_frame(frame))
 }
 
-pub(super) fn display_frame(frame: preview::Frame) -> port::Frame {
+fn display_frame(frame: preview::Frame) -> port::Frame {
     port::Frame {
         width: frame.width,
         height: frame.height,

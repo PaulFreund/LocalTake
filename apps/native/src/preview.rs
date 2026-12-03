@@ -21,7 +21,7 @@ pub(crate) struct Frame {
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "preview_metal.rs"]
-pub(crate) mod metal;
+mod metal;
 
 #[derive(Clone)]
 pub(crate) struct State {
@@ -51,7 +51,7 @@ pub(crate) struct Hub {
 pub(crate) struct Sink {
     hub: Hub,
     id: Uuid,
-    recording: bool,
+    lobby: bool,
     live_revision: Option<(localtake_native_core::live::Camera, u64)>,
     local_revision: Option<u64>,
     interval_us: u64,
@@ -180,12 +180,14 @@ impl Hub {
         self.changed.notified().await;
     }
     pub(crate) fn source(&self, label: String) -> Arc<Sink> {
-        self.source_with_revision(label, None, None, true)
+        self.source_with_revision(label, None, None, false)
     }
     /// Lobby device check before a room exists: same bounded thumbnail, but
     /// about 15 fps so movement is visible. Room previews keep 5 fps.
     pub(crate) fn lobby_source(&self, label: String) -> Arc<Sink> {
-        self.source_with_revision(label, None, None, false)
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        metal::prepare();
+        self.source_with_revision(label, None, None, true)
     }
     pub(crate) fn live_source(
         &self,
@@ -203,7 +205,7 @@ impl Hub {
         label: String,
         live_revision: Option<(localtake_native_core::live::Camera, u64)>,
         local_revision: Option<u64>,
-        recording: bool,
+        lobby: bool,
     ) -> Arc<Sink> {
         let id = Uuid::new_v4();
         let mut inner = self.inner.lock().unwrap();
@@ -221,7 +223,7 @@ impl Hub {
         Arc::new(Sink {
             hub: self.clone(),
             id,
-            recording,
+            lobby,
             live_revision,
             local_revision,
             interval_us: PREVIEW_INTERVAL_US,
@@ -272,9 +274,9 @@ impl Observer for Sink {
             inner.next_us = Some(at_us.saturating_add(self.interval_us));
             (inner.revision, inner.target)
         };
-        // A preview on the original camera's capture thread keeps its CPU
-        // path, so a busy GPU cannot hold up an original.
-        if !self.recording {
+        // Metal reduces CPU load for the large lobby preview on Apple Silicon.
+        // Room previews and original capture threads use the CPU filter.
+        if self.lobby {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if settings.frame_bytes().ok() == Some(bytes.len())
                 && let Some(frame) =
