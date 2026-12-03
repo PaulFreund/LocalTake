@@ -21,7 +21,11 @@ const SPANS: usize = 82; // 120-sample minimum Opus packets, including history
 const MIN_RESERVE: usize = 1920;
 const MAX_RESERVE: usize = 5760;
 const STEP: usize = 480;
-const MAX_RATIO_DELTA: f64 = 0.001;
+/// At most 0.2 % (3.5 cents, inaudible for speech): drains 2 ms of surplus
+/// delay per second. 0.1 % left an underrun's extra reserve for minutes (03.12.).
+const MAX_RATIO_DELTA: f64 = 0.002;
+/// Stable playback after which the underrun floor drops by one step (was 10 s).
+const FLOOR_DECAY_SECONDS: usize = 4;
 
 struct Timing {
     arrival: Option<(u32, Instant)>,
@@ -75,7 +79,7 @@ impl Timing {
         let desired = 1. + (self.error * 0.000001).clamp(-MAX_RATIO_DELTA, MAX_RATIO_DELTA);
         self.ratio += (desired - self.ratio) * alpha;
         self.stable += count;
-        if self.stable >= RATE as usize * 10 {
+        if self.stable >= RATE as usize * FLOOR_DECAY_SECONDS {
             self.floor = self.floor.saturating_sub(STEP).max(MIN_RESERVE);
             self.stable = 0;
         }

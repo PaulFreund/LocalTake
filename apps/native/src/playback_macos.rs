@@ -27,7 +27,10 @@ pub(super) fn open_ios(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
 }
 
 const BUFFERS: usize = 3;
-const FRAMES: usize = 960;
+/// 13.3 ms per buffer. The worker refills a returned buffer at once, so the
+/// queue stays full: three buffers are the live output delay (40 ms; 60 ms
+/// with 20 ms buffers until 03.12.).
+const FRAMES: usize = 640;
 const BYTES: usize = FRAMES * 8;
 const OWNED: u8 = 0;
 const QUEUED: u8 = 1;
@@ -140,6 +143,9 @@ impl Callback {
         {
             self.fail(1);
         }
+        // Wake the worker now instead of at its next 10 ms poll; a wake lost
+        // between its check and its wait still ends at that poll.
+        self.signal.notify();
     }
     fn close(&self) {
         self.open.store(false, Ordering::Release);

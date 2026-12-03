@@ -5,6 +5,12 @@ use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use webrtc::{media_stream::track_local::TrackLocal, rtp_transceiver::RtpTransceiver};
 
+/// Longest a ready packet is held to even out the 20 ms cadence. A microphone
+/// clock slightly faster than the system clock delivers every packet a little
+/// early; an unbounded hold then grew by milliseconds per minute until the
+/// 200 ms packet ring overflowed (03.12.). Beyond this the schedule follows the
+/// capture clock instead.
+const MAX_HOLD: Duration = Duration::from_millis(4);
 fn deadline(
     previous: tokio::time::Instant,
     now: tokio::time::Instant,
@@ -14,7 +20,7 @@ fn deadline(
     if !continuous || now.saturating_duration_since(due) > Duration::from_millis(80) {
         now
     } else {
-        due
+        due.min(now + MAX_HOLD)
     }
 }
 
@@ -120,5 +126,24 @@ mod tests {
         let late = previous + Duration::from_secs(1);
         assert_eq!(deadline(previous, late, true), late);
         assert_eq!(deadline(previous, late, false), late);
+    }
+    #[test]
+    fn a_fast_capture_clock_cannot_build_up_a_growing_send_hold() {
+        // Packets arrive every 19.9 ms (0.5 % fast) for ten minutes.
+        let origin = tokio::time::Instant::now();
+        let mut previous = origin;
+        let mut worst = Duration::ZERO;
+        for n in 1..=30_000u64 {
+            let now = origin + Duration::from_micros(n * 19_900);
+            previous = deadline(previous, now, true);
+            worst = worst.max(previous.saturating_duration_since(now));
+        }
+        assert!(worst <= MAX_HOLD, "{worst:?}");
+        // Small capture jitter is still evened out on the 20 ms grid.
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            deadline(start, start + Duration::from_millis(17), true),
+            start + Duration::from_millis(20)
+        );
     }
 }

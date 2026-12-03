@@ -46,6 +46,9 @@ pub struct Presentation {
     /// to the current instant or physical latency compensation is applied.
     pub audio_difference_us: Option<i64>,
     pub wait_limit: bool,
+    /// Diagnostic only: sender wall clock (RTCP) to the output read head for
+    /// this peer's audio at publication; device latency after it excluded.
+    pub audio_delay_us: Option<i64>,
 }
 impl Frame {
     pub fn valid(&self, now: Instant) -> bool {

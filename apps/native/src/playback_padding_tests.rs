@@ -87,7 +87,7 @@ fn actual_com_padding_is_bracketed_in_client_frames_on_the_owner_thread() {
         });
         let client: IAudioClient = Fake(state.clone()).into();
         let before = Instant::now();
-        let result = space(&client, 3, 300);
+        let result = space(&client, 3, 3, 300);
         let after = Instant::now();
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
         assert_eq!(result.is_ok(), mode == 0);
@@ -99,4 +99,20 @@ fn actual_com_padding_is_bracketed_in_client_frames_on_the_owner_thread() {
             assert!(position.uncertainty <= after.duration_since(before));
         }
     }
+}
+#[test]
+fn live_output_is_only_topped_up_to_its_fill_target() {
+    let state = Arc::new(State {
+        thread: std::thread::current().id(),
+        mode: 0,
+        calls: AtomicUsize::new(0),
+    });
+    let client: IAudioClient = Fake(state).into();
+    // Padding 2 of a 4800-frame (100 ms) buffer: only up to the target.
+    assert_eq!(space(&client, 4800, 1440, 0).unwrap().0, 1438);
+    assert_eq!(space(&client, 4800, 2, 0).unwrap().0, 0);
+    assert_eq!(space(&client, 4800, 1, 0).unwrap().0, 0);
+    // The device period is unknown here: the 30 ms floor applies.
+    assert_eq!(fill_target(&client, 4800), RATE * TARGET_MS / 1000);
+    assert_eq!(fill_target(&client, 960), 960);
 }

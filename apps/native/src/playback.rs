@@ -119,6 +119,12 @@ impl Signal {
         #[cfg(windows)]
         self.event.signal();
     }
+    /// Wakes a waiting output worker (macOS/iOS buffer returned). Lock-free
+    /// on the caller's side: the audio callback never takes the gate.
+    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    pub(crate) fn notify(&self) {
+        self.wake.notify_all();
+    }
     #[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
     fn wait(&self, duration: Duration) {
         let guard = self.gate.lock().unwrap();

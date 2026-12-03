@@ -56,6 +56,8 @@ struct Render {
     clock: Option<clock::Clock>,
     client: IAudioClient,
     frames: u32,
+    /// Fill level kept in the endpoint buffer (see TARGET_MS).
+    target: u32,
     submitted: u64,
     position: Option<Position>,
     event: Event,
@@ -102,11 +104,13 @@ pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
     if frames == 0 || frames as usize > PCM {
         return Err("Windows-Audioausgabepuffer außerhalb des Livebudgets.");
     }
+    let target = fill_target(&client, frames);
     let render: IAudioRenderClient = native(unsafe { client.GetService() })?;
     let clock = clock::Clock::open(&client);
-    // Prime with explicit output silence; these are no recording samples.
-    native(unsafe { render.GetBuffer(frames) })?;
-    native(unsafe { render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) })?;
+    // Prime with explicit output silence up to the fill target only; these
+    // are no recording samples.
+    native(unsafe { render.GetBuffer(target) })?;
+    native(unsafe { render.ReleaseBuffer(target, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) })?;
     if signal.stopped() {
         return Err("Audioausgabe abgebrochen.");
     }
@@ -116,7 +120,8 @@ pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
         clock,
         client,
         frames,
-        submitted: u64::from(frames),
+        target,
+        submitted: u64::from(target),
         position: None,
         event,
         signal,
@@ -133,7 +138,8 @@ impl Output for Render {
         if event == WAIT_FAILED || event == WAIT_TIMEOUT || event.0 != WAIT_OBJECT_0.0 + 1 {
             return Err("Windows-Audioausgabe reagiert nicht.");
         }
-        let (available, mut position) = space(&self.client, self.frames, self.submitted)?;
+        let (available, mut position) =
+            space(&self.client, self.frames, self.target, self.submitted)?;
         position.device = self.clock.as_ref().and_then(|clock| clock.read());
         self.position = Some(position);
         Ok(Some(available))
@@ -158,13 +164,33 @@ fn submit(
     *submitted = next;
     Ok(())
 }
-fn space(client: &IAudioClient, frames: u32, submitted: u64) -> Result<(usize, Position)> {
+/// Live audio fill level: the endpoint buffer stays sized for 100 ms of
+/// scheduling slack, but is only kept this full. Filling it completely added
+/// a constant 100 ms to every remote voice on Windows (03.12.).
+const TARGET_MS: u32 = 30;
+/// Three device periods at least (10 ms each on typical shared-mode
+/// endpoints), never more than the buffer.
+fn fill_target(client: &IAudioClient, frames: u32) -> u32 {
+    let mut period = 0i64;
+    let periods = native(unsafe { client.GetDevicePeriod(Some(&mut period), None) })
+        .ok()
+        .and_then(|_| u32::try_from(period).ok())
+        .map_or(0, |hns| (u64::from(hns) * 3 * u64::from(RATE) / 10_000_000) as u32);
+    (RATE * TARGET_MS / 1000).max(periods).min(frames)
+}
+fn space(
+    client: &IAudioClient,
+    frames: u32,
+    target: u32,
+    submitted: u64,
+) -> Result<(usize, Position)> {
     let start = Instant::now();
     let padding = native(unsafe { client.GetCurrentPadding() })?;
     let observed = Instant::now();
-    let available = frames
+    frames
         .checked_sub(padding)
         .ok_or("Windows-Audioausgabepuffer ungültig.")?;
+    let available = target.min(frames).saturating_sub(padding);
     Ok((
         available as usize,
         Position {

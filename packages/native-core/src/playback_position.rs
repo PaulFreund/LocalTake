@@ -39,6 +39,36 @@ pub struct OutputHead {
     pub device: Option<DeviceHead>,
 }
 impl Audio {
+    /// Diagnostic: per peer, how long before the last output observation the
+    /// audio then consumed by the output was captured (sender wall clock via
+    /// RTCP). Includes sender, network, jitter buffer and app output buffer;
+    /// excludes device latency after the read head. Needs synced clocks.
+    pub fn audible_delays_us(&self) -> Vec<(Uuid, i64)> {
+        let Some(head) = self.0.inner.lock().unwrap().state.head.clone() else {
+            return Vec::new();
+        };
+        let Some(now_unix) = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_micros()).ok())
+        else {
+            return Vec::new();
+        };
+        let Some(observed_unix) = Instant::now()
+            .checked_duration_since(head.observed)
+            .and_then(|age| i64::try_from(age.as_micros()).ok())
+            .map(|age| now_unix - age)
+        else {
+            return Vec::new();
+        };
+        head.sources
+            .iter()
+            .filter_map(|p| {
+                let sent = p.position.sender_time?.unix_micros()?;
+                Some((p.peer, observed_unix - sent))
+            })
+            .collect()
+    }
     /// The output owner publishes an observation of its existing buffer. It
     /// must never relabel the latest write as the currently consumed sample.
     pub fn head(&self, revision: u64, head: Option<OutputHead>) {

@@ -224,7 +224,12 @@ fn delay(frame: &Frame) -> Option<slint::SharedString> {
     let total = (now - sender) / 1000;
     let local = timing.received.elapsed().as_millis();
     let held = frame.presentation.map_or(0, |p| p.held.as_millis());
-    Some(format!("Verzögerung {total} ms, davon lokal {local} ms (Lippensynchron-Halt {held} ms)").into())
+    // The same peer's audio: sender clock to the output read head (03.12.).
+    let audio = frame
+        .presentation
+        .and_then(|p| p.audio_delay_us)
+        .map_or(String::new(), |us| format!("; Ton {} ms", us / 1000));
+    Some(format!("Verzögerung {total} ms, davon lokal {local} ms (Lippensynchron-Halt {held} ms){audio}").into())
 }
 /// Physical size of the tile each source is shown in, as conversion bound.
 fn targets(app: &StudioWindow, peers: impl Iterator<Item = Uuid>, screen: bool) -> HashMap<Uuid, (u32, u32)> {

@@ -62,15 +62,33 @@ impl Pending {
         }
     }
     pub(super) fn present(&mut self, video: &Video, audio: &Audio, revision: u64) {
-        self.present_with(video, revision, |id, frame| {
-            audio.video_plan(id, frame.timing)
-        });
+        let delays = if self.0.values().any(|q| !q.is_empty()) {
+            audio.audible_delays_us()
+        } else {
+            Vec::new()
+        };
+        self.present_timed(
+            video,
+            revision,
+            |id, frame| audio.video_plan(id, frame.timing),
+            |id| delays.iter().find(|(peer, _)| *peer == id).map(|(_, us)| *us),
+        );
     }
+    #[cfg(test)]
     fn present_with(
         &mut self,
         video: &Video,
         revision: u64,
+        plan: impl FnMut(Uuid, &Frame) -> VideoPlan,
+    ) {
+        self.present_timed(video, revision, plan, |_| None);
+    }
+    fn present_timed(
+        &mut self,
+        video: &Video,
+        revision: u64,
         mut plan: impl FnMut(Uuid, &Frame) -> VideoPlan,
+        audio_delay: impl Fn(Uuid) -> Option<i64>,
     ) {
         let mut ready = Vec::with_capacity(port::PEERS);
         self.0.retain(|id, queue| {
@@ -96,6 +114,7 @@ impl Pending {
                         _ => None,
                     },
                     wait_limit: decision == VideoPlan::Wait,
+                    audio_delay_us: audio_delay(*id),
                 };
                 due = Some((queue.pop_front().unwrap(), presentation));
             }
