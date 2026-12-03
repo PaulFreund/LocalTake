@@ -315,6 +315,8 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         profile
     };
     let system_monitor = system_lifecycle::Monitor::start()?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    preview::metal::prepare();
     launch_with(base, profile, system_monitor.signal())
 }
 

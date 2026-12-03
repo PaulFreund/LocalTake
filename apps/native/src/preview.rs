@@ -1,7 +1,6 @@
 //! One replaceable preview picture, at most 1920x1080 / 30 fps, computed at the
 //! size the UI shows it (area-averaged), so the software renderer draws it 1:1
-//! without stair-steps or per-frame rescaling. No full-resolution copy, UI
-//! objects, additional source, thread or timer. Original recording is separate.
+//! without stair-steps or per-frame UI rescaling. Original recording is separate.
 use super::{
     video_encoder::Settings,
     video_source::{Color, Observer, Transfer},
@@ -20,6 +19,10 @@ pub(crate) struct Frame {
     pub(crate) at_us: u64,
     pub(crate) monochrome: bool,
 }
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "preview_metal.rs"]
+pub(crate) mod metal;
+
 #[derive(Clone)]
 pub(crate) struct State {
     pub(crate) enabled: bool,
@@ -48,6 +51,7 @@ pub(crate) struct Hub {
 pub(crate) struct Sink {
     hub: Hub,
     id: Uuid,
+    recording: bool,
     live_revision: Option<(localtake_native_core::live::Camera, u64)>,
     local_revision: Option<u64>,
     interval_us: u64,
@@ -176,12 +180,12 @@ impl Hub {
         self.changed.notified().await;
     }
     pub(crate) fn source(&self, label: String) -> Arc<Sink> {
-        self.source_with_revision(label, None, None)
+        self.source_with_revision(label, None, None, true)
     }
     /// Lobby device check before a room exists: same bounded thumbnail, but
     /// about 15 fps so movement is visible. Room previews keep 5 fps.
     pub(crate) fn lobby_source(&self, label: String) -> Arc<Sink> {
-        self.source_with_revision(label, None, None)
+        self.source_with_revision(label, None, None, false)
     }
     pub(crate) fn live_source(
         &self,
@@ -189,16 +193,17 @@ impl Hub {
         camera: localtake_native_core::live::Camera,
         revision: u64,
     ) -> Arc<Sink> {
-        self.source_with_revision(label, Some((camera, revision)), None)
+        self.source_with_revision(label, Some((camera, revision)), None, false)
     }
     pub(crate) fn idle_source(&self, label: String, revision: u64) -> Arc<Sink> {
-        self.source_with_revision(label, None, Some(revision))
+        self.source_with_revision(label, None, Some(revision), false)
     }
     fn source_with_revision(
         &self,
         label: String,
         live_revision: Option<(localtake_native_core::live::Camera, u64)>,
         local_revision: Option<u64>,
+        recording: bool,
     ) -> Arc<Sink> {
         let id = Uuid::new_v4();
         let mut inner = self.inner.lock().unwrap();
@@ -216,6 +221,7 @@ impl Hub {
         Arc::new(Sink {
             hub: self.clone(),
             id,
+            recording,
             live_revision,
             local_revision,
             interval_us: PREVIEW_INTERVAL_US,
@@ -266,6 +272,18 @@ impl Observer for Sink {
             inner.next_us = Some(at_us.saturating_add(self.interval_us));
             (inner.revision, inner.target)
         };
+        // A preview on the original camera's capture thread keeps its CPU
+        // path, so a busy GPU cannot hold up an original.
+        if !self.recording {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if settings.frame_bytes().ok() == Some(bytes.len())
+                && let Some(frame) =
+                    metal::packed((settings.width, settings.height), color, at_us, bytes, target)
+            {
+                self.publish(revision, frame);
+                return;
+            }
+        }
         let Some(frame) =
             thumbnail_with_transfer(settings, color, at_us, bytes, display_transfer(), target, true)
         else {
@@ -559,6 +577,17 @@ fn convert_bt709_row(
 use neon::convert_bt709_row;
 
 impl Matrix {
+    fn for_color(color: Color) -> Option<(Self, Transfer)> {
+        let (matrix, transfer) = match color {
+            Color::Unknown => return None,
+            Color::Bt601Limited(t) => ([76309, 104597, -25675, -53279, 132201, 16], t),
+            Color::Bt601Full(t) => ([65536, 91881, -22553, -46802, 116130, 0], t),
+            Color::Bt709Limited(t) => ([76309, 117489, -13975, -34925, 138438, 16], t),
+            Color::Bt709Full(t) => ([65536, 103206, -12276, -30679, 121609, 0], t),
+        };
+        Some((Self(matrix), transfer))
+    }
+
     fn chroma(self, [u, v]: [u8; 2]) -> [i32; 3] {
         let [_, rv, gu, gv, bu, _] = self.0;
         let (u, v) = (i32::from(u) - 128, i32::from(v) - 128);
@@ -654,16 +683,12 @@ fn box_luma_row(sums: &[u32], columns: &[u32], rows: u32, luma: &mut [u8]) {
     }
 }
 
-fn thumbnail_planes(
-    input: Nv12<'_>,
-    color: Color,
-    at_us: u64,
-    display: &[u8; 4097],
+fn thumbnail_size(
+    (w, h): (u32, u32),
     (max_w, max_h): (u32, u32),
     upscale: bool,
-) -> Frame {
-    let (w, h) = input.size;
-    let (width, height) = if u64::from(w) * u64::from(max_h) > u64::from(h) * u64::from(max_w) {
+) -> (u32, u32) {
+    if u64::from(w) * u64::from(max_h) > u64::from(h) * u64::from(max_w) {
         let width = if upscale { max_w } else { w.min(max_w) };
         (
             width,
@@ -675,7 +700,19 @@ fn thumbnail_planes(
             ((u64::from(w) * u64::from(height) / u64::from(h)) as u32).max(1),
             height,
         )
-    };
+    }
+}
+
+fn thumbnail_planes(
+    input: Nv12<'_>,
+    color: Color,
+    at_us: u64,
+    display: &[u8; 4097],
+    target: (u32, u32),
+    upscale: bool,
+) -> Frame {
+    let (w, h) = input.size;
+    let (width, height) = thumbnail_size(input.size, target, upscale);
     let upscaling = width > w || height > h;
     let rescaling = (width, height) != input.size;
     let small_boxes = rescaling && !upscaling && width > w / 2 && height > h / 2;
@@ -710,27 +747,9 @@ fn thumbnail_planes(
             .collect()
     });
     let mut lumas = vec![0_u8; if rescaling { width as usize } else { 0 }];
-    let (matrix, transfer) = match color {
-        Color::Unknown => (None, None),
-        Color::Bt601Limited(t) => (
-            Some(Matrix([76309, 104597, -25675, -53279, 132201, 16])),
-            Some(t),
-        ),
-        Color::Bt601Full(t) => (
-            Some(Matrix([65536, 91881, -22553, -46802, 116130, 0])),
-            Some(t),
-        ),
-        Color::Bt709Limited(t) => (
-            Some(Matrix([76309, 117489, -13975, -34925, 138438, 16])),
-            Some(t),
-        ),
-        Color::Bt709Full(t) => (
-            Some(Matrix([65536, 103206, -12276, -30679, 121609, 0])),
-            Some(t),
-        ),
-    };
+    let matrix = Matrix::for_color(color);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let chroma_plan = (transfer == Some(Transfer::Bt709))
+    let chroma_plan = matches!(matrix, Some((_, Transfer::Bt709)))
         .then(|| neon::ChromaPlan::new(w, width, chroma_columns.as_deref()))
         .flatten();
     let mut rgb = vec![0; width as usize * height as usize * 3];
@@ -785,8 +804,8 @@ fn thumbnail_planes(
             }
             (lumas.as_slice(), sy)
         };
-        match (matrix, transfer) {
-            (Some(matrix), Some(Transfer::Bt709)) => convert_bt709_row(
+        match matrix {
+            Some((matrix, Transfer::Bt709)) => convert_bt709_row(
                 rgb_row,
                 luma,
                 input.chroma_row(sy),
@@ -796,7 +815,7 @@ fn thumbnail_planes(
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 chroma_plan.as_ref(),
             ),
-            (Some(matrix), _) => convert_row(
+            Some((matrix, Transfer::Srgb)) => convert_row(
                 rgb_row,
                 luma,
                 input.chroma_row(sy),
@@ -804,7 +823,7 @@ fn thumbnail_planes(
                 matrix,
                 |code| ((code + 32768) >> 16) as u8,
             ),
-            (None, _) => {
+            None => {
                 for (pixel, &y) in rgb_row.iter_mut().zip(luma) {
                     *pixel = [y; 3];
                 }

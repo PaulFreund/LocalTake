@@ -10,6 +10,9 @@ use block2::RcBlock;
 use objc2_core_foundation::{CFBoolean, CFNumber, CFType};
 use std::{marker::PhantomData, ptr, rc::Rc};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::preview::metal;
+
 pub(crate) type Decoder = Codec<Native>;
 const NV12: u32 = u32::from_be_bytes(*b"420v");
 /// A 4K NV12 picture (about 12.5 MB with padding) plus headroom.
@@ -119,19 +122,36 @@ impl Session for Native {
             unsafe { &*kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder },
             CFBoolean::new(true).as_ref(),
         )]);
-        let mut raw = ptr::null_mut();
         // The handler form requires no C callback record/refcon at creation.
-        let created = unsafe {
-            VTDecompressionSessionCreate(
-                ptr::null(),
-                raw_format,
-                dict_ptr(&spec),
-                dict_ptr(&attrs),
-                ptr::null(),
-                &mut raw,
-            )
+        let create = |attributes| {
+            let mut raw = ptr::null_mut();
+            let code = unsafe {
+                VTDecompressionSessionCreate(
+                    ptr::null(),
+                    raw_format,
+                    dict_ptr(&spec),
+                    attributes,
+                    ptr::null(),
+                    &mut raw,
+                )
+            };
+            (code, unsafe { Retained::adopt(raw) })
         };
-        self.registration = unsafe { Retained::adopt(raw) }.map(|session| Registration {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (created, session) = {
+            let (code, session) = create(dict_ptr(&metal::pixel_buffer_attributes(&pixel)));
+            if code == 0 && session.is_some() {
+                (code, session)
+            } else {
+                if let Some(partial) = session {
+                    unsafe { VTDecompressionSessionInvalidate(partial.raw()) };
+                }
+                create(dict_ptr(&attrs))
+            }
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let (created, session) = create(dict_ptr(&attrs));
+        self.registration = session.map(|session| Registration {
             session,
             format: owned_format,
             coded,
@@ -144,7 +164,7 @@ impl Session for Native {
         let mut value = ptr::null();
         let copied = unsafe {
             VTSessionCopyProperty(
-                raw,
+                registration.session.raw(),
                 kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                 ptr::null(),
                 &mut value,
@@ -159,7 +179,6 @@ impl Session for Native {
         }) {
             return Err("Apple-Hardwaredekoder nicht bestätigt.");
         }
-        let _ = registration;
         Ok(())
     }
     fn decode(&mut self, avc: &[u8], token: i64) -> Result<Output<Image>> {
@@ -273,34 +292,14 @@ impl Session for Native {
         {
             return Err("Apple-Dekoder liefert kein bestätigtes NV12.");
         }
-        status(unsafe { CVPixelBufferLockBaseAddress(raw, 1) })?;
-        struct Lock<'a> {
-            image: &'a Retained,
-            active: bool,
-        }
-        impl Drop for Lock<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    let _ = unsafe { CVPixelBufferUnlockBaseAddress(self.image.raw(), 1) };
-                }
-            }
-        }
-        let mut lock = Lock {
-            image: &image.0,
-            active: true,
-        };
-        let (size, ys, uvs, y, uv) = unsafe {
+        let (size, ys, uvs) = unsafe {
             (
                 CVPixelBufferGetDataSize(raw),
                 CVPixelBufferGetBytesPerRowOfPlane(raw, 0),
                 CVPixelBufferGetBytesPerRowOfPlane(raw, 1),
-                CVPixelBufferGetBaseAddressOfPlane(raw, 0).cast::<u8>(),
-                CVPixelBufferGetBaseAddressOfPlane(raw, 1).cast::<u8>(),
             )
         };
         if size > MAX_BUFFER
-            || y.is_null()
-            || uv.is_null()
             || h == 0
             || h % 2 != 0
             || w == 0
@@ -317,10 +316,58 @@ impl Session for Native {
             extent(ys, h).ok_or("Apple-NV12-Überlauf.")?,
             extent(uvs, h / 2).ok_or("Apple-NV12-Überlauf.")?,
         );
-        if yn > size || uvn > size {
+        // Core Video reports zero aggregate bytes for separately backed planes.
+        // In that case the checked dimensions and strides still bound each plane.
+        if yn + uvn > MAX_BUFFER || (size != 0 && (yn > size || uvn > size)) {
             return Err("Apple-NV12-Bereich nicht bestätigt.");
         }
         let color = color(raw, &format.sps);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if format.width >= 48
+            && format.height >= 48
+            && format.width as usize <= w
+            && format.height as usize <= h
+            && format.width % 2 == 0
+            && format.height % 2 == 0
+        {
+            let target = crate::video_display::display_target();
+            if let Some(frame) = unsafe {
+                metal::pixel_buffer(
+                    &image.0,
+                    (w, h),
+                    (format.width, format.height),
+                    color,
+                    target,
+                )
+            } {
+                return Ok(super::super::h264::display_frame(frame));
+            }
+        }
+        status(unsafe { CVPixelBufferLockBaseAddress(raw, 1) })?;
+        struct Lock<'a> {
+            image: &'a Retained,
+            active: bool,
+        }
+        impl Drop for Lock<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = unsafe { CVPixelBufferUnlockBaseAddress(self.image.raw(), 1) };
+                }
+            }
+        }
+        let mut lock = Lock {
+            image: &image.0,
+            active: true,
+        };
+        let (y, uv) = unsafe {
+            (
+                CVPixelBufferGetBaseAddressOfPlane(raw, 0).cast::<u8>(),
+                CVPixelBufferGetBaseAddressOfPlane(raw, 1).cast::<u8>(),
+            )
+        };
+        if y.is_null() || uv.is_null() {
+            return Err("Apple-NV12-Puffer überschreitet das Empfangslimit.");
+        }
         let result = unsafe {
             pixels(
                 (format.width, format.height),
