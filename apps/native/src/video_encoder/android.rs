@@ -34,10 +34,39 @@ fn diagnostic(message: std::fmt::Arguments<'_>) {
         );
     }
 }
+thread_local! {
+    /// Text of the last Java exception this worker thread cleared. Error is
+    /// Copy and carries no text; the live owner reports on this same thread
+    /// (Pixel 8, 03.12.: "Android-Encoder-JNI fehlgeschlagen" said nothing).
+    static LAST_EXCEPTION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+/// Takes the text of the last Java exception cleared on this thread.
+pub(crate) fn take_last_exception() -> Option<String> {
+    LAST_EXCEPTION.with(|last| last.borrow_mut().take())
+}
 fn clear(env: &mut JNIEnv<'_>) -> Result<bool> {
     let pending = java(env.exception_check())?;
     if pending {
+        let thrown = env.exception_occurred();
         java(env.exception_clear())?;
+        // Describe it only after clearing; a failing description is dropped.
+        // Local references are released explicitly: clear() also runs outside
+        // a local frame on this permanently attached worker thread.
+        let text = thrown.ok().filter(|t| !t.is_null()).and_then(|thrown| {
+            let described = env
+                .call_method(&thrown, "toString", "()Ljava/lang/String;", &[])
+                .and_then(|v| v.l());
+            let _ = env.delete_local_ref(thrown);
+            let s = JString::from(described.ok()?);
+            let text = env.get_string(&s).ok().map(String::from);
+            let _ = env.delete_local_ref(s);
+            text
+        });
+        let _ = env.exception_clear();
+        if let Some(text) = text {
+            let text: String = text.chars().filter(|c| !c.is_control()).take(160).collect();
+            LAST_EXCEPTION.with(|last| *last.borrow_mut() = Some(text));
+        }
     }
     Ok(pending)
 }

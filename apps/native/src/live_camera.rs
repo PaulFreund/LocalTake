@@ -368,7 +368,14 @@ impl Mailbox {
         // configuration, 27.11.); otherwise name the encoder's own error
         // (Pixel 8, 02.12.: the generic text alone left no cause).
         let reported = self.camera.state().error;
-        let cause = if reported.is_empty() { error.to_string() } else { reported };
+        #[allow(unused_mut)]
+        let mut cause = if reported.is_empty() { error.to_string() } else { reported };
+        // Android: the Java exception behind a JNI failure, cleared on this
+        // same worker thread (03.12.: the code alone named no cause).
+        #[cfg(target_os = "android")]
+        if let Some(thrown) = super::video_encoder::android::take_last_exception() {
+            cause = format!("{cause} {}", thrown.chars().take(100).collect::<String>());
+        }
         self.camera.failed(
             revision,
             &format!(

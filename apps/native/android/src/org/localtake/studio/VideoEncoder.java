@@ -36,16 +36,32 @@ public final class VideoEncoder {
     public static VideoEncoder open(int width,int height,int fps,int bitrate,String exactName) throws Exception {
         return open(width,height,fps,bitrate,exactName,false,false);
     }
+    // The live bounds follow the adaptive steps in live_camera.rs: the encoder
+    // rate follows the link and the size steps up (Paul, 25.11.); cameras send
+    // 30 fps (03.12.). The old fixed 640x360/15 fps/750 kbit/s guard refused
+    // every adapted or recreated live encoder on the Pixel 8 (02./03.12.).
     public static VideoEncoder openLive(int width,int height,int fps,int bitrate,String exactName) throws Exception {
-        if(width>640||height>360||fps!=15||bitrate!=750000)throw new IllegalArgumentException("Live profile");
+        if(Math.max(width,height)>1920||Math.min(width,height)>1080||fps!=30
+                ||bitrate<150000||bitrate>5000000)throw new IllegalArgumentException("Live profile");
         return open(width,height,fps,bitrate,exactName,true,false);
     }
     public static VideoEncoder openScreen(int width,int height,int fps,int bitrate,String exactName) throws Exception {
         return open(width,height,fps,bitrate,exactName,false,true);
     }
     public static VideoEncoder openScreenLive(int width,int height,int fps,int bitrate,String exactName) throws Exception {
-        if(width>640||height>360||fps!=15||bitrate!=750000)throw new IllegalArgumentException("Screen Live profile");
+        if(Math.max(width,height)>3840||Math.min(width,height)>2160||fps!=15
+                ||bitrate<300000||bitrate>16000000)throw new IllegalArgumentException("Screen Live profile");
         return open(width,height,fps,bitrate,exactName,true,true);
+    }
+    /** Smallest AVC level carrying this picture size and rate (the room admits up to 5.1). */
+    static int liveLevel(int width,int height,int fps) {
+        long frame=(long)((width+15)/16)*((height+15)/16), rate=frame*fps;
+        if(frame<=3600&&rate<=108000)return MediaCodecInfo.CodecProfileLevel.AVCLevel31;
+        if(frame<=5120&&rate<=216000)return MediaCodecInfo.CodecProfileLevel.AVCLevel32;
+        if(frame<=8192&&rate<=245760)return MediaCodecInfo.CodecProfileLevel.AVCLevel4;
+        if(frame<=8704&&rate<=522240)return MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+        if(frame<=22080&&rate<=589824)return MediaCodecInfo.CodecProfileLevel.AVCLevel5;
+        return MediaCodecInfo.CodecProfileLevel.AVCLevel51;
     }
     private static VideoEncoder open(int width,int height,int fps,int bitrate,String exactName,boolean live,boolean screen) throws Exception {
         // Screen and camera quarter-turns use the same UHD pixel/plane budget;
@@ -59,8 +75,8 @@ public final class VideoEncoder {
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
         format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
         // This is a codec hint, never proof: the live Source still admits the
-        // actual SPS constraint bits and level <= 3.1 before publishing a frame.
-        if(live)format.setInteger(MediaFormat.KEY_LEVEL,MediaCodecInfo.CodecProfileLevel.AVCLevel31);
+        // actual SPS constraint bits and level <= 5.1 before publishing a frame.
+        if(live)format.setInteger(MediaFormat.KEY_LEVEL,liveLevel(width,height,fps));
         format.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2);
         format.setInteger(MediaFormat.KEY_COLOR_STANDARD,MediaFormat.COLOR_STANDARD_BT709);
