@@ -117,7 +117,7 @@ fn native_peer_disconnect_joins_playback_before_identity_unlock_then_resumes_fre
 }
 
 #[test]
-fn native_peer_without_sources_blocks_real_prepare_without_arming_capture() {
+fn native_peer_without_sources_is_excluded_while_host_records() {
     pump::headless(|clock| {
         let room = connected(true);
         let (main, p, lease) = room.setup(false);
@@ -125,37 +125,38 @@ fn native_peer_without_sources_blocks_real_prepare_without_arming_capture() {
         peer.linked(&room, clock);
         let codec = Factory::new(settings());
         let (_, channel) = original(&room, &main, &codec);
-        clock.step(Duration::ZERO);
-        room.until(clock, "host readiness with unavailable peer", || {
-            room.state.borrow().recorder.source_ready
-        });
-        room.send(Command::RecordPrepare {
-            command_id: Uuid::new_v4(),
-        });
-        room.until(clock, "unready peer rejected by real coordinator", || {
-            room.state.borrow().error == localtake_native_core::Error::Rejected.to_string()
-        });
-        assert!(room.state.borrow().recorder.recording_id.is_none());
-        assert!(!channel.bound_for_test());
-        assert!(p.0.borrow().probes.is_empty());
-        assert_eq!(codec.creates(), 0);
-        no_original_segments(&room.root.path().join("archive"));
-        peer.close(clock);
-        room.until(clock, "peer departure before original", || {
-            room.state
-                .borrow()
-                .participants
-                .iter()
-                .filter(|p| p.connected)
-                .count()
-                == 1
-        });
         let id = room.prepare(&channel, clock);
+        no_original_segments(&room.root.path().join("archive"));
         p.complete(0, Ok(()));
         room.recording(&codec, &p, 0, clock);
+        let host_id = room.saved.credentials.participant_id;
+        let guest_id = peer.saved.credentials.participant_id;
+        room.until(
+            clock,
+            "healthy host recording with excluded peer still connected",
+            || {
+                let state = room.state.borrow();
+                state.room_take.as_ref().is_some_and(|take| {
+                    take.id == id
+                        && take.participants == [host_id]
+                        && take
+                            .excluded
+                            .get(&guest_id)
+                            .is_some_and(|reason| !reason.is_empty())
+                }) && state
+                    .participants
+                    .iter()
+                    .any(|member| member.id == guest_id && member.connected)
+            },
+        );
+        assert!(peer.state.borrow().recorder.recording_id.is_none());
         room.stop(id, &channel, clock);
         assert_eq!(room.completion(id).sources[0].state, SourceState::Saved);
+        assert!(peer.state.borrow().recorder.recording_id.is_none());
+        assert_eq!(p.picks(), 1);
         room.unchanged();
+        peer.unchanged();
+        peer.close(clock);
         room.close(main, lease, clock);
     });
 }
