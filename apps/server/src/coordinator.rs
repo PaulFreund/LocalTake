@@ -1279,7 +1279,6 @@ impl Coordinator {
         member.peer.ready = false;
         member.peer.archive_ready = false;
         if member.peer.recording.is_none()
-            && room.archive_destination_id.as_deref() != Some(&identity.participant_id)
             && room
                 .take
                 .as_ref()

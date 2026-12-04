@@ -238,9 +238,12 @@ impl Checkpoint {
                 .count()
                 <= 1
             && self.archive_destination_id.as_ref().is_none_or(|id| {
-                self.participants
-                    .iter()
-                    .any(|member| member.host && &member.id == id)
+                protocol::valid_id(id)
+                    && self
+                        .participants
+                        .iter()
+                        .find(|member| &member.id == id)
+                        .is_none_or(|member| member.host)
             })
             && self.commands.len() <= 256
             && self.commands.iter().all(|id| protocol::valid_id(id))
