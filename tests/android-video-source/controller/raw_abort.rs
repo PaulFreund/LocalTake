@@ -158,7 +158,7 @@ pub(super) fn test(app: AndroidApp, id: &str, generation: i32, mode: &str, trace
                 predecessor=Some(active_abort::restored(&app,&archive,old,&room,&tree)?);
             }
             wait(&mut port.state,Phase::Idle).await?;
-            let mut take=RecorderTake{id:Uuid::new_v4(),command_id:Uuid::new_v4(),created_at:"2026-11-08T00:00:00Z".into(),phase:"preparing".into(),participants:vec![room.credentials.participant_id],ready:vec![],start_at:None,stop_at:None};
+            let mut take=RecorderTake{id:Uuid::new_v4(),command_id:Uuid::new_v4(),created_at:"2026-11-08T00:00:00Z".into(),phase:"preparing".into(),participants:vec![room.credentials.participant_id],ready:vec![],excluded:Default::default(),start_at:None,stop_at:None,markers:vec![]};
             let plan=clock.prepare_take(room.credentials.room_id,room.credentials.participant_id,take.clone()).map_err(|_|Error::Timestamp)?;
             observed_recording=Some(plan.recording_id());
             driver.send(recording::Input::Prepare{plan:plan.clone(),quality:Quality::P720}).await.map_err(|_|Error::Thread)?;

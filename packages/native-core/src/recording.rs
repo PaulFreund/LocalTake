@@ -532,6 +532,10 @@ impl Session {
             self.interrupt("Aufnahmeauftrag im wiederverbundenen Raum fehlt.");
             return;
         };
+        if let Some(reason) = take.excluded.get(&participant_id) {
+            self.interrupt(reason);
+            return;
+        }
         match take.phase.as_str() {
             "preparing" if active.started.is_none() => {}
             "recording" if active.started.is_some() => {}

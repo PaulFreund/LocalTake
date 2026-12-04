@@ -36,9 +36,10 @@ pub(crate) fn room() -> RoomState {
             id: Uuid::new_v4(),
             created_at: "2026-11-04T00:00:00.000Z".into(),
             command_id: Uuid::new_v4(),
-            phase: "preparing".into(),
+            phase: "recording".into(),
             participants: peers.iter().map(|p| p.id).collect(),
-            ready: vec![],
+            ready: peers.iter().map(|p| p.id).collect(),
+            excluded: Default::default(),
             start_at: None,
             stop_at: None,
             markers: Vec::new(),
@@ -58,6 +59,7 @@ pub(crate) fn remember_recording(a: &Archive, r: &Recording) {
     let take = state.take.as_mut().unwrap();
     take.id = r.recording_id;
     take.participants = state.peers.iter().map(|p| p.id).collect();
+    take.ready.clone_from(&take.participants);
     a.remember_session(&state, r.participant_id, |_| {})
         .unwrap();
 }
@@ -172,6 +174,7 @@ fn session_roster_conflicts_never_replace_members_room_time_or_existing_invalid_
         match variant {
             0 => {
                 state.take.as_mut().unwrap().participants.pop();
+                state.take.as_mut().unwrap().ready.pop();
             }
             1 => state.room_id = Uuid::new_v4(),
             2 => state.take.as_mut().unwrap().created_at = "2026-11-04T01:00:00Z".into(),
@@ -194,6 +197,41 @@ fn session_roster_conflicts_never_replace_members_room_time_or_existing_invalid_
             assert!(entries[0].manifest.is_none() && entries[0].issue.is_some());
         }
     }
+}
+
+#[test]
+fn archive_only_host_freezes_the_final_writer_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let mut state = room();
+    let host = own(&state);
+    let guest = state.peers[1].id;
+    let take = state.take.as_mut().unwrap();
+    take.phase = "preparing".into();
+    take.ready = vec![guest];
+    assert!(
+        archive
+            .remember_session(&state, host, |_| {})
+            .unwrap()
+            .is_none()
+    );
+
+    let take = state.take.as_mut().unwrap();
+    take.phase = "recording".into();
+    take.participants = vec![guest];
+    let manifest = archive
+        .remember_session(&state, host, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.participants.len(), 1);
+    assert_eq!(manifest.participants[0].id, guest);
+    assert_eq!(manifest.participants[0].role, "guest");
+    assert_eq!(
+        archive
+            .remember_session(&state, host, |_| panic!("already saved"))
+            .unwrap(),
+        Some(manifest)
+    );
 }
 
 #[test]

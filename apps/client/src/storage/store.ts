@@ -1011,15 +1011,17 @@ export class LocalStore {
   async event(
     recording: RecordingMeta,
     event: { type: string; localMs: number; [key: string]: unknown },
+    eventId: string = crypto.randomUUID(),
   ) {
     recordingEventSchema.parse(event);
+    const name = `${idSchema.parse(eventId)}.json`;
     const base = await this.participant(
       recording.recordingId,
       recording.participantId,
     );
     await writeJson(
       await directory(base, ["events"], true, this.writerDirectories),
-      `${crypto.randomUUID()}.json`,
+      name,
       event,
       this.options.onWriteProgress,
     );

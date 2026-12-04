@@ -67,7 +67,7 @@ impl SessionManifest {
                 .iter()
                 .filter(|p| p.role == "host")
                 .count()
-                != 1
+                > 1
             || self.participants.iter().any(|p| {
                 p.id.is_nil()
                     || !bounded(&p.name, 60)
@@ -98,7 +98,7 @@ impl SessionManifest {
             && self
                 .participants
                 .iter()
-                .any(|p| p.id == own && p.role == "host")
+                .all(|p| (p.id == own) == (p.role == "host"))
     }
 }
 #[derive(Clone, Serialize)]
@@ -143,7 +143,11 @@ pub(crate) fn admitted(state: &RoomState, own: Uuid) -> Result<bool> {
     {
         return Err(OriginalError::Invalid);
     }
-    let Some(take) = &state.take else {
+    let Some(take) = state
+        .take
+        .as_ref()
+        .filter(|take| matches!(take.phase.as_str(), "recording" | "stopping" | "done"))
+    else {
         return Ok(false);
     };
     take.validate_shape().map_err(|_| OriginalError::Invalid)?;
@@ -151,7 +155,6 @@ pub(crate) fn admitted(state: &RoomState, own: Uuid) -> Result<bool> {
         return Err(OriginalError::Invalid);
     }
     Ok(state.archive_destination_id == Some(own)
-        && take.participants.contains(&own)
         && state
             .peers
             .iter()

@@ -75,6 +75,7 @@ pub(super) fn test(app: AndroidApp, mode: &str, out: &mut Outcome) -> Result<()>
         phase: "preparing".into(),
         participants: vec![participant],
         ready: vec![],
+        excluded: Default::default(),
         start_at: None,
         stop_at: None,
         markers: Vec::new(),

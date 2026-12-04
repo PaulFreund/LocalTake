@@ -4,6 +4,8 @@ import { LocalStore } from "../apps/client/src/storage/store.js";
 import { backgroundStorage } from "../apps/client/src/storage/activity.js";
 import type {
   RoomState,
+  RoomTake,
+  ServerMessage,
   SessionManifest,
 } from "../packages/protocol/src/index.js";
 import type { Transfer } from "../apps/client/src/transfer/manager.js";
@@ -155,6 +157,180 @@ async function deletedOriginals() {
     (studio as unknown as { maintain(): Promise<void> }).maintain();
   return { studio, probe, maintain, store, root, manifest };
 }
+
+async function groupStart() {
+  const { studio, store } = await deletedOriginals();
+  vi.stubGlobal("isSecureContext", true);
+  vi.spyOn(store, "preflight").mockResolvedValue(undefined);
+  const own = studio.room.credentials!.participantId;
+  const other = crypto.randomUUID();
+  const take: RoomTake = {
+    id: crypto.randomUUID(),
+    commandId: crypto.randomUUID(),
+    createdAt: "2026-12-04T20:01:02.000Z",
+    phase: "preparing",
+    participants: [own, other],
+    ready: [],
+  };
+  const session = {
+    meta: { recordingId: take.id, trackIds: [] },
+    prepare: vi.fn(async () => {}),
+    start: vi.fn(async (_start?: number) => {}),
+    stop: vi.fn(async () => {}),
+    addEventListener: vi.fn(),
+  };
+  const newRecording = vi.fn(() => session);
+  const send = vi.fn(() => true);
+  Object.assign(studio, {
+    armed: true,
+    probePassed: true,
+    optedOut: false,
+    newRecording,
+    preparationRevision: 0,
+    preparation: null,
+    initializing: null,
+    diagnostics: { record: vi.fn() },
+    wake: vi.fn(),
+    adoptRoomQuality: vi.fn(),
+  });
+  Object.assign(studio.room, {
+    send,
+    clock: { serverToLocal: (stamp: number) => stamp },
+  });
+  const message = (value: ServerMessage) =>
+    (
+      studio as unknown as { message(message: ServerMessage): Promise<void> }
+    ).message(value);
+  const prepare = async () => {
+    studio.room.state!.take = take;
+    await message({ type: "record.prepare", take });
+  };
+  const authorize = async (participants: string[]) => {
+    const active: RoomTake = {
+      ...take,
+      phase: "recording",
+      participants,
+      ready: participants,
+      startAt: performance.now() + 100,
+    };
+    studio.room.state!.take = active;
+    await message({ type: "record.start", take: active });
+    return active;
+  };
+  return {
+    studio,
+    own,
+    other,
+    take,
+    session,
+    send,
+    prepare,
+    authorize,
+    message,
+    newRecording,
+  };
+}
+
+it("keeps a late joining participant out of both preparation and recording", async () => {
+  vi.useFakeTimers();
+  const f = await groupStart();
+  f.take.participants = [f.other];
+  await f.prepare();
+  await f.authorize([f.other]);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(f.newRecording).not.toHaveBeenCalled();
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("starts the same prepared writer once when another participant is excluded", async () => {
+  vi.useFakeTimers();
+  const f = await groupStart();
+  await f.prepare();
+  const active = await f.authorize([f.own]);
+  await f.message({ type: "record.start", take: active });
+  await vi.advanceTimersByTimeAsync(200);
+  expect(f.newRecording).toHaveBeenCalledOnce();
+  expect(f.session.prepare).toHaveBeenCalledOnce();
+  expect(f.session.start).toHaveBeenCalledExactlyOnceWith(active.startAt);
+});
+
+it.each(["stop", "withdrawal"])(
+  "releases an admitted writer after %s before the start timer",
+  async (reason) => {
+    vi.useFakeTimers();
+    const f = await groupStart();
+    await f.prepare();
+    await f.authorize([f.own]);
+    if (reason === "stop") {
+      await f.message({
+        type: "record.stop",
+        recordingId: f.take.id,
+        commandId: crypto.randomUUID(),
+      });
+    } else {
+      f.studio.arm(false);
+    }
+    await vi.advanceTimersByTimeAsync(200);
+    expect(f.session.start).not.toHaveBeenCalled();
+    expect(f.session.stop).toHaveBeenCalledOnce();
+    expect(f.send).toHaveBeenCalledWith({
+      type: "record.status",
+      status: { recordingId: f.take.id, state: "failed", sources: [] },
+    });
+  },
+);
+
+it("keeps the host's unsent stop command for the same take after reconnecting", async () => {
+  const f = await groupStart();
+  await f.authorize([f.other]);
+  const state = f.studio.room.state!;
+  Object.assign(f.studio, {
+    recordManifest: vi.fn(),
+    refreshSync: vi.fn(async () => {}),
+  });
+  f.send.mockReturnValueOnce(false);
+  await f.studio.record();
+  expect(f.studio.notice).toContain("beim Wiederverbinden");
+  const requested = f.send.mock.calls.at(0);
+  await f.message({
+    type: "welcome",
+    state,
+    participantId: f.own,
+    iceServers: [],
+    serverEpoch: "test",
+  });
+  expect(f.send.mock.calls.at(1)).toEqual(requested);
+  state.take = { ...state.take!, phase: "stopping" };
+  await f.message({ type: "room.state", state });
+  expect(f.studio.notice).toContain("bestätigt");
+});
+
+it("retries a marker after a failed write and deduplicates a committed marker", async () => {
+  const f = await groupStart();
+  const active = await f.authorize([f.other]);
+  active.markers = [
+    { id: crypto.randomUUID(), kind: "B", seconds: 2, by: f.other },
+  ];
+  const marker = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+  Object.assign(f.studio, {
+    storedMarkers: new WeakMap(),
+    recording: { meta: f.session.meta, marker },
+  });
+  const persist = () =>
+    (
+      f.studio as unknown as { storeMarkers(take: RoomTake): void }
+    ).storeMarkers(active);
+
+  persist();
+  persist();
+  expect(marker).toHaveBeenCalledOnce();
+  await Promise.resolve();
+  persist();
+  await Promise.resolve();
+  persist();
+  expect(marker).toHaveBeenCalledTimes(2);
+  expect(marker).toHaveBeenLastCalledWith(active.markers[0]);
+});
 
 it("starts the initial check after old originals are manually deleted, preserving their missing state", async () => {
   const f = await deletedOriginals();

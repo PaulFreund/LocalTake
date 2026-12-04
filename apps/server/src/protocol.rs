@@ -162,11 +162,12 @@ fn recording(value: &mut Value) -> Result<(), InvalidMessage> {
     let obj = value.as_object_mut().ok_or(InvalidMessage)?;
     required(obj, "recordingId", id)?;
     required(obj, "state", status)?;
+    let saved = obj["state"] == "saved";
     let sources = obj
         .get_mut("sources")
         .and_then(Value::as_array_mut)
         .ok_or(InvalidMessage)?;
-    if sources.len() > 16 {
+    if sources.len() > 16 || (saved && sources.is_empty()) {
         return Err(InvalidMessage);
     }
     for source in sources {
@@ -408,6 +409,8 @@ pub struct Take {
     pub phase: &'static str,
     pub participants: Vec<String>,
     pub ready: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub excluded: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -10,6 +10,7 @@ fn take(own: Uuid, phase: &str) -> RecorderTake {
         phase: phase.into(),
         participants: vec![own],
         ready: vec![own],
+        excluded: Default::default(),
         start_at: (phase != "preparing").then_some(1000.),
         stop_at: None,
         markers: Vec::new(),

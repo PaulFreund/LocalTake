@@ -416,8 +416,86 @@ describe("coordinator over real WebSockets", () => {
         ),
     );
     host.send({ type: "record.prepare", commandId: randomUUID() });
-    expect(await host.wait((m) => m.type === "error")).toMatchObject({
-      message: "Guest: Speicherordner nicht freigegeben",
+    expect(await host.wait((m) => m.type === "record.prepare")).toMatchObject({
+      take: {
+        participants: [f.host.participantId],
+        excluded: {
+          [credentials.participantId]: "Speicherordner nicht freigegeben",
+        },
+      },
+    });
+  });
+  it("starts only prepared writers when the archive host opts out and a source fails", async () => {
+    const f = await fixture();
+    const goodId = await f.join();
+    const badId = await f.join();
+    const host = await f.connect(f.host, "Host");
+    const good = await f.connect(goodId, "Mikrofon bereit");
+    const bad = await f.connect(badId, "Kamera defekt");
+    const controlsOutsideRoster: string[] = [];
+    bad.ws.on("message", (raw) => {
+      const message: ServerMessage = JSON.parse(raw.toString());
+      if (message.type === "record.start") controlsOutsideRoster.push("failed");
+    });
+    host.send({
+      type: "ready",
+      ready: false,
+      archiveReady: true,
+      reason: "Nur Archiv",
+    });
+    good.send({ type: "ready", ready: true });
+    bad.send({ type: "ready", ready: true });
+    await host.wait(
+      (m) =>
+        m.type === "room.state" &&
+        m.state.peers.length === 3 &&
+        m.state.peers.filter((p) => p.ready).length === 2 &&
+        m.state.peers.some(
+          (p) => p.id === f.host.participantId && !!p.archiveReady,
+        ),
+    );
+    host.send({ type: "record.prepare", commandId: randomUUID() });
+    const prepare = await good.wait((m) => m.type === "record.prepare");
+    if (prepare.type !== "record.prepare") throw new Error("Wrong message");
+    const recordingId = prepare.take.id;
+    const late = await f.connect(await f.join(), "Spät beigetreten");
+    late.ws.on("message", (raw) => {
+      const message: ServerMessage = JSON.parse(raw.toString());
+      if (message.type === "record.start" || message.type === "record.prepare")
+        controlsOutsideRoster.push("late");
+    });
+    const confirm = {
+      type: "record.ready",
+      recordingId,
+      ready: true,
+      prepared: true,
+    };
+    late.send(confirm);
+    good.send(confirm);
+    bad.send({
+      type: "record.ready",
+      recordingId,
+      ready: false,
+      reason: "Kameraformat",
+    });
+    expect(await good.wait((m) => m.type === "record.start")).toMatchObject({
+      take: {
+        participants: [goodId.participantId],
+        ready: [goodId.participantId],
+        excluded: {
+          [badId.participantId]: "Kameraformat",
+          [f.host.participantId]: "Nur Archiv",
+        },
+      },
+    });
+    for (const peer of [host, bad, late])
+      await peer.wait(
+        (m) => m.type === "room.state" && m.state.take?.phase === "recording",
+      );
+    expect(controlsOutsideRoster).toEqual([]);
+    host.send({ type: "record.stop", commandId: randomUUID(), recordingId });
+    expect(await good.wait((m) => m.type === "record.stop")).toMatchObject({
+      recordingId,
     });
   });
   it("ends a stopping take when an offline participant cannot report back", async () => {
@@ -446,9 +524,23 @@ describe("coordinator over real WebSockets", () => {
         prepared: true,
       });
     await host.wait((m) => m.type === "record.start");
+    const source = {
+      trackId: randomUUID(),
+      label: "Synthetic audio",
+      kind: "audio",
+      state: "saved",
+      savedSeconds: 1,
+      capturedSeconds: 1,
+      bytes: 42,
+      segments: 1,
+    };
     const status = (state: "recording" | "saved") => ({
       type: "record.status",
-      status: { recordingId, state, sources: [] },
+      status: {
+        recordingId,
+        state,
+        sources: state === "saved" ? [source] : [],
+      },
     });
     guest.send(status("recording"));
     await host.wait(

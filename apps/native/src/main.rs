@@ -1066,9 +1066,15 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
             && !state.busy
             && host
             && state.archive.available
-            && state.clock.synchronized
-            && state.recorder.source_ready
-            && matches!(state.recorder.phase, Phase::Idle | Phase::Finished)
+            && ((state.clock.synchronized && state.recorder.source_ready)
+                || state
+                    .participants
+                    .iter()
+                    .any(|p| p.role == "guest" && p.connected && p.ready))
+            && matches!(
+                state.recorder.phase,
+                Phase::Idle | Phase::Finished | Phase::Unavailable
+            )
             && state
                 .room_take
                 .as_ref()
@@ -1121,8 +1127,26 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
                 .join("\n")
         })
         .unwrap_or_default();
+    let excluded = state
+        .room_take
+        .as_ref()
+        .map(|take| {
+            take.excluded
+                .iter()
+                .map(|(id, reason)| {
+                    let name = state
+                        .participants
+                        .iter()
+                        .find(|peer| peer.id == *id)
+                        .map_or("Teilnehmer", |peer| peer.name.as_str());
+                    format!("{name} nimmt nicht auf: {reason}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
     app.set_recording_status(
-        format!("{label}\n{}\n{saved}", state.recorder.reason)
+        format!("{label}\n{}\n{saved}\n{excluded}", state.recorder.reason)
             .trim()
             .into(),
     );
@@ -1170,11 +1194,14 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         ("Verbindung unterbrochen".into(), 2)
     } else if !state.archive.available {
         ("Noch nicht bereit: Aufnahmeordner fehlt".into(), 2)
-    } else if !state.recorder.source_ready {
-        ("Noch nicht bereit: keine Kamera und kein Mikrofon gewählt".into(), 2)
+    } else if !state.recorder.source_ready && !app.get_can_prepare() {
+        (
+            "Noch nicht bereit: keine Kamera und kein Mikrofon gewählt".into(),
+            2,
+        )
     } else if !host {
         ("Der Host startet die Aufnahme".into(), 0)
-    } else if !state.clock.synchronized {
+    } else if !state.clock.synchronized && !app.get_can_prepare() {
         ("Raumzeit wird abgeglichen …".into(), 0)
     } else if app.get_can_prepare() {
         match waiting {

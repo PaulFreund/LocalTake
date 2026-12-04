@@ -840,6 +840,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         phase: "recording".into(),
         participants: state.participant_id.into_iter().collect(),
         ready: state.participant_id.into_iter().collect(),
+        excluded: Default::default(),
         start_at: Some(1000.),
         stop_at: None,
         markers: Vec::new(),

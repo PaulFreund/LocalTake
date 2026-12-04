@@ -316,6 +316,13 @@ const pill =
         >
       </AlertDescription>
     </Alert>
+    <Alert v-if="studio.excludedRecorders.length" role="status">
+      <AlertDescription>
+        <p v-for="peer in studio.excludedRecorders" :key="peer.id">
+          {{ peer.name }} nimmt nicht auf. {{ peer.reason }}
+        </p>
+      </AlertDescription>
+    </Alert>
     <Alert
       v-if="failedSources.length"
       role="alert"
@@ -404,6 +411,7 @@ const pill =
         >
           <StreamVideo
             :stream="remote.stream"
+            remote
             :fill="fillTiles"
             :hidden="remote.peer.media.camMuted || remote.peer.media.livePaused"
           />

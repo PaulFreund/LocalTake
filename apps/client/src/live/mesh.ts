@@ -5,7 +5,7 @@ import type {
 } from "../../../../packages/protocol/src/index.js";
 import type { CaptureManager } from "../capture/manager.js";
 import type { RoomClient } from "../room/client.js";
-import { summarizeRtc } from "./statistics.js";
+import { receptionWindow, summarizeRtc } from "./statistics.js";
 
 export type Remote = {
   id: string;
@@ -19,6 +19,7 @@ export type Remote = {
   connection: RTCPeerConnectionState;
   stats: { bitrate: number; rtt: number; quality: number };
   telemetryStats?: ReturnType<typeof summarizeRtc>;
+  reception?: ReturnType<typeof receptionWindow>;
   makingOffer: boolean;
   ignoreOffer: boolean;
   settingAnswer: boolean;
@@ -627,7 +628,14 @@ export class LiveMesh extends EventTarget {
   private async stats(remote: Remote) {
     if (remote.pc.connectionState !== "connected") return;
     const report = await remote.pc.getStats();
-    remote.telemetryStats = summarizeRtc(report);
+    if (!this.current(remote)) return;
+    const current = summarizeRtc(report);
+    remote.reception = receptionWindow(
+      remote.id,
+      remote.telemetryStats,
+      current,
+    );
+    remote.telemetryStats = current;
     let bytes = 0,
       rtt = 0,
       available = Infinity;

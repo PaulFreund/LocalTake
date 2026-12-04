@@ -28,6 +28,7 @@ import {
   reconnectedRecordingStatus,
 } from "../room/recovery.js";
 import { LiveMesh } from "../live/mesh.js";
+import { PlaybackOutput } from "../live/output.js";
 import { TransferManager } from "../transfer/manager.js";
 import { AutomaticSync } from "../transfer/sync.js";
 import { roomFromLink, savedRooms, sessionLink } from "../room/session-link.js";
@@ -90,6 +91,7 @@ export class StudioRuntime extends EventTarget {
   readonly capture = new CaptureManager();
   readonly room = new RoomClient();
   readonly mesh = new LiveMesh(this.room, this.capture);
+  readonly output = new PlaybackOutput(() => this.changed());
   readonly diagnostics = new DiagnosticLog();
   readonly telemetry: TelemetryUploader;
   readonly transfer = new TransferManager(
@@ -186,12 +188,21 @@ export class StudioRuntime extends EventTarget {
   private storageRestored: Promise<void> = Promise.resolve();
   private roomAccessRevision = 0;
   private startTimer?: ReturnType<typeof setTimeout>;
-  private started = new Set<string>();
   private wakeLock: WakeLockSentinel | null = null;
   private initializing: Promise<void> | null = null;
-  private preparedRecording: RecordingSession | null = null;
   private preparationRevision = 0;
-  private preparingTakeId: string | null = null;
+  private preparation: {
+    roomId: string;
+    participantId: string;
+    take: RoomTake;
+    session?: RecordingSession;
+    ready: boolean;
+  } | null = null;
+  private pendingGroupStop: {
+    roomId: string;
+    recordingId: string;
+    commandId: string;
+  } | null = null;
   private stoppingLocal: Promise<void> | null = null;
   private storageRevision = 0;
   private checkRevision = 0;
@@ -206,11 +217,12 @@ export class StudioRuntime extends EventTarget {
   private presenceSent = "";
   /** Take markers (Paul 04.12.): this device's names/shortcuts. */
   markers: MarkerSettings = loadMarkers();
-  private storedMarkers = new Set<string>();
+  private storedMarkers = new WeakMap<RecordingSession, Set<string>>();
   /** Markers per recording id, read from the library's event files. */
   sessionMarkers = new Map<string, TakeMarker[]>();
   private markerScanned = new Set<string>();
   private uploadSent = "";
+  private lastPeerDiagnostics = -Infinity;
   private showedUpload = false;
   private syncRefreshing = false;
   private syncRefreshAgain = false;
@@ -314,7 +326,7 @@ export class StudioRuntime extends EventTarget {
       this.changed();
     });
     navigator.mediaDevices?.addEventListener("devicechange", () => {
-      void this.devicesRefresh();
+      void this.devicesRefresh(true);
     });
     window.addEventListener("beforeunload", (event) => {
       if (this.recording || this.pendingStart || this.uploadPending) {
@@ -395,8 +407,77 @@ export class StudioRuntime extends EventTarget {
           this.changed();
         })
         .catch(() => undefined);
-    setInterval(() => void this.maintain(), 1000);
+    setInterval(() => {
+      void this.maintain();
+      this.sendPeerDiagnostics();
+    }, 1000);
     queueMicrotask(() => void this.restoreLinkedRoom());
+  }
+  private sendPeerDiagnostics() {
+    const now = performance.now();
+    if (
+      !this.room.connected ||
+      !this.room.diagnosticsSupported ||
+      this.isHost ||
+      now - this.lastPeerDiagnostics < 3000 ||
+      !this.room.state?.peers.some(
+        (peer) => peer.role === "host" && peer.connected,
+      )
+    )
+      return;
+    const label = (value?: string) =>
+      value
+        ?.replace(/\p{Cc}/gu, " ")
+        .trim()
+        .slice(0, 120) || undefined;
+    const recent = [...this.mesh.remotes.values()]
+      .filter(
+        (remote) =>
+          remote.connection === "connected" &&
+          now - remote.lastTime <= 7500 &&
+          this.room.state?.peers.some(
+            (peer) =>
+              peer.connected &&
+              peer.id === remote.id &&
+              peer.connectionId === remote.peer.connectionId,
+          ),
+      )
+      .slice(0, 16);
+    const sendKbps = Math.min(
+      1_000_000,
+      Math.round(
+        recent.reduce(
+          (sum, remote) =>
+            sum +
+            (Number.isFinite(remote.stats.bitrate) ? remote.stats.bitrate : 0),
+          0,
+        ) / 1000,
+      ),
+    );
+    if (
+      this.room.send({
+        type: "diag",
+        diag: {
+          platform: "Web",
+          version: diagnosticBuild()?.version.slice(0, 40),
+          mic: label(
+            this.capture.sources.find((source) => source.kind === "audio")
+              ?.label,
+          ),
+          camera: label(
+            this.capture.sources.find((source) => source.kind === "video")
+              ?.label,
+          ),
+          output: label(this.output.device?.label ?? "Systemstandard"),
+          rttMs: this.room.clock.recentRoundTripMs(now),
+          sendKbps,
+          peers: recent.flatMap((remote) =>
+            remote.reception ? [remote.reception.received] : [],
+          ),
+        },
+      })
+    )
+      this.lastPeerDiagnostics = now;
   }
   private telemetrySample() {
     const recording = this.recording ?? this.lastRecording;
@@ -707,16 +788,27 @@ export class StudioRuntime extends EventTarget {
   get startBlocked() {
     if (this.recording || this.pendingStart || this.groupActive) return "";
     if (this.store?.pendingError) return this.store.pendingError.message;
-    if (this.room.state && !this.isHost)
-      return "Der Host startet die Aufnahme.";
-    if (!this.armed || !this.probePassed) return this.readinessReason;
-    const peers =
-      this.room.state?.peers.filter((p) => p.connected && !p.ready) ?? [];
-    if (peers.length)
-      return peers
-        .map((p) => `${p.name}: ${p.readyReason || "Noch nicht bereit"}`)
-        .join(" · ");
+    const state = this.room.state;
+    if (!state)
+      return this.armed && this.probePassed ? "" : this.readinessReason;
+    if (!this.isHost) return "Der Host startet die Aufnahme.";
+    const destination = this.archiveDestination;
+    if (
+      !destination?.connected ||
+      !(destination.archiveReady ?? destination.ready)
+    )
+      return "Empfangsordner am Host freigeben und Schreibzugriff prüfen.";
+    if (!state.peers.some((p) => p.connected && p.ready))
+      return "Kein Teilnehmer ist aufnahmebereit.";
     return "";
+  }
+  get excludedRecorders() {
+    const state = this.room.state;
+    return Object.entries(state?.take?.excluded ?? {}).map(([id, reason]) => ({
+      id,
+      name: state?.peers.find((peer) => peer.id === id)?.name ?? "Teilnehmer",
+      reason,
+    }));
   }
   get isHost() {
     return (
@@ -751,9 +843,10 @@ export class StudioRuntime extends EventTarget {
     localStorage.setItem("localtake-name", this.name);
     this.changed();
   }
-  async devicesRefresh() {
+  async devicesRefresh(checkOutput = false) {
     try {
       this.devices = await this.capture.devices();
+      if (checkOutput) void this.output.checkInventory(this.devices);
       this.changed();
     } catch {
       /* secure context / permission shown by preflight */
@@ -1461,6 +1554,16 @@ export class StudioRuntime extends EventTarget {
   arm(value: boolean) {
     this.optedOut = !value;
     this.armed = value && this.probePassed;
+    if (!value && this.preparation) {
+      const { id } = this.preparation.take;
+      this.room.send({
+        type: "record.ready",
+        recordingId: id,
+        ready: false,
+        reason: "Lokale Aufnahmefreigabe zurückgezogen.",
+      });
+      void this.stopLocal().catch((error) => this.report(error));
+    }
     this.publishPresence();
     this.changed();
   }
@@ -1776,20 +1879,17 @@ export class StudioRuntime extends EventTarget {
     if (!take?.markers?.length || !recording) return;
     if (take.id !== recording.meta.recordingId || take.startAt === undefined)
       return;
+    let markers = this.storedMarkers.get(recording);
+    if (!markers) {
+      markers = new Set();
+      this.storedMarkers.set(recording, markers);
+    }
+    const pendingOrSaved = markers;
     for (const marker of take.markers) {
-      if (this.storedMarkers.has(marker.id)) continue;
-      this.storedMarkers.add(marker.id);
-      void recording.event("marker", {
-        formatVersion: 1,
-        localMs: this.room.clock.serverToLocal(
-          take.startAt + marker.seconds * 1000,
-        ),
-        recordingId: take.id,
-        markerId: marker.id,
-        kind: marker.kind,
-        name: marker.name ?? "",
-        seconds: marker.seconds,
-        by: marker.by,
+      if (pendingOrSaved.has(marker.id)) continue;
+      pendingOrSaved.add(marker.id);
+      void recording.marker(marker).then((saved) => {
+        if (!saved) pendingOrSaved.delete(marker.id);
       });
     }
   }
@@ -1804,12 +1904,23 @@ export class StudioRuntime extends EventTarget {
   }
   async record() {
     if (this.recording || this.pendingStart || this.groupActive) {
-      if (this.isHost && this.room.state?.take)
-        this.room.send({
-          type: "record.stop",
-          commandId: crypto.randomUUID(),
-          recordingId: this.room.state.take.id,
-        });
+      const state = this.room.state;
+      if (this.isHost && state?.take && this.groupActive) {
+        if (state.take.phase === "stopping") return;
+        if (this.pendingGroupStop?.recordingId !== state.take.id) {
+          this.pendingGroupStop = {
+            roomId: state.roomId,
+            commandId: crypto.randomUUID(),
+            recordingId: state.take.id,
+          };
+        }
+        if (this.sendGroupStop()) return;
+        await this.stopLocal();
+        this.notice =
+          "Lokale Aufnahme beendet. Der Stopp für den Raum wird beim Wiederverbinden gesendet.";
+        this.changed();
+        return;
+      }
       await this.stopLocal();
       return;
     }
@@ -1826,8 +1937,18 @@ export class StudioRuntime extends EventTarget {
       )
         throw new Error("Keine Verbindung zum Koordinationsdienst.");
     } else {
-      await this.start(crypto.randomUUID());
+      await this.startRecording(crypto.randomUUID());
     }
+  }
+  private sendGroupStop() {
+    const stop = this.pendingGroupStop;
+    return stop
+      ? this.room.send({
+          type: "record.stop",
+          commandId: stop.commandId,
+          recordingId: stop.recordingId,
+        })
+      : false;
   }
   private async message(message: ServerMessage) {
     if (message.type === "error") this.report(message.message);
@@ -1865,19 +1986,48 @@ export class StudioRuntime extends EventTarget {
     }
     if (message.type === "room.state" || message.type === "welcome") {
       const take = message.state.take;
+      const pendingStop = this.pendingGroupStop;
+      if (pendingStop) {
+        if (
+          pendingStop.roomId !== message.state.roomId ||
+          take?.id !== pendingStop.recordingId ||
+          !["preparing", "recording"].includes(take.phase)
+        ) {
+          this.pendingGroupStop = null;
+          if (take?.id === pendingStop.recordingId)
+            this.notice = "Der Stopp für den Raum wurde bestätigt.";
+        } else if (message.type === "welcome") {
+          this.sendGroupStop();
+        }
+      }
       this.storeMarkers(take);
-      // A participant that was offline when the host stopped still records.
+      const preparation = this.preparation;
+      const retired =
+        take && ["stopping", "done", "cancelled"].includes(take.phase);
+      const excluded =
+        preparation &&
+        take?.id === preparation.take.id &&
+        (Boolean(take.excluded?.[preparation.participantId]) ||
+          (take.phase === "recording" &&
+            !take.participants.includes(preparation.participantId)));
       if (
-        take &&
-        (take.id === this.recording?.meta.recordingId ||
-          take.id === this.preparingTakeId) &&
-        ["stopping", "done", "cancelled"].includes(take.phase)
+        (retired &&
+          (take.id === this.recording?.meta.recordingId ||
+            take.id === preparation?.take.id)) ||
+        excluded ||
+        (message.type === "welcome" &&
+          preparation &&
+          take?.id !== preparation.take.id)
       )
         void this.stopLocal(
-          take.stopAt === undefined
+          take?.stopAt === undefined
             ? undefined
             : this.room.clock.serverToLocal(take.stopAt),
         ).catch((error) => this.report(error));
+      if (take?.phase === "cancelled") {
+        this.notice = take.reason || "Aufnahmevorbereitung abgebrochen.";
+        this.changed();
+      }
       this.adoptRoomQuality(message.state);
       this.recordManifest(message.state);
       if (
@@ -1896,120 +2046,161 @@ export class StudioRuntime extends EventTarget {
       this.chat = [...this.chat, message].slice(-100);
       this.changed();
     }
-    if (message.type === "record.prepare") {
-      const revision = ++this.preparationRevision;
-      this.preparingTakeId = message.take.id;
-      this.diagnostics.record("recorder", "prepare.started", {
-        recordingId: message.take.id,
-      });
-      try {
-        if (!this.armed)
-          throw new Error("Lokale Aufnahme ist nicht freigegeben.");
-        await this.stopProbe();
-        if (revision !== this.preparationRevision) return;
-        this.validate();
-        this.pendingStart = true;
-        this.changed();
-        const operation = (async () => {
-          await this.store!.preflight();
-          if (revision !== this.preparationRevision) return;
-          const session = this.newRecording(message.take.id);
-          this.preparedRecording = session;
-          await session.prepare();
-        })();
-        this.initializing = operation;
-        await operation;
-        if (revision !== this.preparationRevision) return;
-        this.diagnostics.record("recorder", "prepare.ready", {
-          recordingId: message.take.id,
-        });
-        this.room.send({
-          type: "record.ready",
-          recordingId: message.take.id,
-          ready: true,
-          prepared: true,
-        });
-      } catch (error) {
-        if (revision !== this.preparationRevision) return;
-        const prepared = this.preparedRecording;
-        this.preparedRecording = null;
-        await prepared?.stop().catch(() => undefined);
-        this.pendingStart = false;
-        this.preparingTakeId = null;
-        this.armed = false;
-        this.probePassed = false;
-        this.storageWritable = false;
-        this.readinessError =
-          error instanceof Error ? error.message : String(error);
-        this.nextCheckAt = Date.now() + 1200;
-        this.publishPresence();
-        this.room.send({
-          type: "record.ready",
-          recordingId: message.take.id,
-          ready: false,
-          reason: String(error).slice(0, 200),
-        });
-        this.report(error);
-      } finally {
-        if (revision === this.preparationRevision) this.initializing = null;
-      }
-    }
-    if (message.type === "record.start" && !this.started.has(message.take.id)) {
-      this.started.add(message.take.id);
-      this.pendingStart = true;
-      this.changed();
-      const expectedStartMs = this.room.clock.serverToLocal(
-        message.take.startAt!,
-      );
-      const delay = Math.max(
-        0,
-        Math.min(2000, expectedStartMs - performance.now()),
-      );
-      this.startTimer = setTimeout(() => {
-        this.pendingStart = false;
-        void this.start(message.take.id, expectedStartMs).catch((error) => {
-          this.armed = false;
-          this.probePassed = false;
-          this.readinessError =
-            error instanceof Error ? error.message : String(error);
-          this.nextCheckAt = Date.now() + 15_000;
-          this.publishPresence();
-          this.report(error);
-          this.room.send({
-            type: "record.status",
-            status:
-              this.lastRecording?.meta.recordingId === message.take.id
-                ? this.lastRecording.status
-                : {
-                    recordingId: message.take.id,
-                    state: "failed",
-                    sources: [],
-                  },
-          });
-        });
-      }, delay);
-    }
+    if (message.type === "record.prepare")
+      await this.prepareGroupRecording(message.take);
+    if (message.type === "record.start")
+      this.scheduleGroupRecording(message.take);
     if (
       message.type === "record.stop" &&
       (this.recording?.meta.recordingId === message.recordingId ||
-        (this.pendingStart &&
-          this.room.state?.take?.id === message.recordingId))
+        this.preparation?.take.id === message.recordingId)
     )
       await this.stopLocal(
         message.stopAt === undefined
           ? undefined
           : this.room.clock.serverToLocal(message.stopAt),
       );
+  }
+  private async prepareGroupRecording(take: RoomTake) {
+    const credentials = this.room.credentials;
     if (
-      message.type === "room.state" &&
-      message.state.take?.phase === "cancelled"
-    ) {
-      clearTimeout(this.startTimer);
-      await this.stopLocal();
-      this.notice =
-        message.state.take.reason || "Aufnahmevorbereitung abgebrochen.";
+      !credentials ||
+      take.phase !== "preparing" ||
+      !take.participants.includes(credentials.participantId) ||
+      this.preparation ||
+      this.recording ||
+      this.stoppingLocal ||
+      this.lastRecording?.meta.recordingId === take.id
+    )
+      return;
+    const revision = ++this.preparationRevision;
+    const preparation: NonNullable<StudioRuntime["preparation"]> = {
+      roomId: credentials.roomId,
+      participantId: credentials.participantId,
+      take,
+      ready: false,
+    };
+    this.preparation = preparation;
+    this.diagnostics.record("recorder", "prepare.started", {
+      recordingId: take.id,
+    });
+    try {
+      if (!this.armed || this.optedOut)
+        throw new Error("Lokale Aufnahme ist nicht freigegeben.");
+      await this.stopProbe();
+      if (revision !== this.preparationRevision) return;
+      this.validate();
+      this.pendingStart = true;
       this.changed();
+      const operation = (async () => {
+        await this.store!.preflight();
+        if (revision !== this.preparationRevision) return;
+        const session = this.newRecording(take.id, take);
+        preparation.session = session;
+        await session.prepare();
+      })();
+      this.initializing = operation;
+      await operation;
+      if (revision !== this.preparationRevision) return;
+      this.diagnostics.record("recorder", "prepare.ready", {
+        recordingId: take.id,
+      });
+      preparation.ready = this.room.send({
+        type: "record.ready",
+        recordingId: take.id,
+        ready: true,
+        prepared: true,
+      });
+      if (!preparation.ready)
+        throw new Error("Aufnahmevorbereitung konnte nicht bestätigt werden.");
+    } catch (error) {
+      if (revision !== this.preparationRevision) return;
+      await preparation.session?.stop().catch(() => undefined);
+      if (revision !== this.preparationRevision) return;
+      this.pendingStart = false;
+      this.preparation = null;
+      if (!this.optedOut) {
+        this.armed = false;
+        this.probePassed = false;
+      }
+      this.readinessError =
+        error instanceof Error ? error.message : String(error);
+      this.nextCheckAt = Date.now() + 1200;
+      this.publishPresence();
+      this.room.send({
+        type: "record.ready",
+        recordingId: take.id,
+        ready: false,
+        reason: String(error).slice(0, 200),
+      });
+      this.report(error);
+    } finally {
+      if (revision === this.preparationRevision) this.initializing = null;
     }
+  }
+  private scheduleGroupRecording(take: RoomTake) {
+    const preparation = this.preparation;
+    const credentials = this.room.credentials;
+    if (
+      !preparation?.session ||
+      !preparation.ready ||
+      this.startTimer !== undefined ||
+      !this.armed ||
+      this.optedOut ||
+      credentials?.roomId !== preparation.roomId ||
+      credentials.participantId !== preparation.participantId ||
+      take.phase !== "recording" ||
+      take.id !== preparation.take.id ||
+      take.commandId !== preparation.take.commandId ||
+      take.createdAt !== preparation.take.createdAt ||
+      !take.participants.includes(preparation.participantId) ||
+      !take.participants.every(
+        (id) =>
+          preparation.take.participants.includes(id) && take.ready.includes(id),
+      ) ||
+      take.startAt === undefined
+    )
+      return;
+    const session = preparation.session;
+    const expectedStartMs = this.room.clock.serverToLocal(take.startAt);
+    const delay = expectedStartMs - performance.now();
+    const fail = (error: unknown) => {
+      this.report(error);
+      this.room.send({
+        type: "record.status",
+        status:
+          this.lastRecording?.meta.recordingId === take.id
+            ? this.lastRecording.status
+            : { recordingId: take.id, state: "failed", sources: [] },
+      });
+    };
+    if (!Number.isFinite(delay) || delay < -250 || delay > 5000) {
+      void this.stopLocal().then(
+        () => fail(new Error("Gemeinsamer Aufnahmestart verpasst.")),
+        fail,
+      );
+      return;
+    }
+    this.startTimer = setTimeout(
+      () => {
+        this.startTimer = undefined;
+        if (this.preparation !== preparation || !this.armed || this.optedOut)
+          return;
+        const activeTake = this.room.state?.take;
+        if (activeTake?.id !== take.id || activeTake.phase !== "recording") {
+          void this.stopLocal().catch(fail);
+          return;
+        }
+        this.pendingStart = false;
+        void this.startRecording(take.id, session, expectedStartMs).catch(
+          (error) => {
+            void this.stopLocal().catch((stopError) => this.report(stopError));
+            fail(error);
+          },
+        );
+      },
+      Math.max(0, delay),
+    );
   }
   // The receiving host remembers who took part in each take and their final
   // recording size, so pending uploads stay visible after the room moves on.
@@ -2024,7 +2215,6 @@ export class StudioRuntime extends EventTarget {
       this.directoryToReconnect ||
       this.storageChoosing ||
       state.archiveDestinationId !== self ||
-      !take.participants.includes(self) ||
       !["recording", "stopping", "done"].includes(take.phase)
     )
       return;
@@ -2106,13 +2296,16 @@ export class StudioRuntime extends EventTarget {
       /* best effort; never represented as recording safety */
     }
   }
-  async start(recordingId: string, expectedStartMs?: number) {
-    if (this.preparedRecording?.meta.recordingId !== recordingId)
-      await this.stopProbe();
+  private async startRecording(
+    recordingId: string,
+    prepared?: RecordingSession,
+    expectedStartMs?: number,
+  ) {
+    if (!prepared) await this.stopProbe();
     this.validate();
     this.pendingStart = true;
     this.changed();
-    const operation = this.begin(recordingId, expectedStartMs);
+    const operation = this.begin(recordingId, prepared, expectedStartMs);
     this.initializing = operation;
     try {
       await operation;
@@ -2130,7 +2323,7 @@ export class StudioRuntime extends EventTarget {
       this.changed();
     }
   }
-  private newRecording(recordingId: string) {
+  private newRecording(recordingId: string, take?: RoomTake) {
     return new RecordingSession(
       this.store!,
       this.capture,
@@ -2144,23 +2337,19 @@ export class StudioRuntime extends EventTarget {
         roomId: this.room.credentials?.roomId,
         sessionName:
           this.room.state?.name || this.roomName.trim() || "Lokale-Aufnahmen",
-        sessionStartedAt:
-          this.room.state?.take?.id === recordingId
-            ? this.room.state.take.createdAt
-            : undefined,
+        sessionStartedAt: take?.createdAt,
         purpose: "recording",
       },
     );
   }
-  private async begin(recordingId: string, expectedStartMs?: number) {
-    const prepared =
-      this.preparedRecording?.meta.recordingId === recordingId
-        ? this.preparedRecording
-        : null;
+  private async begin(
+    recordingId: string,
+    prepared?: RecordingSession,
+    expectedStartMs?: number,
+  ) {
     if (!prepared) await this.store!.preflight();
     const session = prepared ?? this.newRecording(recordingId);
-    this.preparedRecording = null;
-    this.preparingTakeId = null;
+    this.preparation = null;
     this.recording = session;
     this.diagnostics.record("recorder", "starting", {
       recordingId,
@@ -2188,6 +2377,7 @@ export class StudioRuntime extends EventTarget {
     );
     try {
       await session.start(expectedStartMs);
+      this.storeMarkers(this.room.state?.take ?? null);
       this.diagnostics.record("recorder", "started", { recordingId });
       await this.wake();
     } catch (error) {
@@ -2222,18 +2412,32 @@ export class StudioRuntime extends EventTarget {
   }
   private async finalizeLocal(expectedStopMs = performance.now()) {
     clearTimeout(this.startTimer);
+    this.startTimer = undefined;
     this.preparationRevision++;
-    this.preparingTakeId = null;
-    const prepared = this.preparedRecording;
-    this.preparedRecording = null;
+    const preparation = this.preparation;
+    const prepared = preparation?.session;
+    this.preparation = null;
     const cancelled = prepared?.stop();
     const initializing = this.initializing;
     await initializing?.catch(() => undefined);
     if (this.initializing === initializing) this.initializing = null;
     await cancelled?.catch(() => undefined);
+    const take = this.room.state?.take;
+    if (
+      preparation?.ready &&
+      take?.id === preparation.take.id &&
+      ["recording", "stopping"].includes(take.phase) &&
+      take.participants.includes(preparation.participantId)
+    ) {
+      this.room.send({
+        type: "record.status",
+        status: { recordingId: take.id, state: "failed", sources: [] },
+      });
+    }
     this.pendingStart = false;
     const session = this.recording;
     if (session) {
+      this.storeMarkers(this.room.state?.take ?? null);
       this.diagnostics.record("recorder", "stopping", {
         recordingId: session.meta.recordingId,
       });

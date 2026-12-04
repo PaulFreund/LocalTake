@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   describeIceRoute,
+  receptionWindow,
   summarizeRtc,
 } from "../apps/client/src/live/statistics.js";
 
@@ -37,6 +38,54 @@ it.each([
   ["relay", "relay", "TURN"],
 ])("labels the selected %s/%s route as %s", (local, remote, label) => {
   expect(describeIceRoute(summary(local, remote))?.label).toBe(label);
+});
+
+it("calculates audio buffering from counter differences on the same stream", () => {
+  const audio = (
+    stamp: number,
+    bytes: number,
+    delay: number,
+    count: number,
+    ssrc = 1,
+  ) =>
+    summarizeRtc(
+      new Map([
+        [
+          "a",
+          {
+            id: "a",
+            type: "inbound-rtp",
+            kind: "audio",
+            timestamp: stamp,
+            ssrc,
+            bytesReceived: bytes,
+            jitterBufferDelay: delay,
+            jitterBufferEmittedCount: count,
+          },
+        ],
+      ]) as unknown as RTCStatsReport,
+    );
+  const previous = audio(10_000, 20_000, 200, 8000);
+  const current = audio(12_000, 31_000, 500, 14_000);
+  expect(receptionWindow("sender", previous, current)).toMatchObject({
+    received: { audioKbps: 44 },
+    audioBufferMs: 50,
+  });
+  expect(
+    receptionWindow("sender", undefined, current).audioBufferMs,
+  ).toBeUndefined();
+  expect(
+    receptionWindow("sender", previous, audio(12_000, 31_000, 400, 8000))
+      .audioBufferMs,
+  ).toBeUndefined();
+  expect(
+    receptionWindow("sender", previous, audio(12_000, 100, 1, 200))
+      .audioBufferMs,
+  ).toBeUndefined();
+  expect(
+    receptionWindow("sender", previous, audio(12_000, 31_000, 700, 14_000, 2))
+      .audioBufferMs,
+  ).toBeUndefined();
 });
 
 it("does not invent a route before a successful selected pair is available", () => {

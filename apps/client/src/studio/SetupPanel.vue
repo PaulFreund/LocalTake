@@ -48,6 +48,25 @@ const deviceGroups = [
 const sourceLocked = computed(
   () => props.locked || studio.value.sourcesChanging,
 );
+const outputs = computed(() => {
+  const current = studio.value.output.device;
+  const devices = studio.value.devices.filter(
+    (device) =>
+      device.kind === "audiooutput" &&
+      device.deviceId &&
+      device.deviceId !== "default",
+  );
+  return current &&
+    !devices.some((device) => device.deviceId === current.deviceId)
+    ? [...devices, current]
+    : devices;
+});
+const setOutput = (id: string) => {
+  const selected = id
+    ? outputs.value.find((device) => device.deviceId === id)
+    : null;
+  if (selected !== undefined) act(() => studio.value.output.select(selected));
+};
 const sourcesOf = (kind: (typeof sourceKinds)[number]) =>
   studio.value.capture.sources.filter((source) => source.kind === kind);
 const diagnostic = ref("");
@@ -169,6 +188,43 @@ const addSynthetic = () =>
           @click="act(() => studio.addExtra(group.kind as 'audio' | 'video'))"
           ><Plus aria-hidden="true" />{{ group.extra }}</Button
         >
+        <template v-if="group.kind === 'audio'">
+          <Label for="playback-output">Audioausgabe</Label>
+          <OptionSelect
+            v-if="studio.output.supported"
+            id="playback-output"
+            :model-value="studio.output.device?.deviceId ?? ''"
+            :disabled="studio.output.busy"
+            @update:model-value="setOutput"
+          >
+            <option value="">Systemstandard</option>
+            <option
+              v-for="(device, index) in outputs"
+              :key="device.deviceId"
+              :value="device.deviceId"
+            >
+              {{ device.label || `Ausgabegerät ${index + 1}` }}
+            </option>
+          </OptionSelect>
+          <p v-else class="text-xs text-muted-foreground">
+            Systemstandard des Browsers
+          </p>
+          <Button
+            v-if="studio.output.canPick"
+            variant="outline"
+            size="sm"
+            :disabled="studio.output.busy"
+            @click="act(() => studio.output.select('pick'))"
+            >Ausgabegerät freigeben</Button
+          >
+          <p
+            v-if="studio.output.error"
+            role="status"
+            class="text-xs text-destructive"
+          >
+            {{ studio.output.error }}
+          </p>
+        </template>
         <Label
           v-if="group.kind === 'screen'"
           class="justify-between py-1 font-normal"

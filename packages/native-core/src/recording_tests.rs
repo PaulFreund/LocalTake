@@ -448,6 +448,7 @@ fn take(room: &SavedRoom) -> RecorderTake {
         phase: "preparing".into(),
         participants: vec![room.credentials.participant_id],
         ready: vec![],
+        excluded: Default::default(),
         start_at: None,
         stop_at: None,
         markers: Vec::new(),

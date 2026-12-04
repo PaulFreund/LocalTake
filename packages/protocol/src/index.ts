@@ -63,6 +63,7 @@ export type RoomTake = {
   phase: "preparing" | "recording" | "stopping" | "done" | "cancelled";
   participants: string[];
   ready: string[];
+  excluded?: Record<string, string>;
   startAt?: number;
   stopAt?: number;
   reason?: string;
@@ -94,6 +95,34 @@ export const uploadStatusSchema = z.object({
   state: z.enum(["idle", "waiting", "uploading", "done", "error"]),
   reason: z.string().max(300).optional(),
 });
+const bitrate = z.number().int().min(0).max(1_000_000);
+export const liveDiagnosticsSchema = z.object({
+  mic: z.string().max(120).optional(),
+  camera: z.string().max(120).optional(),
+  output: z.string().max(120).optional(),
+  version: z.string().max(40).optional(),
+  platform: z.string().max(20).optional(),
+  rttMs: z.number().min(0).max(600_000).optional(),
+  sendKbps: bitrate.optional(),
+  wallOffsetMs: z.number().min(-1e14).max(1e14).optional(),
+  peers: z
+    .array(
+      z.object({
+        id: idSchema,
+        audioKbps: bitrate.optional(),
+        videoKbps: bitrate.optional(),
+        audioLoss: z.number().min(0).max(100).optional(),
+        videoLoss: z.number().min(0).max(100).optional(),
+        videoFps: z.number().min(0).max(1000).optional(),
+        width: bitrate.optional(),
+        height: bitrate.optional(),
+        delayMs: z.number().int().min(-1_000_000).max(1_000_000).optional(),
+      }),
+    )
+    .max(16)
+    .default([]),
+});
+export type LiveDiagnostics = z.infer<typeof liveDiagnosticsSchema>;
 export type UploadStatus = z.infer<typeof uploadStatusSchema>;
 export type IceServer = {
   urls: string | string[];
@@ -132,6 +161,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     candidate: candidate.nullable().optional(),
   }),
   z.object({ type: z.literal("media"), media: mediaSchema }),
+  z.object({ type: z.literal("diag"), diag: liveDiagnosticsSchema }),
   z.object({
     type: z.literal("ready"),
     ready: z.boolean(),
@@ -181,6 +211,7 @@ export type ServerMessage =
       state: RoomState;
     }
   | { type: "room.state"; state: RoomState }
+  | { type: "peer.diag"; from: string; diag: unknown }
   | { type: "clock.reply"; t1: number; t2: number; t3: number; epoch: string }
   | {
       type: "peer.signal";

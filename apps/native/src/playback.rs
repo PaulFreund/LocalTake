@@ -38,6 +38,7 @@ mod route;
 mod windows;
 pub(crate) const RATE: u32 = 48_000;
 const MAX_SAMPLES: usize = 5760; // largest permitted Opus packet, 120 ms
+const MAX_CONCEALMENT_SAMPLES: usize = 960; // one 20 ms RTP interval
 const PCM: usize = 9600; // at most 200 ms decoded mono per peer
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 
@@ -139,7 +140,13 @@ struct Peer {
     stream: Uuid,
     decoder: Decoder,
     buffer: playout::Buffer,
-    next: Option<(u16, u32)>,
+    next: Option<ExpectedPacket>,
+}
+#[derive(Clone, Copy)]
+struct ExpectedPacket {
+    sequence: u16,
+    timestamp: u32,
+    previous_frames: usize,
 }
 impl Peer {
     fn new(stream: Uuid) -> Result<Self> {
@@ -160,38 +167,56 @@ impl Peer {
         if !(120..=MAX_SAMPLES).contains(&count) {
             return Err("Opus-Paketdauer ungültig.");
         }
-        let mut reset = false;
-        if let Some((sequence, timestamp)) = self.next {
-            let delta = packet.sequence.wrapping_sub(sequence);
+        let mut concealed = None;
+        if let Some(next) = self.next {
+            let delta = packet.sequence.wrapping_sub(next.sequence);
             if delta >= 0x8000 {
                 return Ok(());
-            } // late/duplicate, including wrap
-            reset |= delta != 0 || packet.timestamp != timestamp;
+            }
+            if delta != 0 || packet.timestamp != next.timestamp {
+                if delta == 1
+                    && next.previous_frames <= MAX_CONCEALMENT_SAMPLES
+                    && packet.timestamp.wrapping_sub(next.timestamp) == next.previous_frames as u32
+                {
+                    concealed = self
+                        .decode_mono(&[], next.previous_frames)
+                        .ok()
+                        .map(|mono| (next.timestamp, mono));
+                }
+                if concealed.is_none() {
+                    *self = Self::new(self.stream)?;
+                }
+            }
         }
-        if reset {
-            *self = Self::new(self.stream)?;
+        let mono = self.decode_mono(&packet.bytes, count)?;
+        if let Some((timestamp, concealed)) = concealed {
+            self.buffer
+                .push_concealed(&concealed, timestamp, packet.received);
         }
+        observe(packet.timestamp, &mono);
+        self.buffer
+            .push_timed(&mono, packet.timestamp, packet.received, packet.sender_time);
+        self.next = Some(ExpectedPacket {
+            sequence: packet.sequence.wrapping_add(1),
+            timestamp: packet.timestamp.wrapping_add(count as u32),
+            previous_frames: count,
+        });
+        Ok(())
+    }
+    fn decode_mono(&mut self, data: &[u8], count: usize) -> Result<Vec<f32>> {
         let mut decoded = [0f32; MAX_SAMPLES * 2];
         let got = self
             .decoder
-            .decode_float_to_slice(&packet.bytes, &mut decoded, false)
+            .decode_float_to_slice(data, &mut decoded[..count * 2], false)
             .map_err(|_| "Opus-Paket konnte nicht dekodiert werden.")?;
         if got != count || decoded[..got * 2].iter().any(|v| !v.is_finite()) {
             return Err("Opus-Dekoderausgabe ungültig.");
         }
         // Decode always to stereo, then mean only this remote stream's channels.
-        let mono: Vec<f32> = decoded[..got * 2]
+        Ok(decoded[..got * 2]
             .chunks_exact(2)
             .map(|v| ((f64::from(v[0]) + f64::from(v[1])) * 0.5).clamp(-1., 1.) as f32)
-            .collect();
-        observe(packet.timestamp, &mono);
-        self.buffer
-            .push_timed(&mono, packet.timestamp, packet.received, packet.sender_time);
-        self.next = Some((
-            packet.sequence.wrapping_add(1),
-            packet.timestamp.wrapping_add(got as u32),
-        ));
-        Ok(())
+            .collect())
     }
 }
 pub(crate) struct Mixer {

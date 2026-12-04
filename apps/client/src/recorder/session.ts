@@ -13,6 +13,7 @@ import type {
   RecordingMeta,
   RecordingStatus,
   SourceStatus,
+  TakeMarker,
   TrackMeta,
 } from "../../../../packages/protocol/src/index.js";
 import type { Init, RecorderPerformance } from "./worker.js";
@@ -604,18 +605,49 @@ export class RecordingSession extends EventTarget {
       cleanup,
     };
   }
-  async event(type: string, fields: Record<string, unknown> = {}) {
-    if (this.stopping) return;
-    await this.writeMetadata(
-      this.store.event(this.meta, {
-        type,
-        localMs: performance.now(),
-        ...fields,
-      }),
+  marker(marker: TakeMarker) {
+    if (!this.timing) return Promise.resolve(false);
+    return this.event(
+      "marker",
+      {
+        formatVersion: 1,
+        localMs: this.timing.startMs + marker.seconds * 1000,
+        recordingId: this.meta.recordingId,
+        markerId: marker.id,
+        kind: marker.kind,
+        name: marker.name ?? "",
+        seconds: marker.seconds,
+        by: marker.by,
+      },
+      marker.id,
+    );
+  }
+  async event(
+    type: string,
+    fields: Record<string, unknown> = {},
+    eventId?: string,
+  ) {
+    if (this.stopping) return false;
+    return this.writeMetadata(
+      this.store.event(
+        this.meta,
+        {
+          type,
+          localMs: performance.now(),
+          ...fields,
+        },
+        eventId,
+      ),
     );
   }
   private writeMetadata(operation: Promise<unknown>) {
-    const job = operation.catch((error) => this.metadataError(error));
+    const job = operation.then(
+      () => true,
+      (error) => {
+        this.metadataError(error);
+        return false;
+      },
+    );
     this.metadataJobs.add(job);
     void job.then(() => this.metadataJobs.delete(job));
     return job;

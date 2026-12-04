@@ -2,11 +2,12 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 import { Volume2 } from "@lucide/vue";
 import { Button } from "@/ui/components/button";
-import { act } from "./state";
+import { act, studio } from "./state";
 
 const props = defineProps<{
   stream: MediaStream | null;
   muted?: boolean;
+  remote?: boolean;
   /** Keeps the element playing (remote audio) while the picture is off. */
   hidden?: boolean;
   /** View only: crop to the tile instead of showing the whole picture. */
@@ -14,16 +15,35 @@ const props = defineProps<{
 }>();
 const video = ref<HTMLVideoElement>();
 const blocked = ref(false);
+let routeReady: Promise<void> | undefined;
+watch(video, (element, _, cleanup) => {
+  routeReady = undefined;
+  if (!element || !props.remote) return;
+  const route = studio.value.output.attach(element);
+  routeReady = route.ready;
+  cleanup(route.detach);
+});
 watch(
   [video, () => props.stream],
-  ([element, stream]) => {
+  async ([element, stream], _, cleanup) => {
     if (!element) return;
+    let active = true;
+    cleanup(() => {
+      active = false;
+    });
+    await routeReady;
+    if (!active) return;
     element.srcObject = stream;
-    if (stream)
-      void element
-        .play()
-        .then(() => (blocked.value = false))
-        .catch(() => (blocked.value = true));
+    if (!stream) {
+      blocked.value = false;
+      return;
+    }
+    try {
+      await element.play();
+      if (active) blocked.value = false;
+    } catch {
+      if (active) blocked.value = true;
+    }
   },
   { immediate: true },
 );

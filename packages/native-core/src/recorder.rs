@@ -3,7 +3,10 @@
 //! the same monotonic origin, including after a signaling socket replacement.
 use crate::{ClockMapping, SessionClock};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Instant,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15,6 +18,8 @@ pub struct RecorderTake {
     pub phase: String,
     pub participants: Vec<Uuid>,
     pub ready: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub excluded: BTreeMap<Uuid, String>,
     pub start_at: Option<f64>,
     pub stop_at: Option<f64>,
     /// Markers set during this take (Paul 04.12.); older coordinators omit it.
@@ -112,6 +117,16 @@ impl RecorderTake {
             || !unique(&self.participants)
             || !unique(&self.ready)
             || self.ready.iter().any(|id| !self.participants.contains(id))
+            || self.excluded.len() > 32
+            || self.excluded.iter().any(|(id, reason)| {
+                id.is_nil()
+                    || self.ready.contains(id)
+                    || reason.is_empty()
+                    || reason.len() > 1200
+                    || (self.phase != "preparing"
+                        && self.phase != "cancelled"
+                        && self.participants.contains(id))
+            })
             || self.start_at.is_some_and(|t| !valid_time(t))
             || self.stop_at.is_some_and(|t| !valid_time(t))
             || self.markers.len() > 500
@@ -199,7 +214,10 @@ impl PreparedTake {
         if take.id != self.take.id
             || take.command_id != self.take.command_id
             || take.created_at != self.take.created_at
-            || take.participants != self.take.participants
+            || take
+                .participants
+                .iter()
+                .any(|id| !self.take.participants.contains(id))
             || take.participants.iter().any(|id| !take.ready.contains(id))
             || take.stop_at.is_some()
         {
@@ -294,6 +312,7 @@ mod tests {
             phase: "preparing".into(),
             participants: vec![participant],
             ready: vec![],
+            excluded: Default::default(),
             start_at: None,
             stop_at: None,
             markers: Vec::new(),
@@ -440,6 +459,19 @@ mod tests {
         );
         take.ready.push(other);
         assert!(prepared.start_at(&take, &clock, 410.).is_ok());
+        take.ready.pop();
+        take.participants.pop();
+        take.excluded.insert(other, "Kamera nicht bereit".into());
+        assert!(prepared.start_at(&take, &clock, 410.).is_ok());
+        let unexpected = Uuid::new_v4();
+        take.participants.push(unexpected);
+        take.ready.push(unexpected);
+        assert_eq!(
+            prepared.start_at(&take, &clock, 410.).unwrap_err(),
+            RecorderError::Take
+        );
+        take.participants.pop();
+        take.ready.pop();
         let wire = clock.probe(17000.).unwrap();
         clock.accept(wire, 17202., 17202., 17004., "epoch-a");
         take.start_at = Some(18200.);

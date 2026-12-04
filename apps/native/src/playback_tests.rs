@@ -20,23 +20,44 @@ fn packet(sequence: u16, timestamp: u32, bytes: Vec<u8>) -> Packet {
     }
 }
 #[test]
-fn decoder_keeps_wrap_rejects_duplicates_and_resets_on_gaps_with_bounded_pcm() {
+fn decoder_conceals_single_loss_across_wrap_and_resets_larger_gaps() {
     let mut peer = Peer::new(Uuid::new_v4()).unwrap();
     let bytes = encoded();
     peer.push(packet(u16::MAX, u32::MAX - 479, bytes.clone()), |_, v| {
         assert_eq!(v.len(), 960)
     })
     .unwrap();
-    assert_eq!(peer.next, Some((0, 480)));
+    assert_eq!(
+        peer.next.map(|next| (next.sequence, next.timestamp)),
+        Some((0, 480))
+    );
     peer.push(packet(u16::MAX, u32::MAX - 479, bytes.clone()), |_, _| {
         panic!("duplicate")
     })
     .unwrap();
     assert_eq!(peer.buffer.len(), 960);
-    peer.push(packet(1, 1440, bytes.clone()), |_, _| {})
+    peer.push(packet(1, 1440, bytes.clone()), |timestamp, _| {
+        assert_eq!(timestamp, 1440)
+    })
+    .unwrap();
+    assert_eq!(peer.buffer.len(), 2880);
+    peer.push(packet(0, 480, bytes.clone()), |_, _| {
+        panic!("arrived after concealment")
+    })
+    .unwrap();
+    assert_eq!(peer.buffer.len(), 2880);
+    let mut output = [0.0; 640];
+    let mut voices = [0; 640];
+    let window = peer
+        .buffer
+        .mix_timed(std::time::Instant::now(), &mut output, &mut voices)
         .unwrap();
-    assert_eq!(peer.buffer.len(), 960); // loss clears old PCM, no invented PLC
-    for n in 2..40 {
+    assert!(window.last.sender_time.is_none());
+    assert!(voices.iter().all(|count| *count == 1));
+    peer.push(packet(5, 5280, bytes.clone()), |_, _| {})
+        .unwrap();
+    assert_eq!(peer.buffer.len(), 960);
+    for n in 6..40 {
         peer.push(
             packet(n, 1440 + u32::from(n - 1) * 960, bytes.clone()),
             |_, _| {},

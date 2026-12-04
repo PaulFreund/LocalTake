@@ -2,7 +2,7 @@
 //! participant stores each marker of its take as `events/<markerId>.json`.
 //! The events slot already travels with the transfer to the host and into
 //! both exports; readers deduplicate by `markerId` (one copy per participant).
-use crate::originals::{Archive, OriginalError as Error, immutable_json};
+use crate::originals::{Archive, OriginalError as Error, immutable_json, read_json};
 use crate::recorder::TakeMarker;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -48,7 +48,31 @@ impl Archive {
             ],
             true,
         )?;
-        immutable_json(&events, &format!("{marker}.json"), event)
+        let name = format!("{marker}.json");
+        match immutable_json(&events, &name, event) {
+            Err(Error::Conflict) => {
+                let mut existing: Value = read_json(&events.join(name))?;
+                let mut proposed = event.clone();
+                // A new clock fit can change the local projection of a replay.
+                // Keep the first committed event if its room evidence agrees.
+                for value in [&mut existing, &mut proposed] {
+                    let object = value.as_object_mut().ok_or(Error::Conflict)?;
+                    let local = object.remove("localMs").ok_or(Error::Conflict)?;
+                    if !local
+                        .as_f64()
+                        .is_some_and(|time| time.is_finite() && time >= 0.0)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                }
+                if existing == proposed {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                }
+            }
+            outcome => outcome,
+        }
     }
 }
 
@@ -143,8 +167,22 @@ mod tests {
         // No recording of this participant: refused, nothing created.
         assert!(archive.record_marker(recording, participant, marker.id, &value).is_err());
         archive.participant(recording, participant, true).unwrap();
-        archive.record_marker(recording, participant, marker.id, &value).unwrap();
-        archive.record_marker(recording, participant, marker.id, &value).unwrap();
+        archive
+            .record_marker(recording, participant, marker.id, &value)
+            .unwrap();
+        archive
+            .record_marker(recording, participant, marker.id, &value)
+            .unwrap();
+        let remapped = event(&marker, recording, 1250.0);
+        archive
+            .record_marker(recording, participant, marker.id, &remapped)
+            .unwrap();
+        let mut changed = remapped;
+        changed["seconds"] = json!(22.5);
+        assert!(matches!(
+            archive.record_marker(recording, participant, marker.id, &changed),
+            Err(Error::Conflict)
+        ));
         let path = dir
             .path()
             .join("local")

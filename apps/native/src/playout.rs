@@ -1,5 +1,4 @@
 //! Disposable mono playout: adaptive reserve and slow relative clock correction.
-//! No shared A/V clock, packet reordering, concealment or original-file changes.
 use super::RATE;
 use localtake_native_core::media_clock::{SampleTime, SenderTime};
 #[path = "playout_time.rs"]
@@ -168,12 +167,26 @@ impl Buffer {
         received: Instant,
         sender_time: Option<SenderTime>,
     ) {
+        if self.append(values, timestamp, received, sender_time) {
+            self.timing.arrived(timestamp, received);
+        }
+    }
+    pub(super) fn push_concealed(&mut self, values: &[f32], timestamp: u32, received: Instant) {
+        self.append(values, timestamp, received, None);
+    }
+    fn append(
+        &mut self,
+        values: &[f32],
+        timestamp: u32,
+        received: Instant,
+        sender_time: Option<SenderTime>,
+    ) -> bool {
         if values.len() > CAPACITY {
             *self = Self::default();
-            return;
+            return false;
         }
         if values.is_empty() {
-            return;
+            return false;
         }
         self.expire(received);
         if self.spans.len() == SPANS {
@@ -197,7 +210,7 @@ impl Buffer {
                 sender_time,
             },
         });
-        self.timing.arrived(timestamp, received);
+        true
     }
     #[cfg(test)]
     pub(super) fn mix(&mut self, now: Instant, output: &mut [f32], contributors: &mut [u8]) {

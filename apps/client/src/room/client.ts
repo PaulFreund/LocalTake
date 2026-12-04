@@ -1,7 +1,9 @@
 import {
   PROTOCOL_VERSION,
+  liveDiagnosticsSchema,
   type ClientMessage,
   type Credentials,
+  type LiveDiagnostics,
   type RoomState,
   type ServerMessage,
 } from "../../../../packages/protocol/src/index.js";
@@ -24,6 +26,11 @@ export class RoomClient extends EventTarget {
   telemetryEnabled = false;
   /** Coordinator accepts take markers (older ones reject the message). */
   markers = false;
+  diagnosticsSupported = false;
+  readonly remoteDiagnostics = new Map<
+    string,
+    { report: LiveDiagnostics; at: number; connectionId?: string }
+  >();
   private socket: WebSocket | null = null;
   private retry = 0;
   private closed = true;
@@ -32,6 +39,7 @@ export class RoomClient extends EventTarget {
   private connectTimer?: ReturnType<typeof setTimeout>;
   private lastReplyAt = 0;
   private releaseIdentity: (() => Promise<void>) | null = null;
+  private identityRequest: AbortController | null = null;
   private identityReleased: Promise<void> = Promise.resolve();
   private name = "";
   private requestRevision = 0;
@@ -136,37 +144,43 @@ export class RoomClient extends EventTarget {
     // must not replace the only socket able to stop an active local recorder.
     let ownRelease: (() => Promise<void>) | null = null;
     if (typeof navigator !== "undefined" && navigator.locks) {
-      const release = await new Promise<() => Promise<void>>(
-        (resolve, reject) => {
-          const request = navigator.locks.request(
-            `localtake-room-${credentials.roomId}-${credentials.participantId}`,
-            { ifAvailable: true },
-            (lock) => {
-              if (!lock) {
-                reject(
-                  new Error(
-                    "Dieser Raum ist mit deiner Identität bereits in einem anderen Tab geöffnet. Diesen Tab dort schließen und hier erneut öffnen. Gesicherte Originale bleiben erhalten.",
-                  ),
-                );
-                return;
-              }
-              return new Promise<void>((unlock) =>
-                resolve(async () => {
-                  unlock();
-                  await request;
-                }),
-              );
-            },
-          );
-          void request.catch(reject);
-        },
-      );
-      if (revision !== this.requestRevision) {
-        await release();
+      // The old document may still be releasing its lock after the tab closes.
+      const controller = new AbortController();
+      this.identityRequest = controller;
+      const timer = setTimeout(() => controller.abort(), 1500);
+      try {
+        const release = await new Promise<() => Promise<void>>(
+          (resolve, reject) => {
+            const request = navigator.locks.request(
+              `localtake-room-${credentials.roomId}-${credentials.participantId}`,
+              { signal: controller.signal },
+              () =>
+                new Promise<void>((unlock) =>
+                  resolve(async () => {
+                    unlock();
+                    await request;
+                  }),
+                ),
+            );
+            void request.catch(reject);
+          },
+        );
+        if (revision !== this.requestRevision) {
+          await release();
+          this.checkRequest(revision);
+        }
+        this.releaseIdentity = release;
+        ownRelease = release;
+      } catch (error) {
         this.checkRequest(revision);
+        if (!controller.signal.aborted) throw error;
+        throw new Error(
+          "Dieser Raum ist mit deiner Identität bereits in einem anderen Tab geöffnet. Diesen Tab dort schließen und hier erneut öffnen. Gesicherte Originale bleiben erhalten.",
+        );
+      } finally {
+        clearTimeout(timer);
+        if (this.identityRequest === controller) this.identityRequest = null;
       }
-      this.releaseIdentity = release;
-      ownRelease = release;
     }
     try {
       // Do not connect under a new identity unless it has been persisted.
@@ -230,6 +244,8 @@ export class RoomClient extends EventTarget {
         this.lastWelcomeAt = this.lastMessageAt;
         this.telemetryEnabled = message.telemetry?.enabled ?? false;
         this.markers = message.features?.includes("marker") ?? false;
+        this.diagnosticsSupported = message.features?.includes("diag") ?? false;
+        this.remoteDiagnostics.clear();
         this.diagnostic("authenticated", {
           participantId: message.participantId,
         });
@@ -244,7 +260,41 @@ export class RoomClient extends EventTarget {
             if (this.socket === socket) this.probe();
           }, i * 150);
       }
-      if (message.type === "room.state") this.state = message.state;
+      if (message.type === "room.state") {
+        this.state = message.state;
+        for (const [id, entry] of this.remoteDiagnostics) {
+          if (
+            !this.state.peers.some(
+              (peer) =>
+                peer.id === id &&
+                peer.connected &&
+                peer.connectionId === entry.connectionId,
+            )
+          )
+            this.remoteDiagnostics.delete(id);
+        }
+      }
+      if (message.type === "peer.diag") {
+        const peers = this.state?.peers ?? [];
+        const sender = peers.find(
+          (peer) => peer.id === message.from && peer.connected,
+        );
+        const report = liveDiagnosticsSchema.safeParse(message.diag);
+        if (
+          sender &&
+          report.success &&
+          peers.some(
+            (peer) =>
+              peer.id === credentials.participantId && peer.role === "host",
+          )
+        ) {
+          this.remoteDiagnostics.set(sender.id, {
+            report: report.data,
+            at: Date.now(),
+            connectionId: sender.connectionId,
+          });
+        }
+      }
       if (message.type === "error")
         this.diagnostic("server.error", {
           code: message.code,
@@ -334,6 +384,7 @@ export class RoomClient extends EventTarget {
   }
   leave() {
     this.requestRevision++;
+    this.identityRequest?.abort();
     if (this.credentials) this.diagnostic("room.left");
     this.closed = true;
     clearTimeout(this.reconnectTimer);
@@ -346,6 +397,8 @@ export class RoomClient extends EventTarget {
     this.state = null;
     this.credentials = null;
     this.telemetryEnabled = false;
+    this.diagnosticsSupported = false;
+    this.remoteDiagnostics.clear();
     this.identityReleased = this.releaseIdentity?.() ?? this.identityReleased;
     this.releaseIdentity = null;
     void this.identityReleased.catch(() => undefined);

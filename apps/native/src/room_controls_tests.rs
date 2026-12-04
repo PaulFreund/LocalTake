@@ -230,6 +230,7 @@ fn failed_local_recorder_keeps_the_shared_host_stop_enabled_with_the_current_tak
                 phase: "recording".into(),
                 participants: vec![own],
                 ready: vec![own],
+                excluded: Default::default(),
                 start_at: Some(1000.),
                 stop_at: None,
                 markers: Vec::new(),

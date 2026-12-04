@@ -122,6 +122,89 @@ it("ignores late events from the previous room after a link switch", async () =>
   expect(room.connected).toBe(true);
 });
 
+it("retains fresh remote reports for the host and clears them when the sender reconnects", async () => {
+  const own = credentials();
+  const sender = credentials().participantId;
+  await room.join(own, "Host");
+  const socket = Socket.instances[0];
+  socket.open();
+  const peers = [
+    { id: own.participantId, role: "host", connected: true },
+    {
+      id: sender,
+      role: "guest",
+      connected: true,
+      connectionId: crypto.randomUUID(),
+    },
+  ];
+  const state = { roomId: own.roomId, peers, take: null };
+  socket.message({ ...welcome(own), state, features: ["diag"] });
+  expect(room.diagnosticsSupported).toBe(true);
+  socket.message({
+    type: "peer.diag",
+    from: sender,
+    diag: { mic: "Testmikrofon" },
+  });
+  expect(room.remoteDiagnostics.get(sender)?.report.mic).toBe("Testmikrofon");
+  socket.message({
+    type: "room.state",
+    state: {
+      ...state,
+      peers: [peers[0], { ...peers[1], connectionId: crypto.randomUUID() }],
+    },
+  });
+  expect(room.remoteDiagnostics.size).toBe(0);
+  socket.message({
+    ...welcome(own),
+    state: {
+      ...state,
+      peers: peers.map((peer) => ({ ...peer, role: "guest" })),
+    },
+  });
+  socket.message({
+    type: "peer.diag",
+    from: sender,
+    diag: { mic: "Testmikrofon" },
+  });
+  expect(room.remoteDiagnostics.size).toBe(0);
+});
+
+it("allows a closing tab to release the identity and times out an active duplicate", async () => {
+  const value = credentials();
+  let grant: () => void = () => {};
+  const request = vi.fn(
+    (
+      _name: string,
+      { signal }: { signal: AbortSignal },
+      callback: () => Promise<void>,
+    ) =>
+      new Promise<void>((resolve, reject) => {
+        const cancelled = () => reject(signal.reason);
+        signal.addEventListener("abort", cancelled, { once: true });
+        grant = () => {
+          signal.removeEventListener("abort", cancelled);
+          if (!signal.aborted) void callback().then(resolve, reject);
+        };
+      }),
+  );
+  vi.stubGlobal("navigator", { locks: { request } });
+  const reopening = room.join(value, "Guest");
+  await vi.advanceTimersByTimeAsync(500);
+  expect(Socket.instances).toHaveLength(0);
+  grant();
+  await reopening;
+  expect(Socket.instances).toHaveLength(1);
+
+  const duplicate = new RoomClient(persist);
+  const blocked = expect(duplicate.join(value, "Guest")).rejects.toThrow(
+    "anderen Tab geöffnet",
+  );
+  await vi.advanceTimersByTimeAsync(1500);
+  await blocked;
+  expect(duplicate.credentials).toBeNull();
+  expect(Socket.instances).toHaveLength(1);
+});
+
 it("does not let a slower previous invitation replace the newer room", async () => {
   const old = credentials(),
     next = credentials();
@@ -211,10 +294,16 @@ it("keeps an active identity in its original tab and releases it on leave", asyn
     locks: {
       request: async (
         key: string,
-        _options: unknown,
+        { signal }: { signal: AbortSignal },
         callback: (lock: unknown) => unknown,
       ) => {
-        if (held.has(key)) return callback(null);
+        if (held.has(key)) {
+          return new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          });
+        }
         held.add(key);
         try {
           return await callback({ name: key });
@@ -231,7 +320,11 @@ it("keeps an active identity in its original tab and releases it on leave", asyn
     const first = Socket.instances[0];
     first.open();
     first.message(welcome(value));
-    await expect(other.join(value, "Guest")).rejects.toThrow("anderen Tab");
+    const rejected = expect(other.join(value, "Guest")).rejects.toThrow(
+      "anderen Tab",
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    await rejected;
     expect(room.connected).toBe(true);
     expect(Socket.instances).toHaveLength(1);
     expect(other.credentials).toBeNull();

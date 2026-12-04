@@ -17,8 +17,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
-// Native folder checks and codec preparation must finish before the shared start.
-const PREPARE_TIMEOUT_SECS: u64 = 180;
+// Stay inside the native prepared plan's 15-second validity window.
+const PREPARE_TIMEOUT_SECS: u64 = 12;
 
 #[derive(Clone)]
 pub struct Config {
@@ -183,9 +183,10 @@ mod tests {
             let rooms = app.rooms.lock().unwrap();
             let take = rooms[&room_id].take.as_ref().unwrap();
             assert_eq!(take.phase, "cancelled");
+            assert!(take.participants.is_empty());
             assert_eq!(
-                take.reason.as_deref(),
-                Some("Nicht alle Teilnehmer haben rechtzeitig bestätigt.")
+                take.excluded[&identity.participant_id],
+                "Vorbereitung nicht rechtzeitig bestätigt."
             );
         }
         app.handle(
@@ -205,8 +206,8 @@ mod tests {
         tokio::task::yield_now().await;
         let rooms = app.rooms.lock().unwrap();
         assert_eq!(
-            rooms[&room_id].take.as_ref().unwrap().reason.as_deref(),
-            Some("Host: Disk")
+            rooms[&room_id].take.as_ref().unwrap().excluded[&identity.participant_id],
+            "Disk"
         );
         assert!(rooms[&room_id].timer.is_none());
         drop(rooms);
@@ -241,9 +242,7 @@ mod tests {
                 .take
                 .as_ref()
                 .unwrap()
-                .reason
-                .as_ref()
-                .unwrap()
+                .excluded[&identity.participant_id]
                 .contains("neu öffnen")
         );
         app.handle(
@@ -253,7 +252,7 @@ mod tests {
         )
         .unwrap();
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::advance(Duration::from_secs(PREPARE_TIMEOUT_SECS - 1)).await;
         tokio::task::yield_now().await;
         let id = app.rooms.lock().unwrap()[&room_id]
             .take
@@ -386,6 +385,56 @@ impl Room {
             }
         }
     }
+    fn send_to_take_participants(&self, kind: &str) {
+        let Some(take) = &self.take else { return };
+        let encoded = socket::encode(&json!({"type": kind, "take": take}));
+        for member in &self.members {
+            if take.participants.contains(&member.peer.id)
+                && let Some(socket) = &member.socket
+            {
+                socket.send(encoded.clone());
+            }
+        }
+    }
+    fn exclude_preparing(&mut self, id: &str, reason: &str) {
+        if let Some(take) = self.take.as_mut().filter(|take| {
+            take.phase == "preparing" && take.participants.iter().any(|peer| peer == id)
+        }) {
+            take.ready.retain(|peer| peer != id);
+            take.excluded
+                .entry(id.to_owned())
+                .or_insert_with(|| reason.to_owned());
+        }
+    }
+    fn resolve_preparation(&mut self, now: f64, timed_out: bool) {
+        let Some(take) = self.take.as_mut().filter(|take| take.phase == "preparing") else {
+            return;
+        };
+        for id in &take.participants {
+            if !take.ready.contains(id) && !take.excluded.contains_key(id) {
+                if !timed_out {
+                    return;
+                }
+                take.excluded.insert(
+                    id.clone(),
+                    "Vorbereitung nicht rechtzeitig bestätigt.".into(),
+                );
+            }
+        }
+        take.participants.retain(|id| take.ready.contains(id));
+        if take.participants.is_empty() {
+            take.phase = "cancelled";
+            take.reason = Some("Kein Teilnehmer hat die Aufnahmevorbereitung bestätigt.".into());
+        } else {
+            take.phase = "recording";
+            take.start_at = Some(now + 1000.0);
+        }
+        let started = take.phase == "recording";
+        self.clear_timer();
+        if started {
+            self.send_to_take_participants("record.start");
+        }
+    }
     fn settle(&mut self) {
         if let Some(take) = self.take.as_mut().filter(|t| t.phase == "stopping")
             && take.participants.iter().all(|id| {
@@ -421,6 +470,15 @@ fn final_status(status: Option<&Value>, recording_id: &str) -> bool {
         s["recordingId"].as_str() == Some(recording_id)
             && matches!(s["state"].as_str(), Some("saved" | "partial" | "failed"))
     })
+}
+fn recording_progress(state: &Value) -> u8 {
+    match state.as_str() {
+        Some("finalizing") => 1,
+        Some("failed") => 2,
+        Some("partial") => 3,
+        Some("saved") => 4,
+        _ => 0,
+    }
 }
 #[derive(Clone)]
 pub struct Identity {
@@ -658,6 +716,13 @@ impl Coordinator {
             room.members.push(member);
             room.members.len() - 1
         };
+        if previous_index.is_some() {
+            room.exclude_preparing(
+                participant_id,
+                "Verbindung während der Vorbereitung ersetzt.",
+            );
+            room.resolve_preparation(self.clock(), false);
+        }
         socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "features": ["diag", "marker"], "state": room.state()}));
         self.log(
             if previous_index.is_some() {
@@ -790,28 +855,6 @@ impl Coordinator {
                 {
                     return Err("Eine Aufnahme ist bereits aktiv.");
                 }
-                let blocking: Vec<_> = room
-                    .members
-                    .iter()
-                    .filter(|m| m.socket.is_some() && !m.peer.ready)
-                    .map(|m| {
-                        format!(
-                            "{}: {}",
-                            m.peer.name,
-                            m.peer
-                                .ready_reason
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("Quellen und Speicher noch nicht bereit")
-                        )
-                    })
-                    .collect();
-                if !blocking.is_empty() {
-                    // Dynamic protocol errors are sent here; static errors use
-                    // the caller's common logging/close path.
-                    socket::error(&socket, "rejected", &blocking.join(" · "));
-                    return Ok(());
-                }
                 let destination = room
                     .members
                     .iter()
@@ -839,15 +882,40 @@ impl Coordinator {
                     participants: room
                         .members
                         .iter()
-                        .filter(|m| m.socket.is_some())
+                        .filter(|m| m.socket.is_some() && m.peer.ready)
                         .map(|m| m.peer.id.clone())
                         .collect(),
                     ready: Vec::new(),
+                    excluded: room
+                        .members
+                        .iter()
+                        .filter(|m| m.socket.is_some() && !m.peer.ready)
+                        .map(|m| {
+                            (
+                                m.peer.id.clone(),
+                                m.peer
+                                    .ready_reason
+                                    .as_deref()
+                                    .filter(|reason| !reason.is_empty())
+                                    .unwrap_or("Quellen und Speicher noch nicht bereit.")
+                                    .to_owned(),
+                            )
+                        })
+                        .collect(),
                     start_at: None,
                     stop_at: None,
                     reason: None,
                     markers: Vec::new(),
                 });
+                if room
+                    .take
+                    .as_ref()
+                    .is_some_and(|take| take.participants.is_empty())
+                {
+                    room.resolve_preparation(self.clock(), false);
+                    self.publish(room);
+                    return Ok(());
+                }
                 let room_id = room.id.clone();
                 let weak = Arc::downgrade(self);
                 let timer = tokio::spawn(async move {
@@ -855,21 +923,19 @@ impl Coordinator {
                     if let Some(app) = weak.upgrade() {
                         let mut rooms = app.rooms.lock().unwrap();
                         if let Some(room) = rooms.get_mut(&room_id)
-                            && let Some(take) = room
+                            && room
                                 .take
-                                .as_mut()
-                                .filter(|t| t.id == id && t.phase == "preparing")
+                                .as_ref()
+                                .is_some_and(|take| take.id == id && take.phase == "preparing")
                         {
-                            take.phase = "cancelled";
-                            take.reason =
-                                Some("Nicht alle Teilnehmer haben rechtzeitig bestätigt.".into());
                             room.timer = None;
+                            room.resolve_preparation(app.clock(), true);
                             app.publish(room);
                         }
                     }
                 });
                 room.timer = Some(timer.abort_handle());
-                room.broadcast(json!({"type": "record.prepare", "take": room.take}));
+                room.send_to_take_participants("record.prepare");
                 self.publish(room);
             }
             "record.ready" => {
@@ -880,39 +946,21 @@ impl Coordinator {
                 }) else {
                     return Ok(());
                 };
+                let id = &identity.participant_id;
                 if message["ready"] == false {
-                    take.phase = "cancelled";
-                    take.reason = Some(format!(
-                        "{}: {}",
-                        room.members[index].peer.name,
+                    room.exclude_preparing(
+                        id,
                         message["reason"]
                             .as_str()
                             .filter(|s| !s.is_empty())
-                            .unwrap_or("Aufnahme noch nicht bereit.")
-                    ));
-                    room.clear_timer();
-                    self.publish(room);
-                    return Ok(());
-                }
-                if message["prepared"] != true {
-                    take.phase = "cancelled";
-                    take.reason = Some(format!(
-                        "{}: Bitte alle LocalTake-Tabs schließen und neu öffnen. Diese Version bestätigt noch keinen vorbereiteten Recorder.",
-                        room.members[index].peer.name
-                    ));
-                    room.clear_timer();
-                    self.publish(room);
-                    return Ok(());
-                }
-                if !take.ready.contains(&identity.participant_id) {
+                            .unwrap_or("Aufnahme noch nicht bereit."),
+                    );
+                } else if message["prepared"] != true {
+                    room.exclude_preparing(id, "Bitte LocalTake neu öffnen. Diese Version bestätigt noch keinen vorbereiteten Recorder.");
+                } else if !take.excluded.contains_key(id) && !take.ready.contains(id) {
                     take.ready.push(identity.participant_id.clone());
                 }
-                if take.participants.iter().all(|id| take.ready.contains(id)) {
-                    take.phase = "recording";
-                    take.start_at = Some(self.clock() + 1000.0);
-                    room.clear_timer();
-                    room.broadcast(json!({"type": "record.start", "take": room.take}));
-                }
+                room.resolve_preparation(self.clock(), false);
                 self.publish(room);
             }
             "record.stop" => {
@@ -933,9 +981,10 @@ impl Coordinator {
                 let take = room.take.as_mut().unwrap();
                 if take.phase == "preparing" {
                     take.phase = "cancelled";
+                    take.reason = Some("Der Host hat die Aufnahmevorbereitung beendet.".into());
                 } else if take.phase == "recording" {
                     take.phase = "stopping";
-                    take.stop_at = Some(self.clock());
+                    take.stop_at = Some(self.clock().max(take.start_at.unwrap_or(0.0)));
                 }
                 let stop_at = take.stop_at;
                 room.settle();
@@ -987,6 +1036,21 @@ impl Coordinator {
             }
             "record.status" => {
                 let status = &message["status"];
+                let previous = room.members[index].peer.recording.as_ref();
+                if room.take.as_ref().is_some_and(|take| {
+                    if take.id == status["recordingId"] {
+                        matches!(take.phase, "preparing" | "cancelled")
+                            || !take.participants.contains(&identity.participant_id)
+                    } else {
+                        matches!(take.phase, "preparing" | "recording" | "stopping")
+                            || previous.is_some_and(|v| v["recordingId"] == take.id)
+                    }
+                }) || previous.is_some_and(|v| {
+                    v["recordingId"] == status["recordingId"]
+                        && recording_progress(&v["state"]) > recording_progress(&status["state"])
+                }) {
+                    return Ok(());
+                }
                 let key = json!([
                     status["recordingId"],
                     status["state"],
@@ -1054,6 +1118,11 @@ impl Coordinator {
         {
             room.members.remove(index);
         }
+        room.exclude_preparing(
+            &identity.participant_id,
+            "Verbindung während der Vorbereitung unterbrochen.",
+        );
+        room.resolve_preparation(self.clock(), false);
         room.settle();
         self.publish(room);
     }

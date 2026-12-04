@@ -127,6 +127,7 @@ async fn coordinator_restart_restores_only_the_same_hosts_idle_quality() {
                 phase: "preparing".into(),
                 participants: vec![own],
                 ready: vec![],
+                excluded: Default::default(),
                 start_at: None,
                 stop_at: None,
                 markers: Vec::new(),

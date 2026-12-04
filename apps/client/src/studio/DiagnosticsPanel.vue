@@ -31,6 +31,35 @@ const time = computed(() =>
     ? new Date(report.value.generatedAt).toLocaleTimeString("de-DE")
     : "",
 );
+const hostReports = computed(() => {
+  const { room, isHost } = studio.value;
+  if (!isHost || !room.connected) return [];
+  const now = report.value ? Date.parse(report.value.generatedAt) : Date.now();
+  return (room.state?.peers ?? [])
+    .filter(
+      (peer) => peer.connected && peer.id !== room.credentials?.participantId,
+    )
+    .map((peer) => {
+      const entry = room.remoteDiagnostics.get(peer.id);
+      const age = entry ? Math.max(0, (now - entry.at) / 1000) : undefined;
+      return {
+        peer,
+        age,
+        diag: age !== undefined && age <= 10 ? entry?.report : undefined,
+      };
+    });
+});
+const audioBuffer = (id: string) => {
+  const remote = studio.value.mesh.remotes.get(id);
+  return remote &&
+    remote.connection === "connected" &&
+    performance.now() - remote.lastTime <= 7500
+    ? remote.reception?.audioBufferMs
+    : undefined;
+};
+const peerName = (id: string) =>
+  studio.value.room.state?.peers.find((peer) => peer.id === id)?.name ??
+  "Teilnehmer";
 
 function refresh(): Promise<DiagnosticReport | null> {
   if (pending) return pending;
@@ -270,6 +299,72 @@ const turnConfigured = computed(() =>
               </template>
             </dl>
           </section>
+          <section
+            v-if="hostReports.length"
+            class="space-y-3"
+            aria-label="Berichte der Teilnehmer"
+          >
+            <h3 class="font-medium">Berichte der Teilnehmer</h3>
+            <article
+              v-for="entry in hostReports"
+              :key="entry.peer.id"
+              class="space-y-2 rounded-lg border p-3"
+            >
+              <h4 class="font-medium">{{ entry.peer.name }}</h4>
+              <template v-if="entry.diag">
+                <p class="text-xs text-muted-foreground">
+                  {{
+                    [entry.diag.platform, entry.diag.version]
+                      .filter(Boolean)
+                      .join(" · ")
+                  }}
+                  · vor {{ entry.age?.toFixed(0) }} s
+                </p>
+                <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
+                  <dt>Mikrofon</dt>
+                  <dd>{{ entry.diag.mic ?? "–" }}</dd>
+                  <dt>Kamera</dt>
+                  <dd>{{ entry.diag.camera ?? "–" }}</dd>
+                  <dt>Audioausgabe</dt>
+                  <dd>{{ entry.diag.output ?? "–" }}</dd>
+                  <dt>Koordinator</dt>
+                  <dd>
+                    {{
+                      entry.diag.rttMs !== undefined
+                        ? `${Math.round(entry.diag.rttMs)} ms RTT`
+                        : "–"
+                    }}
+                  </dd>
+                  <dt>Sendebitrate</dt>
+                  <dd>
+                    {{
+                      entry.diag.sendKbps !== undefined
+                        ? `${entry.diag.sendKbps} kbit/s`
+                        : "–"
+                    }}
+                  </dd>
+                </dl>
+                <ul
+                  v-if="entry.diag.peers.length"
+                  class="space-y-1 text-xs text-muted-foreground"
+                >
+                  <li v-for="link in entry.diag.peers" :key="link.id">
+                    Empfang von {{ peerName(link.id) }} · Audio
+                    {{ link.audioKbps ?? "–" }} kbit/s, Verlust
+                    {{ link.audioLoss?.toFixed(1) ?? "–" }} % · Video
+                    {{ link.videoKbps ?? "–" }} kbit/s
+                  </li>
+                </ul>
+              </template>
+              <p v-else class="text-xs text-muted-foreground">
+                {{
+                  entry.age === undefined
+                    ? "Noch kein Bericht."
+                    : "Letzter Bericht ist veraltet."
+                }}
+              </p>
+            </article>
+          </section>
           <section class="space-y-3" aria-label="Gegenstellen">
             <h3 class="font-medium">Gegenstellen</h3>
             <p v-if="!report.peers.length" class="text-muted-foreground">
@@ -309,6 +404,13 @@ const turnConfigured = computed(() =>
                 <dd>
                   {{ peer.channels.control?.readyState || "fehlt" }} /
                   {{ peer.channels.files?.readyState || "fehlt" }}
+                </dd>
+                <dt class="text-muted-foreground">Audio-Jitterpuffer</dt>
+                <dd>
+                  {{ audioBuffer(peer.id)?.toFixed(1) ?? "–"
+                  }}<template v-if="audioBuffer(peer.id) !== undefined">
+                    ms im letzten Messintervall</template
+                  >
                 </dd>
                 <dt class="text-muted-foreground">Netzwerkroute</dt>
                 <dd>

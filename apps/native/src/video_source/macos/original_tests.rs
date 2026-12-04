@@ -29,6 +29,7 @@ pub(crate) fn plans_with_span(lead: u64, span: u64) -> (PreparedTake, StartedTak
         phase: "preparing".into(),
         participants: vec![participant],
         ready: vec![],
+        excluded: Default::default(),
         start_at: None,
         stop_at: None,
         markers: Vec::new(),

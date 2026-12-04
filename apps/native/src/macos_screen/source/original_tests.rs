@@ -48,6 +48,7 @@ fn timing(
         phase: "preparing".into(),
         participants: vec![participant],
         ready: vec![],
+        excluded: Default::default(),
         start_at: None,
         stop_at: None,
         markers: Vec::new(),

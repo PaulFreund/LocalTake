@@ -504,7 +504,7 @@ pub(super) fn test(
                 }
             }
             wait(&mut port.state,Phase::Idle).await?;trace.step("controller-idle",None,None,"");
-            let mut take=RecorderTake{id:Uuid::new_v4(),command_id:Uuid::new_v4(),created_at:"2026-11-07T16:30:00Z".into(),phase:"preparing".into(),participants:vec![room.credentials.participant_id],ready:vec![],start_at:None,stop_at:None};
+            let mut take=RecorderTake{id:Uuid::new_v4(),command_id:Uuid::new_v4(),created_at:"2026-11-07T16:30:00Z".into(),phase:"preparing".into(),participants:vec![room.credentials.participant_id],ready:vec![],excluded:Default::default(),start_at:None,stop_at:None,markers:vec![]};
             if old.as_ref().is_some_and(|o|o["recordingId"]==take.id.to_string()){return Err(Error::Input);}
             let plan=clock.prepare_take(room.credentials.room_id,room.credentials.participant_id,take.clone()).map_err(|_|Error::Timestamp)?;
             set_start(&app,Instant::now()+Duration::from_secs(30))?;

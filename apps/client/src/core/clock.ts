@@ -83,6 +83,12 @@ export class SessionClock {
     // is only for its internal timeline; a freshly opened peer does not have it.
     return { ...mapping, offsetMs: mapping.offsetMs - this.continuityOffset };
   }
+  recentRoundTripMs(now = performance.now()) {
+    const recent = this.probes.filter((probe) => now - probe.local <= 15_000);
+    return recent.length
+      ? Math.min(...recent.map((probe) => probe.rtt))
+      : undefined;
+  }
   toSession(local: number): number {
     const m = this.last;
     return m ? m.localMs + m.offsetMs + (local - m.localMs) * m.drift : local;
