@@ -1,13 +1,13 @@
 //! Shared Apple AudioQueue engine for the existing room-owned playback worker. The output
 //! callback only returns one of three known buffer indices; worker copies PCM.
-use super::{Output, RATE, Result, Signal};
+use super::{Output, Position, RATE, Result, Signal};
 use crate::audio_source::{macos_queue_events as events, macos_queue_ffi as ffi};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -89,6 +89,9 @@ struct Callback {
     buffers: [AtomicPtr<ffi::QueueBuffer>; BUFFERS],
     state: [AtomicU8; BUFFERS],
     free: Sender<usize>,
+    /// When the queue last returned a fully consumed buffer (since `origin`).
+    origin: Instant,
+    returned_us: AtomicU64,
 }
 impl Callback {
     fn new(signal: Arc<Signal>, token: events::Token<'static>) -> (Arc<Self>, Receiver<usize>) {
@@ -102,6 +105,8 @@ impl Callback {
                 buffers: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
                 state: std::array::from_fn(|_| AtomicU8::new(OWNED)),
                 free,
+                origin: Instant::now(),
+                returned_us: AtomicU64::new(0),
             }),
             receiver,
         )
@@ -136,6 +141,10 @@ impl Callback {
             self.fail(1);
             return;
         };
+        self.returned_us.store(
+            self.origin.elapsed().as_micros() as u64,
+            Ordering::Release,
+        );
         if self.state[index]
             .compare_exchange(QUEUED, FREE, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -173,6 +182,9 @@ struct Render<R: Registration> {
     pending: Option<usize>,
     attempted_start: bool,
     closed: Option<Result<()>>,
+    /// Frames handed to the queue, including the silent priming buffers.
+    submitted: u64,
+    position: Option<Position>,
 }
 impl<R: Registration> Render<R> {
     fn build(
@@ -199,6 +211,8 @@ impl<R: Registration> Render<R> {
             pending: None,
             attempted_start: false,
             closed: None,
+            submitted: 0,
+            position: None,
         };
         if let Err(error) = render.prepare() {
             return render.close().and(Err(error));
@@ -248,6 +262,7 @@ impl<R: Registration> Render<R> {
         self.active()?;
         self.callback.state[index].store(QUEUED, Ordering::Release);
         self.registration.as_mut().ok_or(INVALID)?.enqueue(index)?;
+        self.submitted += FRAMES as u64;
         self.active()
     }
     fn close(&mut self) -> Result<()> {
@@ -298,6 +313,7 @@ impl<R: Registration> Output for Render<R> {
                         return Err(INVALID);
                     }
                     self.pending = Some(index);
+                    self.position = self.read_position();
                     return Ok(Some(FRAMES));
                 }
                 Err(TryRecvError::Disconnected) => return Err(INVALID),
@@ -317,8 +333,37 @@ impl<R: Registration> Output for Render<R> {
         }
         result
     }
-    // Reusable buffers do not prove audible playback. No fabricated device
-    // position or latency is published; the optional default stays None.
+    // Reusable buffers do not prove audible playback: no device clock is
+    // published (lip sync stays off here). The application read position
+    // below is measured from buffer returns, like Windows' padding.
+    fn position(&self) -> Option<Position> {
+        self.position
+    }
+}
+impl<R: Registration> Render<R> {
+    /// Frames still queued when the last buffer came back, minus what the
+    /// queue consumed since. Diagnostics/head only, never a device clock.
+    fn read_position(&self) -> Option<Position> {
+        let queued = self
+            .callback
+            .state
+            .iter()
+            .filter(|s| s.load(Ordering::Acquire) == QUEUED)
+            .count()
+            * FRAMES;
+        let now = Instant::now();
+        let returned = self.callback.returned_us.load(Ordering::Acquire);
+        let since = (self.callback.origin.elapsed().as_micros() as u64).checked_sub(returned)?;
+        let consumed = (since * u64::from(RATE) / 1_000_000) as usize;
+        Some(Position {
+            device: None,
+            submitted: self.submitted,
+            queued: queued.saturating_sub(consumed),
+            observed: now,
+            // Over 10 ms (or before any return) the head rejects it.
+            uncertainty: Duration::from_micros(since),
+        })
+    }
 }
 impl<R: Registration> Drop for Render<R> {
     fn drop(&mut self) {

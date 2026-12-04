@@ -205,7 +205,13 @@ fn silent_priming_uses_three_buffers_and_only_returned_index_can_be_rewritten() 
     assert_eq!(output.capacity(), Err(INVALID));
     output.write(&[0.25; FRAMES]).unwrap();
     assert_eq!(shared.pcm.lock().unwrap().len(), 4);
-    assert!(output.position().is_none());
+    // Measured at capacity(): three priming buffers submitted, the two not
+    // yet returned still queued (minus what played since the return).
+    let position = output.position().unwrap();
+    assert!(position.device.is_none());
+    assert_eq!(position.submitted, (BUFFERS * FRAMES) as u64);
+    assert!(position.queued <= 2 * FRAMES);
+    assert!(position.uncertainty <= Duration::from_millis(10));
     output.close().unwrap();
     assert!(!shared.occupied.load(Ordering::Acquire));
 }
