@@ -39,7 +39,14 @@ fn reception(r: &Reception, skew: Option<f64>) -> Option<String> {
                 "Verzögerung {} ms",
                 (ms as f64 - skew).max(0.0).round()
             )),
-            None => parts.push(format!("Verzögerung {ms} ms (Uhren nicht abgeglichen)")),
+            // Without the sender's clock offset (browser, older client) the
+            // raw value mixes in the two clocks' difference; browsers' RTCP
+            // sender time is not even wall clock (seen: -13904 ms). Show it
+            // only where it is plausible, marked as unchecked.
+            None if (0..=3000).contains(&ms) => {
+                parts.push(format!("Verzögerung ≈{ms} ms (Uhren nicht abgeglichen)"))
+            }
+            None => {}
         }
     }
     if let Some(kbps) = r.audio_kbps {
@@ -157,6 +164,12 @@ mod tests {
             "Mikro: Shure MV7 · Kamera: aus · Ausgabe: Standard\nv0.1.0 abc1234"
         );
         assert!(describe(&state, guest).starts_with("Keine Diagnose"));
+        // Without the guest's clock offset: implausible raw delays are hidden.
+        state.diagnostics.peers[0].delay_ms = Some(-13904);
+        assert!(!describe(&state, guest).contains("Verzögerung"));
+        state.diagnostics.peers[0].delay_ms = Some(120);
+        assert!(describe(&state, guest).contains("Verzögerung ≈120 ms (Uhren nicht abgeglichen)"));
+        state.diagnostics.peers[0].delay_ms = Some(385);
         state.peer_diagnostics.push(PeerDiagnostics {
             id: guest,
             diagnostics: Diagnostics {
