@@ -1,6 +1,7 @@
 //! Actual normal native media owners against the production Web mesh.
 //! The explicit Node runner supplies only its own browser/coordinator/window.
 use super::*;
+use localtake_native_core::incoming_video::Row;
 
 type Checked<T> = Result<T, String>;
 macro_rules! check {
@@ -88,14 +89,27 @@ async fn pictures(host: &Actor, peer: Uuid, portrait: bool, both: bool) -> Check
                 );
             }
         }
-        check!(
-            Instant::now() < until,
-            format!(
-                "Decoded Web screen deadline: camera={:?}; screen={:?}",
-                camera.rows.iter().map(|r| &r.error).collect::<Vec<_>>(),
-                screen.rows.iter().map(|r| &r.error).collect::<Vec<_>>()
-            )
-        );
+        if Instant::now() >= until {
+            let describe = |rows: &[Row]| {
+                rows.iter()
+                    .map(|row| {
+                        let frame = row.frame.as_ref().map(|frame| {
+                            let age_ms = frame
+                                .timing
+                                .map(|timing| timing.received.elapsed().as_millis());
+                            (frame.width, frame.height, age_ms)
+                        });
+                        (row.error.clone(), frame)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            return Err(format!(
+                "Decoded Web screen deadline: (error, frame width/height/age ms) camera={:?}; screen={:?}; non-silent audio samples={}",
+                describe(&camera.rows),
+                describe(&screen.rows),
+                host.audio_samples.load(Ordering::Acquire),
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
