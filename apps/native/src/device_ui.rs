@@ -231,8 +231,17 @@ impl DeviceUi {
             app.set_microphone_add_index(ModelRc::new(VecModel::from(index)));
         }
     }
+    /// Windows room between takes: cameras/microphones may be added (see
+    /// Choices::devices_in_room).
+    fn room_devices(&self, app: &StudioWindow) -> bool {
+        !self.closing.get()
+            && app.get_recording_phase() == 0
+            && !app.get_devices_busy()
+            && !app.get_screen_handover_pending()
+            && self.selection.lock().unwrap().devices_in_room()
+    }
     fn authorize(&self, app: &StudioWindow, kind: devices::Kind, index: i32) {
-        if !self.editable(app) || !devices::source_selection_supported(kind) {
+        if !(self.editable(app) || self.room_devices(app)) || !devices::source_selection_supported(kind) {
             return;
         }
         #[cfg(target_os = "android")]
@@ -523,6 +532,7 @@ pub(crate) fn bind_with_playback(
         devices::Kind::Input,
     ));
     app.set_output_choice_supported(cfg!(any(target_os = "android", windows, target_os = "macos")));
+    app.set_room_devices_supported(cfg!(windows));
     #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     {
         let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());

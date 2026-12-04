@@ -111,7 +111,8 @@ fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
     object(
         value,
         &[
-            "mic", "camera", "output", "version", "platform", "rttMs", "sendKbps", "peers",
+            "mic", "camera", "output", "version", "platform", "rttMs", "sendKbps",
+            "wallOffsetMs", "peers",
         ],
     )?;
     let obj = value.as_object_mut().ok_or(InvalidMessage)?;
@@ -122,6 +123,10 @@ fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
     optional(obj, "platform", |v| string(v, 20))?;
     optional(obj, "rttMs", |v| number(v, false, 600_000.0))?;
     optional(obj, "sendKbps", |v| number(v, true, 1_000_000.0))?;
+    // Wall clock minus room clock: signed, any plausible epoch value.
+    optional(obj, "wallOffsetMs", |v| {
+        v.as_f64().is_some_and(|n| n.is_finite() && n.abs() <= 1e14)
+    })?;
     if let Some(peers) = obj.get_mut("peers") {
         let peers = peers.as_array_mut().ok_or(InvalidMessage)?;
         if peers.len() > 16 {
@@ -137,9 +142,13 @@ fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
             )?;
             let p = peer.as_object().ok_or(InvalidMessage)?;
             required(p, "id", id)?;
-            for key in ["videoKbps", "audioKbps", "width", "height", "delayMs"] {
+            for key in ["videoKbps", "audioKbps", "width", "height"] {
                 optional(p, key, |v| number(v, true, 1_000_000.0))?;
             }
+            // Against the sender's wall clock: negative when clocks differ.
+            optional(p, "delayMs", |v| {
+                v.as_f64().is_some_and(|n| n.fract() == 0.0 && n.abs() <= 1_000_000.0)
+            })?;
             for key in ["videoFps", "videoLoss", "audioLoss"] {
                 optional(p, key, |v| number(v, false, 1000.0))?;
             }

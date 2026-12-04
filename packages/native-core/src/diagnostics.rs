@@ -26,8 +26,14 @@ pub struct Diagnostics {
     pub platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<f64>,
+    /// Live camera bits actually encoded and sent over the last window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_kbps: Option<u64>,
+    /// System wall clock minus the room clock (ms). Two reports' difference
+    /// is the two machines' clock difference; the host removes it from
+    /// picture delays measured against the sender's wall clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_offset_ms: Option<f64>,
     #[serde(default)]
     pub peers: Vec<Reception>,
 }
@@ -48,9 +54,10 @@ pub struct Reception {
     pub audio_kbps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_loss: Option<f64>,
-    /// Picture delay from capture to display, as the video view measures it.
+    /// Picture delay from capture to display against the sender's wall
+    /// clock; negative when the receiver's clock is behind (host corrects).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delay_ms: Option<u64>,
+    pub delay_ms: Option<i64>,
 }
 
 /// Another participant's latest report, as relayed to this host.
@@ -113,7 +120,7 @@ struct Window {
 #[derive(Default)]
 pub(crate) struct Counters {
     windows: HashMap<(Uuid, Kind), Window>,
-    video: HashMap<Uuid, (u64, Instant)>,
+    video: HashMap<Uuid, (i64, Instant)>,
 }
 impl Counters {
     pub(crate) fn packet(&mut self, peer: Uuid, kind: Kind, seq: u16, bytes: usize, marker: bool, now: Instant) {
@@ -121,7 +128,7 @@ impl Counters {
         window.from.get_or_insert(now);
         window.counter.packet(seq, bytes, marker, now);
     }
-    fn picture(&mut self, peer: Uuid, delay_ms: u64, now: Instant) {
+    fn picture(&mut self, peer: Uuid, delay_ms: i64, now: Instant) {
         self.video.insert(peer, (delay_ms, now));
     }
     /// Rates since the previous sample; restarts every window. Peers silent
@@ -181,6 +188,39 @@ impl Counters {
 }
 
 #[derive(Default)]
+struct Encoded {
+    bytes: u64,
+    from: Option<Instant>,
+}
+static ENCODED: LazyLock<Mutex<Encoded>> = LazyLock::new(Mutex::default);
+/// The live camera encoder published one picture of this size.
+#[cfg_attr(not(feature = "rtc"), allow(dead_code))]
+pub(crate) fn encoded(bytes: usize) {
+    let mut e = ENCODED.lock().unwrap_or_else(|e| e.into_inner());
+    e.from.get_or_insert_with(Instant::now);
+    e.bytes += bytes as u64;
+}
+/// Encoded kbps since the previous call; None without pictures.
+fn encoded_kbps(now: Instant) -> Option<u64> {
+    let mut e = ENCODED.lock().unwrap_or_else(|e| e.into_inner());
+    let from = e.from?;
+    let seconds = now.saturating_duration_since(from).as_secs_f64();
+    if seconds < 0.2 {
+        return None;
+    }
+    let kbps = (e.bytes as f64 * 8.0 / seconds / 1000.0).round() as u64;
+    *e = Encoded {
+        bytes: 0,
+        from: Some(now),
+    };
+    // A stopped camera leaves one empty window, then reports nothing.
+    if kbps == 0 {
+        e.from = None;
+    }
+    Some(kbps)
+}
+
+#[derive(Default)]
 struct Local {
     mic: Option<String>,
     camera: Option<String>,
@@ -213,7 +253,7 @@ pub fn set_app(version: &str, platform: &str) {
     local.platform = label(Some(platform)).map(|v| v.chars().take(20).collect());
 }
 /// The video view reports each new peer picture's capture-to-display delay.
-pub fn received_picture(peer: Uuid, delay_ms: u64) {
+pub fn received_picture(peer: Uuid, delay_ms: i64) {
     COUNTERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -228,7 +268,8 @@ pub(crate) fn packet(peer: Uuid, kind: Kind, seq: u16, bytes: usize, marker: boo
 }
 /// This participant's current report.
 #[cfg_attr(not(feature = "rtc"), allow(dead_code))]
-pub(crate) fn sample(rtt_ms: Option<f64>, send_kbps: Option<u64>) -> Diagnostics {
+pub(crate) fn sample(rtt_ms: Option<f64>, wall_offset_ms: Option<f64>) -> Diagnostics {
+    let send_kbps = encoded_kbps(Instant::now());
     let peers = COUNTERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -242,6 +283,7 @@ pub(crate) fn sample(rtt_ms: Option<f64>, send_kbps: Option<u64>) -> Diagnostics
         platform: local.platform.clone(),
         rtt_ms: rtt_ms.map(|r| (r * 10.0).round() / 10.0),
         send_kbps,
+        wall_offset_ms: wall_offset_ms.map(|w| w.round()),
         peers,
     }
 }

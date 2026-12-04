@@ -17,7 +17,11 @@ fn rate(kbps: u64) -> String {
 fn percent(value: f64) -> String {
     format!("{value:.1} %").replace('.', ",")
 }
-fn reception(r: &Reception) -> Option<String> {
+/// `skew`: receiver wall clock minus sender wall clock (ms), from both
+/// participants' room-clock offsets. The picture delay is measured against
+/// the sender's wall clock, so a machine running 300 ms off would otherwise
+/// add or hide 300 ms.
+fn reception(r: &Reception, skew: Option<f64>) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(kbps) = r.video_kbps {
         let mut video = format!("Bild {}", rate(kbps));
@@ -30,7 +34,13 @@ fn reception(r: &Reception) -> Option<String> {
         parts.push(video);
     }
     if let Some(ms) = r.delay_ms {
-        parts.push(format!("Verzögerung {ms} ms"));
+        match skew {
+            Some(skew) => parts.push(format!(
+                "Verzögerung {} ms",
+                (ms as f64 - skew).max(0.0).round()
+            )),
+            None => parts.push(format!("Verzögerung {ms} ms (Uhren nicht abgeglichen)")),
+        }
     }
     if let Some(kbps) = r.audio_kbps {
         let mut audio = format!("Ton {}", rate(kbps));
@@ -80,7 +90,14 @@ pub(crate) fn describe(state: &Snapshot, peer: Uuid) -> String {
             .join("\n");
     }
     let mut lines = Vec::new();
-    match state.peer_diagnostics.iter().find(|d| d.id == peer) {
+    let report = state.peer_diagnostics.iter().find(|d| d.id == peer);
+    // Host wall offset minus the peer's: "Bei dir" is received by the host.
+    let skew = state
+        .diagnostics
+        .wall_offset_ms
+        .zip(report.and_then(|r| r.diagnostics.wall_offset_ms))
+        .map(|(host, peer)| host - peer);
+    match report {
         Some(report) => {
             lines.push(devices(&report.diagnostics));
             let link = link(&report.diagnostics);
@@ -92,7 +109,7 @@ pub(crate) fn describe(state: &Snapshot, peer: Uuid) -> String {
                 .peers
                 .iter()
                 .find(|r| r.id == own)
-                .and_then(reception)
+                .and_then(|r| reception(r, skew.map(|s| -s)))
             {
                 lines.push(format!("Empfängt von dir: {text}"));
             }
@@ -104,7 +121,7 @@ pub(crate) fn describe(state: &Snapshot, peer: Uuid) -> String {
         .peers
         .iter()
         .find(|r| r.id == peer)
-        .and_then(reception)
+        .and_then(|r| reception(r, skew))
     {
         lines.push(format!("Bei dir: {text}"));
     }
@@ -124,6 +141,8 @@ mod tests {
         };
         state.diagnostics.mic = Some("Shure MV7".into());
         state.diagnostics.version = Some("v0.1.0 abc1234".into());
+        // The host's wall clock runs 300 ms ahead of the guest's.
+        state.diagnostics.wall_offset_ms = Some(300.0);
         state.diagnostics.peers.push(Reception {
             id: guest,
             video_kbps: Some(1760),
@@ -131,7 +150,7 @@ mod tests {
             video_loss: Some(0.4),
             audio_kbps: Some(64),
             audio_loss: Some(0.0),
-            delay_ms: Some(85),
+            delay_ms: Some(385),
         });
         assert_eq!(
             describe(&state, own),
@@ -146,10 +165,12 @@ mod tests {
                 platform: Some("Windows".into()),
                 rtt_ms: Some(23.4),
                 send_kbps: Some(400),
+                wall_offset_ms: Some(0.0),
                 peers: vec![Reception {
                     id: own,
                     video_kbps: Some(2000),
                     video_loss: Some(3.1),
+                    delay_ms: Some(-280),
                     ..Reception::default()
                 }],
                 ..Diagnostics::default()
@@ -160,7 +181,7 @@ mod tests {
             describe(&state, guest),
             "Mikro: Headset · Kamera: C920 · Ausgabe: Standard\n\
              Windows · Server-Ping 23 ms · Bild-Senderate 400 kbit/s\n\
-             Empfängt von dir: Bild 2,0 Mbit/s · 3,1 % Verlust\n\
+             Empfängt von dir: Bild 2,0 Mbit/s · 3,1 % Verlust · Verzögerung 20 ms\n\
              Bei dir: Bild 1,8 Mbit/s · 30 fps · 0,4 % Verlust · Verzögerung 85 ms · Ton 64 kbit/s · 0,0 % Verlust"
         );
     }

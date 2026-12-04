@@ -309,6 +309,14 @@ impl Choices {
             false
         }
     }
+    /// Windows (Paul 04.12. "warum kann ich hier keine Kamera hinzufügen"):
+    /// an open room may add or replace cameras and microphones between takes,
+    /// staged like the screen share; the recorder re-pins its layout at the
+    /// next preparation and a running take keeps its own sources (the caller
+    /// offers this only while no take runs).
+    pub(crate) fn devices_in_room(&self) -> bool {
+        self.screen_in_room()
+    }
     fn screen_editable(&self) -> Result<(), String> {
         if self.screen_in_room() {
             Ok(())
@@ -378,7 +386,10 @@ impl Choices {
         })
     }
     pub(crate) fn add(&mut self, kind: Kind, id: String, label: String) -> Result<(), String> {
-        self.editable()?;
+        let in_room = self.devices_in_room();
+        if !in_room {
+            self.editable()?;
+        }
         #[cfg(any(target_os = "android", test))]
         if kind == Kind::Camera && self.entries.iter().any(|e| e.android_camera.is_some()) {
             return Err("Android-Kamera aus der aktuellen Liste erneut auswählen.".into());
@@ -413,6 +424,9 @@ impl Choices {
         let first = !self.entries.iter().any(|s| s.kind == kind);
         self.entries.push(Self::choice(kind, id, label)?);
         self.chosen_for_room(kind, first);
+        if in_room {
+            self.publish_sources();
+        }
         Ok(())
     }
     /// Paul, 25.11.: a chosen camera/microphone is live in the room at once,
@@ -1175,7 +1189,11 @@ mod tests {
         assert!(c.original_muted(Kind::Input));
         assert!(!c.rows()[0].contains('\n'));
         assert!(c.clear().is_err());
-        assert!(c.add(Kind::Input, "extra".into(), "Extra".into()).is_err());
+        // Windows stages an added device for the next take (Paul 04.12.).
+        assert_eq!(
+            c.add(Kind::Input, "extra".into(), "Extra".into()).is_ok(),
+            cfg!(windows)
+        );
         drop(c);
         drop(consent);
         assert!(updates.has_changed().is_err());
@@ -1240,7 +1258,7 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    fn open_room_stages_screen_changes_but_keeps_devices_and_never_drops_its_last_source() {
+    fn open_room_stages_screen_and_device_additions_and_never_drops_its_last_source() {
         let selection: Selection = Default::default();
         selection
             .lock()
@@ -1253,13 +1271,20 @@ mod tests {
         consent.bind_screen(screen.clone());
         let updates = consent.source_updates();
         let mut c = selection.lock().unwrap();
-        assert!(c.locked() && c.screen_in_room());
-        // Device add/remove stays locked; only the screen share is staged.
-        assert!(c.add(Kind::Camera, "camera-a".into(), "Camera A".into()).is_err());
+        assert!(c.locked() && c.screen_in_room() && c.devices_in_room());
+        // Paul 04.12.: a camera added in the room is staged for the next
+        // take (published at once, first camera goes live); removal stays
+        // locked so the room never loses a pinned source mid-session.
+        c.add(Kind::Camera, "camera-a".into(), "Camera A".into()).unwrap();
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(updates.borrow().len(), 2);
+        assert!(c.live_requested());
+        assert_eq!(c.live_labels(), (Some("Microphone A".into()), Some("Camera A".into())));
+        assert!(c.remove(1).is_err());
         // Ending a share (none here) republishes the same complete layout.
         c.set_screen(None).unwrap();
         assert!(updates.has_changed().unwrap());
-        assert_eq!(updates.borrow().len(), 1);
+        assert_eq!(updates.borrow().len(), 2);
         assert!(!screen.state().enabled);
         // Live share needs an admitted screen, also inside the room.
         assert!(c.choose_screen_live(true).is_err());
@@ -1496,12 +1521,11 @@ mod tests {
             assert!(choices.locked());
             assert!(choices.clear().is_err());
             assert!(choices.remove(0).is_err());
-            assert!(
-                choices
-                    .add(Kind::Input, "other".into(), "Other".into())
-                    .is_err()
-            );
-            assert_eq!(choices.len(), 1);
+            let added = choices.add(Kind::Input, "other".into(), "Other".into());
+            // Windows rooms stage added devices for the next take (Paul
+            // 04.12.); other platforms keep their room-bound sources.
+            assert_eq!(added.is_ok(), cfg!(windows));
+            assert_eq!(choices.len(), if cfg!(windows) { 2 } else { 1 });
         }
         drop(guard);
         assert!(!selection.lock().unwrap().locked());

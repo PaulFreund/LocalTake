@@ -234,9 +234,9 @@ fn delay(frame: &Frame) -> Option<slint::SharedString> {
         .map_or(String::new(), |us| format!("; Ton {} ms", us / 1000));
     Some(format!("Verzögerung {total} ms, davon lokal {local} ms (Lippensynchron-Halt {held} ms){audio}").into())
 }
-/// Sender capture to now in ms, for the host diagnostics (None without
-/// sender timing or with an implausible clock).
-fn delay_ms(frame: &Frame) -> Option<u64> {
+/// Sender capture to now in ms against the sender's wall clock, for the host
+/// diagnostics (signed: clocks differ; None without sender timing).
+fn delay_ms(frame: &Frame) -> Option<i64> {
     let sender = frame.timing?.sender_time?.unix_micros()?;
     let now = i64::try_from(
         std::time::SystemTime::now()
@@ -245,7 +245,7 @@ fn delay_ms(frame: &Frame) -> Option<u64> {
             .as_micros(),
     )
     .ok()?;
-    u64::try_from((now - sender) / 1000).ok().filter(|ms| *ms < 600_000)
+    Some((now - sender) / 1000).filter(|ms| ms.abs() < 600_000)
 }
 /// Physical size of the tile each source is shown in, as conversion bound.
 fn targets(app: &StudioWindow, peers: impl Iterator<Item = Uuid>, screen: bool) -> HashMap<Uuid, (u32, u32)> {

@@ -412,6 +412,10 @@ impl Source {
             bytes: avcc.to_vec(),
         });
         inner.bytes += frame.bytes.len();
+        if matches!(self.video.role, Role::Camera) {
+            // Host diagnostics: what the shared live encoder actually sends.
+            crate::diagnostics::encoded(frame.bytes.len());
+        }
         inner.frames.push_back(frame);
         inner.state.active = true;
         inner.stamp.active.store(true, Ordering::Release);

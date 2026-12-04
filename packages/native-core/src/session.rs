@@ -1922,12 +1922,16 @@ async fn connection(
             }
             _ = diag_tick.tick() => {
                 if welcomed {
-                    #[cfg(feature = "rtc")]
-                    let send_kbps = camera.state().active.then(|| camera.link_target_bps()).flatten().map(|bps| bps / 1000);
-                    #[cfg(not(feature = "rtc"))]
-                    let send_kbps = None;
                     let rtt = state.borrow().clock.rtt_ms;
-                    let report = crate::diagnostics::sample(rtt, send_kbps);
+                    // System wall clock minus room clock, from the synced mapping.
+                    let now = clock.now_ms();
+                    let wall_offset = clock.mapping(now).and_then(|m| {
+                        let room = m.local_ms + m.offset_ms + (now - m.local_ms) * m.drift;
+                        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64() * 1000.;
+                        let offset = wall - room;
+                        offset.is_finite().then_some(offset)
+                    });
+                    let report = crate::diagnostics::sample(rtt, wall_offset);
                     let stale = DIAG_INTERVAL * 5;
                     state.send_modify(|s| {
                         s.diagnostics = report.clone();

@@ -443,6 +443,10 @@ export component StudioWindow inherits Window {
     in property <int> source-count;
     in-out property <string> source-error;
     in property <bool> source-choice-locked;
+    // Windows: cameras/microphones may be added or replaced in the room
+    // between takes; the next take pins the new layout (Paul 04.12.).
+    in property <bool> room-devices-supported;
+    private property <bool> room-devices: root.room-devices-supported && root.in-room && root.connected && root.recording-phase == 0;
     in property <bool> can-prepare;
     in property <bool> can-stop;
     in property <string> recording-status;
@@ -2017,7 +2021,7 @@ export component StudioWindow inherits Window {
                                     padding: 12px;
                                     spacing: 12px;
                                     alignment: start;
-                                    if root.source-choice-locked && root.in-room: Paragraph { text: "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
+                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone zwischen den Aufnahmen änderbar; sie gelten ab der nächsten Aufnahme. Aufnahmeordner nach dem Verlassen." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
                                     if root.setup-section == 0: Card { title: "Aufnahmequalität"; has-icon: true; icon: @image-url("icons/circle.svg");
                             HorizontalLayout {
                                 spacing: 8px;
@@ -2084,7 +2088,7 @@ export component StudioWindow inherits Window {
                                     current: index < root.source-choices.length ? root.source-choices[index] : -1;
                                     chosen: true;
                                     placeholder: row;
-                                    enabled: root.camera-selection-supported && !root.source-choice-locked && !root.devices-busy;
+                                    enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-devices) && !root.devices-busy;
                                     picked(i) => { if i >= 0 { root.replace-camera(index, i); } }
                                 }
                                 if index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0: DeviceSelect {
@@ -2095,7 +2099,7 @@ export component StudioWindow inherits Window {
                                     current: index < root.source-choices.length ? root.source-choices[index] : -1;
                                     chosen: true;
                                     placeholder: row;
-                                    enabled: root.microphone-selection-supported && !root.source-choice-locked && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                    enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-devices) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
                                     picked(i) => { if i >= 0 { root.replace-microphone(index, i); } }
                                 }
                                 if !(root.source-is-camera[index] && root.camera-labels.length > 0) && !(index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0): Rectangle {
@@ -2126,7 +2130,7 @@ export component StudioWindow inherits Window {
                                 label: "Kamera";
                                 options: root.camera-add-labels;
                                 placeholder: "Kamera hinzufügen …";
-                                enabled: root.camera-selection-supported && !root.source-choice-locked && !root.devices-busy;
+                                enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-devices) && !root.devices-busy;
                                 picked(i) => { if i >= 0 && i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
                             }
                             if root.microphone-add-labels.length > 0: DeviceSelect {
@@ -2134,7 +2138,7 @@ export component StudioWindow inherits Window {
                                 label: "Mikrofon";
                                 options: root.microphone-add-labels;
                                 placeholder: "Mikrofon hinzufügen …";
-                                enabled: root.microphone-selection-supported && !root.source-choice-locked && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-devices) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
                                 picked(i) => { if i >= 0 && i < root.microphone-add-index.length { root.authorize-microphone(root.microphone-add-index[i]); } }
                             }
                             if !root.in-room && root.microphone-source >= 0 && (root.lobby-meter || root.lobby-microphone-note != ""): LevelMeter { level: root.lobby-level; meter: root.lobby-meter; silent: root.lobby-silent; note: root.lobby-microphone-note; }

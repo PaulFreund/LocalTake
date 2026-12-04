@@ -61,6 +61,7 @@ mod tests {
         SocketHandle::test_texts(&mut other_rx);
         let message = crate::protocol::client_message(json!({"type": "diag", "diag": {
             "mic": "USB-Mikrofon", "version": "v0.1.0", "rttMs": 23.5, "sendKbps": 1800,
+            "wallOffsetMs": -317.0,
             "secret": "dropped",
             "peers": [{"id": Uuid::new_v4().to_string(), "videoKbps": 900, "videoLoss": 1.5}]
         }}))
@@ -73,6 +74,7 @@ mod tests {
         assert_eq!(relayed["from"], guest_id);
         assert_eq!(relayed["diag"]["mic"], "USB-Mikrofon");
         assert!(relayed["diag"].get("secret").is_none());
+        assert_eq!(relayed["diag"]["wallOffsetMs"], -317.0);
         assert!(SocketHandle::test_texts(&mut guest_rx).is_empty());
         assert!(SocketHandle::test_texts(&mut other_rx).is_empty());
         // The host's own report goes to no one.

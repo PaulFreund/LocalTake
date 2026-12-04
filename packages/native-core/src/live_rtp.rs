@@ -21,6 +21,55 @@ const LINK_INITIAL_BPS: f64 = 3_000_000.0;
 const LINK_MIN_BPS: f64 = 150_000.0;
 const LINK_MAX_BPS: f64 = 20_000_000.0;
 
+/// Loss-based link rate (GCC loss controller, draft-ietf-rmcat-gcc-02 §5.5,
+/// with a recovery band). Paul 04.12.: a guest stayed "sehr verpixelt" and
+/// never recovered. The library controller holds between 2 and 10 % loss, so
+/// after one drop a Wi-Fi link with steady 2-6 % loss kept its low rate for
+/// good. Here: below 3 % climb 8 % per report, up to 6 % probe 2 %, above
+/// 10 % back off in proportion; 6-10 % holds.
+struct LinkRate {
+    target: f64,
+    average: Option<f64>,
+    last_change: Option<std::time::Instant>,
+}
+impl LinkRate {
+    const CLIMB_BELOW: f64 = 0.03;
+    const PROBE_BELOW: f64 = 0.06;
+    const BACK_OFF_ABOVE: f64 = 0.10;
+    const INTERVAL: Duration = Duration::from_millis(200);
+    fn new() -> Self {
+        Self {
+            target: LINK_INITIAL_BPS,
+            average: None,
+            last_change: None,
+        }
+    }
+    /// One receiver report block: `fraction_lost` of 256.
+    fn update(&mut self, now: std::time::Instant, fraction_lost: u8) -> f64 {
+        let sample = f64::from(fraction_lost) / 256.0;
+        let average = self.average.map_or(sample, |a| 0.8 * a + 0.2 * sample);
+        self.average = Some(average);
+        if self
+            .last_change
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::INTERVAL)
+        {
+            return self.target;
+        }
+        let factor = if average.max(sample) < Self::CLIMB_BELOW {
+            1.08
+        } else if average.min(sample) > Self::BACK_OFF_ABOVE {
+            1.0 - 0.5 * average
+        } else if average < Self::PROBE_BELOW && sample < Self::BACK_OFF_ABOVE {
+            1.02
+        } else {
+            return self.target;
+        };
+        self.target = (self.target * factor).clamp(LINK_MIN_BPS, LINK_MAX_BPS);
+        self.last_change = Some(now);
+        self.target
+    }
+}
+
 struct Payloads<'a> {
     nals: Vec<&'a [u8]>,
     nal: usize,
@@ -104,10 +153,8 @@ pub(crate) async fn send(
     let mut last_us = None;
     // This link's rate estimate reaches the shared encoder through the feed
     // and is withdrawn with the link. Paul, 25.11.: stable live, down on a
-    // bad link, up on a good one. The receiver's RTCP loss reports drive the
-    // documented GCC loss controller (draft-ietf-rmcat-gcc-02 §5.5): below
-    // 2 % loss the rate probes upward (+5 %), above 10 % it backs off in
-    // proportion, in between it holds.
+    // bad link, up on a good one. The receiver's RTCP loss reports drive
+    // `LinkRate` (GCC loss controller with a recovery band, see there).
     struct Withdraw(Video, uuid::Uuid);
     impl Drop for Withdraw {
         fn drop(&mut self) {
@@ -115,11 +162,7 @@ pub(crate) async fn send(
         }
     }
     let link = Withdraw(video.clone(), uuid::Uuid::new_v4());
-    let mut loss = ::rtc::interceptor::LossController::new(
-        LINK_INITIAL_BPS,
-        LINK_MIN_BPS,
-        LINK_MAX_BPS,
-    );
+    let mut loss = LinkRate::new();
     loop {
         let frame = tokio::select! {
             feedback = output.poll() => {
@@ -133,11 +176,7 @@ pub(crate) async fn send(
                 };
                 for report in packets.iter().filter_map(|p| p.as_any().downcast_ref::<ReceiverReport>()) {
                     for block in report.reports.iter().filter(|b| b.ssrc == ssrc) {
-                        let target = loss.update(
-                            std::time::Instant::now(),
-                            usize::from(block.fraction_lost),
-                            256,
-                        );
+                        let target = loss.update(std::time::Instant::now(), block.fraction_lost);
                         video.report_target(link.1, target as u64);
                     }
                 }
@@ -189,6 +228,39 @@ pub(crate) async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn link_rate_recovers_on_moderate_loss_and_backs_off_on_heavy_loss() {
+        let t0 = std::time::Instant::now();
+        let at = |i: u64| t0 + Duration::from_secs(i);
+        let mut rate = LinkRate::new();
+        // Heavy loss (50 %) brings the rate down hard.
+        for i in 0..10 {
+            rate.update(at(i), 128);
+        }
+        let low = rate.target;
+        assert!(low < 500_000.0, "{low}");
+        // Steady 4 % Wi-Fi loss afterwards: the old controller held for good;
+        // this one keeps probing upward once the average has settled.
+        for i in 10..130 {
+            rate.update(at(i), 10);
+        }
+        assert!(rate.target > low * 4.0, "{} vs {low}", rate.target);
+        // A clean link climbs fast to the ceiling.
+        for i in 130..250 {
+            rate.update(at(i), 0);
+        }
+        assert_eq!(rate.target, LINK_MAX_BPS);
+        // 8 % loss holds; changes are at most one per interval.
+        let mut held = LinkRate::new();
+        for i in 0..30 {
+            held.update(at(i), 20);
+        }
+        assert_eq!(held.target, LINK_INITIAL_BPS);
+        let mut quick = LinkRate::new();
+        quick.update(t0, 0);
+        quick.update(t0 + Duration::from_millis(50), 0);
+        assert_eq!(quick.target, LINK_INITIAL_BPS * 1.08);
+    }
     #[test]
     fn fragments_reassemble_without_a_packet_batch_and_mark_only_picture_end() {
         let mut nal = vec![0x65];
