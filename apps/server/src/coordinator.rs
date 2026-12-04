@@ -1,7 +1,8 @@
 use crate::{
     auth::{self, Claims},
-    protocol::{self, Peer, Take},
+    protocol::{self, Peer, Take, TakePhase},
     socket::{self, SocketHandle},
+    take_store::{Checkpoint, Participant, ROOM_RETENTION_MS, TakeStore},
     telemetry::{TelemetrySink, now_ms, timestamp},
 };
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 // Stay inside the native prepared plan's 15-second validity window.
 const PREPARE_TIMEOUT_SECS: u64 = 12;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Config {
@@ -30,6 +32,7 @@ pub struct Config {
     pub turn_secret: Option<String>,
     pub ice_transport_policy: String,
     pub client_dir: Option<PathBuf>,
+    pub take_state_dir: Option<PathBuf>,
     pub telemetry: Option<Arc<dyn TelemetrySink>>,
 }
 
@@ -182,7 +185,7 @@ mod tests {
         {
             let rooms = app.rooms.lock().unwrap();
             let take = rooms[&room_id].take.as_ref().unwrap();
-            assert_eq!(take.phase, "cancelled");
+            assert_eq!(take.phase, TakePhase::Cancelled);
             assert!(take.participants.is_empty());
             assert_eq!(
                 take.excluded[&identity.participant_id],
@@ -235,7 +238,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .phase,
-            "cancelled"
+            TakePhase::Cancelled
         );
         assert!(
             app.rooms.lock().unwrap()[&room_id]
@@ -266,7 +269,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .phase,
-            "preparing"
+            TakePhase::Preparing
         );
         app.handle(
             &identity,
@@ -280,7 +283,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .phase,
-            "recording"
+            TakePhase::Recording
         );
         app.handle(
             &identity,
@@ -332,6 +335,7 @@ impl Config {
             turn_secret: None,
             ice_transport_policy: "all".into(),
             client_dir: None,
+            take_state_dir: None,
             telemetry: None,
         }
     }
@@ -368,9 +372,48 @@ pub struct Room {
     pub archive_destination_id: Option<String>,
     pub quality: String,
     timer: Option<AbortHandle>,
-    logged_take: String,
+    logged_take: Option<(String, TakePhase)>,
+    last_checkpoint: Option<Instant>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointUpdate {
+    Heartbeat,
+    Change,
+    Supersede,
+}
+
 impl Room {
+    fn restore(&mut self, checkpoint: Checkpoint) {
+        self.name = checkpoint.name;
+        self.quality = checkpoint.quality;
+        self.archive_destination_id = checkpoint.archive_destination_id;
+        self.members = checkpoint
+            .participants
+            .into_iter()
+            .map(|member| Member {
+                peer: Peer {
+                    id: member.id,
+                    name: member.name,
+                    role: if member.host { "host" } else { "guest" }.into(),
+                    connected: false,
+                    connection_id: Uuid::new_v4().to_string(),
+                    media: protocol::initial_media(),
+                    ready: false,
+                    ready_reason: None,
+                    archive_ready: false,
+                    upload: None,
+                    recording: member.recording,
+                },
+                socket: None,
+                logged_status: String::new(),
+                last_status_log: 0,
+            })
+            .collect();
+        self.commands = checkpoint.commands;
+        self.take = Some(checkpoint.take);
+    }
+
     pub fn state(&self) -> Value {
         json!({"roomId": self.id, "name": self.name, "peers": self.members.iter().map(|m| &m.peer).collect::<Vec<_>>(), "take": self.take, "archiveDestinationId": self.archive_destination_id, "quality": self.quality})
     }
@@ -398,7 +441,7 @@ impl Room {
     }
     fn exclude_preparing(&mut self, id: &str, reason: &str) {
         if let Some(take) = self.take.as_mut().filter(|take| {
-            take.phase == "preparing" && take.participants.iter().any(|peer| peer == id)
+            take.phase == TakePhase::Preparing && take.participants.iter().any(|peer| peer == id)
         }) {
             take.ready.retain(|peer| peer != id);
             take.excluded
@@ -406,14 +449,18 @@ impl Room {
                 .or_insert_with(|| reason.to_owned());
         }
     }
-    fn resolve_preparation(&mut self, now: f64, timed_out: bool) {
-        let Some(take) = self.take.as_mut().filter(|take| take.phase == "preparing") else {
-            return;
+    fn resolve_preparation(&mut self, now: f64, timed_out: bool) -> bool {
+        let Some(take) = self
+            .take
+            .as_mut()
+            .filter(|take| take.phase == TakePhase::Preparing)
+        else {
+            return false;
         };
         for id in &take.participants {
             if !take.ready.contains(id) && !take.excluded.contains_key(id) {
                 if !timed_out {
-                    return;
+                    return false;
                 }
                 take.excluded.insert(
                     id.clone(),
@@ -423,20 +470,20 @@ impl Room {
         }
         take.participants.retain(|id| take.ready.contains(id));
         if take.participants.is_empty() {
-            take.phase = "cancelled";
+            take.phase = TakePhase::Cancelled;
             take.reason = Some("Kein Teilnehmer hat die Aufnahmevorbereitung bestätigt.".into());
         } else {
-            take.phase = "recording";
+            take.phase = TakePhase::Recording;
             take.start_at = Some(now + 1000.0);
         }
-        let started = take.phase == "recording";
         self.clear_timer();
-        if started {
-            self.send_to_take_participants("record.start");
-        }
+        true
     }
-    fn settle(&mut self) {
-        if let Some(take) = self.take.as_mut().filter(|t| t.phase == "stopping")
+    fn settle(&mut self) -> bool {
+        if let Some(take) = self
+            .take
+            .as_mut()
+            .filter(|t| t.phase == TakePhase::Stopping)
             && take.participants.iter().all(|id| {
                 self.members
                     .iter()
@@ -446,8 +493,10 @@ impl Room {
                     })
             })
         {
-            take.phase = "done";
+            take.phase = TakePhase::Done;
+            return true;
         }
+        false
     }
     fn remember(&mut self, id: &str) -> bool {
         if self.commands.iter().any(|c| c == id) {
@@ -491,6 +540,7 @@ pub struct Coordinator {
     pub config: Config,
     pub epoch: String,
     started: Instant,
+    take_store: Option<TakeStore>,
     pub rooms: Mutex<HashMap<String, Room>>,
     shutdown: watch::Sender<bool>,
     pub connections: Arc<Semaphore>,
@@ -499,11 +549,24 @@ impl Coordinator {
     pub fn new(mut config: Config) -> Result<Arc<Self>, &'static str> {
         config.validate()?;
         config.max_participants = config.max_participants.clamp(2, 4);
+        let take_store = config
+            .take_state_dir
+            .as_deref()
+            .map(TakeStore::open)
+            .transpose()
+            .map_err(|error| {
+                eprintln!("Aufnahme-Wiederanlaufstatus: {error}");
+                "Der Speicher für den Aufnahme-Wiederanlauf konnte nicht geöffnet werden."
+            })?;
         let (shutdown, _) = watch::channel(false);
         let app = Arc::new(Self {
             config,
-            epoch: Uuid::new_v4().to_string(),
+            epoch: take_store.as_ref().map_or_else(
+                || Uuid::new_v4().to_string(),
+                |store| store.epoch().to_owned(),
+            ),
             started: Instant::now(),
+            take_store,
             rooms: Mutex::new(HashMap::new()),
             shutdown,
             connections: Arc::new(Semaphore::new(2048)),
@@ -529,7 +592,10 @@ impl Coordinator {
         Ok(app)
     }
     pub fn clock(&self) -> f64 {
-        self.started.elapsed().as_secs_f64() * 1000.0
+        self.take_store.as_ref().map_or_else(
+            || self.started.elapsed().as_secs_f64() * 1000.0,
+            TakeStore::clock,
+        )
     }
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.shutdown.subscribe()
@@ -550,25 +616,100 @@ impl Coordinator {
             if rooms.len() >= 256 {
                 return Err("Der Dienst ist ausgelastet. Bitte später erneut versuchen.");
             }
-            rooms.insert(
-                id.to_owned(),
-                Room {
-                    id: id.to_owned(),
-                    name: name.unwrap_or("Raum").to_owned(),
-                    members: Vec::new(),
-                    take: None,
-                    touched: now_ms(),
-                    commands: VecDeque::new(),
-                    archive_destination_id: None,
-                    quality: "1080".into(),
-                    timer: None,
-                    logged_take: String::new(),
-                },
-            );
+            let mut room = Room {
+                id: id.to_owned(),
+                name: name.unwrap_or("Raum").to_owned(),
+                members: Vec::new(),
+                take: None,
+                touched: now_ms(),
+                commands: VecDeque::new(),
+                archive_destination_id: None,
+                quality: "1080".into(),
+                timer: None,
+                logged_take: None,
+                last_checkpoint: None,
+            };
+            if let Some(store) = &self.take_store {
+                match store.load(id) {
+                    Ok(Some(checkpoint)) => room.restore(checkpoint),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Aufnahme-Wiederanlaufstatus für Raum {id}: {error}"),
+                }
+            }
+            rooms.insert(id.to_owned(), room);
         }
         let room = rooms.get_mut(id).unwrap();
         room.touched = now_ms();
         Ok(room)
+    }
+    fn checkpoint(&self, room: &mut Room, update: CheckpointUpdate) {
+        let (Some(store), Some(take)) = (&self.take_store, &room.take) else {
+            return;
+        };
+        if take.phase == TakePhase::Preparing
+            || (update == CheckpointUpdate::Heartbeat
+                && room
+                    .last_checkpoint
+                    .is_some_and(|at| at.elapsed() < CHECKPOINT_INTERVAL))
+        {
+            return;
+        }
+        room.last_checkpoint = Some(Instant::now());
+        let participants = room
+            .members
+            .iter()
+            .map(|member| Participant {
+                id: member.peer.id.clone(),
+                name: member.peer.name.clone(),
+                host: member.peer.role == "host",
+                recording: member
+                    .peer
+                    .recording
+                    .as_ref()
+                    .filter(|status| {
+                        status["recordingId"] == take.id
+                            && take.participants.contains(&member.peer.id)
+                    })
+                    .cloned(),
+            })
+            .collect();
+        let snapshot = Checkpoint::new(
+            room.id.clone(),
+            room.name.clone(),
+            room.quality.clone(),
+            room.archive_destination_id.clone(),
+            participants,
+            room.commands.clone(),
+            take.clone(),
+        );
+        if let Err(error) = store.save(snapshot) {
+            eprintln!("Aufnahme-Wiederanlaufstatus für Raum {}: {error}", room.id);
+            if update == CheckpointUpdate::Supersede {
+                if let Err(error) = store.discard(&room.id) {
+                    eprintln!(
+                        "Aufnahme-Wiederanlaufstatus für Raum {} verwerfen: {error}",
+                        room.id
+                    );
+                }
+                room.broadcast(json!({
+                    "type": "error",
+                    "code": "unavailable",
+                    "message": "Der aktuelle Aufnahmestand konnte für einen Koordinator-Neustart nicht gespeichert werden."
+                }));
+            }
+        }
+    }
+    fn resolve_preparation(&self, room: &mut Room, timed_out: bool) {
+        if room.resolve_preparation(self.clock(), timed_out) {
+            self.checkpoint(room, CheckpointUpdate::Supersede);
+            if room
+                .take
+                .as_ref()
+                .is_some_and(|take| take.phase == TakePhase::Recording)
+            {
+                room.send_to_take_participants("record.start");
+            }
+        }
     }
     fn log(&self, event: &str, detail: Value, room: Option<&Room>, member: Option<&Member>) {
         let Some(sink) = &self.config.telemetry else {
@@ -605,11 +746,7 @@ impl Coordinator {
         self.log(event, detail, room, member);
     }
     fn publish(&self, room: &mut Room) {
-        let key = room
-            .take
-            .as_ref()
-            .map(|t| format!("{}/{}", t.id, t.phase))
-            .unwrap_or_default();
+        let key = room.take.as_ref().map(|t| (t.id.clone(), t.phase));
         if key != room.logged_take {
             room.logged_take = key;
             if let Some(take) = &room.take {
@@ -721,9 +858,11 @@ impl Coordinator {
                 participant_id,
                 "Verbindung während der Vorbereitung ersetzt.",
             );
-            room.resolve_preparation(self.clock(), false);
         }
         socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "features": ["diag", "marker"], "state": room.state()}));
+        if previous_index.is_some() {
+            self.resolve_preparation(room, false);
+        }
         self.log(
             if previous_index.is_some() {
                 "participant.reconnected"
@@ -760,6 +899,7 @@ impl Coordinator {
             "auth" => {}
             "clock.probe" => {
                 socket.json(json!({"type": "clock.reply", "t1": message["t1"], "t2": t2, "t3": self.clock(), "epoch": self.epoch}));
+                self.checkpoint(room, CheckpointUpdate::Heartbeat);
             }
             "peer.signal" => {
                 let target = room.members.iter().find(|m| m.peer.id == message["to"]);
@@ -814,11 +954,12 @@ impl Coordinator {
                 if room
                     .take
                     .as_ref()
-                    .is_some_and(|t| ["preparing", "recording"].contains(&t.phase))
+                    .is_some_and(|t| matches!(t.phase, TakePhase::Preparing | TakePhase::Recording))
                 {
                     return Err("Qualität erst nach Ende der Aufnahme ändern.");
                 }
                 room.quality = message["quality"].as_str().unwrap().to_owned();
+                self.checkpoint(room, CheckpointUpdate::Change);
                 self.publish(room);
             }
             "archive.status" => {
@@ -851,7 +992,7 @@ impl Coordinator {
                 if room
                     .take
                     .as_ref()
-                    .is_some_and(|t| !["done", "cancelled"].contains(&t.phase))
+                    .is_some_and(|t| !matches!(t.phase, TakePhase::Done | TakePhase::Cancelled))
                 {
                     return Err("Eine Aufnahme ist bereits aktiv.");
                 }
@@ -878,7 +1019,7 @@ impl Coordinator {
                     id: id.clone(),
                     created_at: timestamp(),
                     command_id: message["commandId"].as_str().unwrap().to_owned(),
-                    phase: "preparing",
+                    phase: TakePhase::Preparing,
                     participants: room
                         .members
                         .iter()
@@ -912,7 +1053,7 @@ impl Coordinator {
                     .as_ref()
                     .is_some_and(|take| take.participants.is_empty())
                 {
-                    room.resolve_preparation(self.clock(), false);
+                    self.resolve_preparation(room, false);
                     self.publish(room);
                     return Ok(());
                 }
@@ -923,13 +1064,12 @@ impl Coordinator {
                     if let Some(app) = weak.upgrade() {
                         let mut rooms = app.rooms.lock().unwrap();
                         if let Some(room) = rooms.get_mut(&room_id)
-                            && room
-                                .take
-                                .as_ref()
-                                .is_some_and(|take| take.id == id && take.phase == "preparing")
+                            && room.take.as_ref().is_some_and(|take| {
+                                take.id == id && take.phase == TakePhase::Preparing
+                            })
                         {
                             room.timer = None;
-                            room.resolve_preparation(app.clock(), true);
+                            app.resolve_preparation(room, true);
                             app.publish(room);
                         }
                     }
@@ -941,7 +1081,7 @@ impl Coordinator {
             "record.ready" => {
                 let Some(take) = room.take.as_mut().filter(|t| {
                     t.id == message["recordingId"]
-                        && t.phase == "preparing"
+                        && t.phase == TakePhase::Preparing
                         && t.participants.contains(&identity.participant_id)
                 }) else {
                     return Ok(());
@@ -960,7 +1100,7 @@ impl Coordinator {
                 } else if !take.excluded.contains_key(id) && !take.ready.contains(id) {
                     take.ready.push(identity.participant_id.clone());
                 }
-                room.resolve_preparation(self.clock(), false);
+                self.resolve_preparation(room, false);
                 self.publish(room);
             }
             "record.stop" => {
@@ -979,15 +1119,24 @@ impl Coordinator {
                 }
                 room.clear_timer();
                 let take = room.take.as_mut().unwrap();
-                if take.phase == "preparing" {
-                    take.phase = "cancelled";
+                let transition = matches!(take.phase, TakePhase::Preparing | TakePhase::Recording);
+                if take.phase == TakePhase::Preparing {
+                    take.phase = TakePhase::Cancelled;
                     take.reason = Some("Der Host hat die Aufnahmevorbereitung beendet.".into());
-                } else if take.phase == "recording" {
-                    take.phase = "stopping";
+                } else if take.phase == TakePhase::Recording {
+                    take.phase = TakePhase::Stopping;
                     take.stop_at = Some(self.clock().max(take.start_at.unwrap_or(0.0)));
                 }
                 let stop_at = take.stop_at;
                 room.settle();
+                self.checkpoint(
+                    room,
+                    if transition {
+                        CheckpointUpdate::Supersede
+                    } else {
+                        CheckpointUpdate::Change
+                    },
+                );
                 let mut stopped = json!({"type": "record.stop", "recordingId": message["recordingId"], "commandId": message["commandId"]});
                 if let Some(at) = stop_at {
                     stopped["stopAt"] = json!(at);
@@ -1010,7 +1159,10 @@ impl Coordinator {
                 else {
                     return Ok(());
                 };
-                let Some(start) = take.start_at.filter(|_| matches!(take.phase, "recording" | "stopping")) else {
+                let Some(start) = take
+                    .start_at
+                    .filter(|_| matches!(take.phase, TakePhase::Recording | TakePhase::Stopping))
+                else {
                     return Ok(());
                 };
                 let at = message["at"].as_f64().unwrap();
@@ -1032,6 +1184,7 @@ impl Coordinator {
                     seconds: ((at - start) / 1000.0 * 1000.0).round() / 1000.0,
                     by,
                 });
+                self.checkpoint(room, CheckpointUpdate::Change);
                 self.publish(room);
             }
             "record.status" => {
@@ -1039,11 +1192,13 @@ impl Coordinator {
                 let previous = room.members[index].peer.recording.as_ref();
                 if room.take.as_ref().is_some_and(|take| {
                     if take.id == status["recordingId"] {
-                        matches!(take.phase, "preparing" | "cancelled")
+                        matches!(take.phase, TakePhase::Preparing | TakePhase::Cancelled)
                             || !take.participants.contains(&identity.participant_id)
                     } else {
-                        matches!(take.phase, "preparing" | "recording" | "stopping")
-                            || previous.is_some_and(|v| v["recordingId"] == take.id)
+                        matches!(
+                            take.phase,
+                            TakePhase::Preparing | TakePhase::Recording | TakePhase::Stopping
+                        ) || previous.is_some_and(|v| v["recordingId"] == take.id)
                     }
                 }) || previous.is_some_and(|v| {
                     v["recordingId"] == status["recordingId"]
@@ -1051,6 +1206,12 @@ impl Coordinator {
                 }) {
                     return Ok(());
                 }
+                let terminal_update = matches!(
+                    status["state"].as_str(),
+                    Some("saved" | "partial" | "failed")
+                ) && previous.is_none_or(|v| {
+                    v["recordingId"] != status["recordingId"] || v["state"] != status["state"]
+                });
                 let key = json!([
                     status["recordingId"],
                     status["state"],
@@ -1075,10 +1236,11 @@ impl Coordinator {
                     room.members[index].last_status_log = now_ms();
                 }
                 room.members[index].peer.recording = Some(status.clone());
+                let mut finished_without_stop = false;
                 if let Some(take) = room
                     .take
                     .as_mut()
-                    .filter(|t| t.phase == "recording" && t.id == status["recordingId"])
+                    .filter(|t| t.phase == TakePhase::Recording && t.id == status["recordingId"])
                     && take.participants.iter().all(|id| {
                         room.members
                             .iter()
@@ -1086,9 +1248,15 @@ impl Coordinator {
                             .is_some_and(|m| final_status(m.peer.recording.as_ref(), &take.id))
                     })
                 {
-                    take.phase = "done";
+                    take.phase = TakePhase::Done;
+                    finished_without_stop = true;
                 }
-                room.settle();
+                let settled = room.settle();
+                if finished_without_stop {
+                    self.checkpoint(room, CheckpointUpdate::Supersede);
+                } else if terminal_update || settled {
+                    self.checkpoint(room, CheckpointUpdate::Change);
+                }
                 self.publish(room);
             }
             _ => unreachable!(),
@@ -1111,6 +1279,7 @@ impl Coordinator {
         member.peer.ready = false;
         member.peer.archive_ready = false;
         if member.peer.recording.is_none()
+            && room.archive_destination_id.as_deref() != Some(&identity.participant_id)
             && room
                 .take
                 .as_ref()
@@ -1122,8 +1291,10 @@ impl Coordinator {
             &identity.participant_id,
             "Verbindung während der Vorbereitung unterbrochen.",
         );
-        room.resolve_preparation(self.clock(), false);
-        room.settle();
+        self.resolve_preparation(room, false);
+        if room.settle() {
+            self.checkpoint(room, CheckpointUpdate::Change);
+        }
         self.publish(room);
     }
     pub fn cleanup(&self, now: u64) {
@@ -1137,14 +1308,20 @@ impl Coordinator {
             None,
             None,
         );
-        self.rooms.lock().unwrap().retain(|_, room| {
-            if now.saturating_sub(room.touched) > 3_600_000 && room.connected() == 0 {
+        let mut rooms = self.rooms.lock().unwrap();
+        rooms.retain(|_, room| {
+            if now.saturating_sub(room.touched) > ROOM_RETENTION_MS && room.connected() == 0 {
                 room.clear_timer();
                 false
             } else {
                 true
             }
         });
+        if let Some(store) = &self.take_store
+            && let Err(error) = store.expire(now)
+        {
+            eprintln!("Alten Aufnahme-Wiederanlaufstatus löschen: {error}");
+        }
     }
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);

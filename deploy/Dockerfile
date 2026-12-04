@@ -31,9 +31,9 @@ ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 WORKDIR /app
 # Keep uid/gid 1000 so existing telemetry volumes remain writable after upgrade.
 RUN addgroup -g 1000 localtake && adduser -D -u 1000 -G localtake localtake \
-    && mkdir -p /var/log/localtake \
-    && chown localtake:localtake /var/log/localtake \
-    && chmod 700 /var/log/localtake
+    && mkdir -p /var/log/localtake /var/lib/localtake \
+    && chown localtake:localtake /var/log/localtake /var/lib/localtake \
+    && chmod 700 /var/log/localtake /var/lib/localtake
 COPY --from=server-build /app/target/release/localtake-server /usr/local/bin/localtake-server
 COPY --from=client-build --chown=localtake:localtake /app/dist/client ./dist/client
 USER localtake

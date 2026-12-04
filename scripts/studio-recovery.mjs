@@ -196,22 +196,49 @@ export async function recoveryCases(api) {
   return { host, guest };
 
   async function restartCoordinator() {
+    const durable = process.env.LOCALTAKE_SMOKE_DURABLE_RESTART === "1";
     const takeId = await start();
     const hostBefore = await segments(host),
       guestBefore = await segments(guest);
+    if (durable) {
+      for (const page of [host, guest])
+        await evaluate(
+          page,
+          "globalThis.recoveryRecorder=s.recording; globalThis.recoveryConnection=s.room.state.peers.find(p=>p.id===s.room.credentials.participantId).connectionId; true",
+        );
+    }
     console.log("RECOVERY_RESTART_COORDINATOR");
-    for (const page of [host, guest])
-      await wait(
-        page,
-        `s.room.connected && !s.recording && !s.pendingStart && s.lastRecording?.meta.recordingId===${JSON.stringify(takeId)} && s.room.state.take===null`,
-        "Orphaned recorder finalizes after coordinator restart",
-      );
+    if (durable) {
+      for (const page of [host, guest])
+        await wait(
+          page,
+          `s.room.connected && s.recording===recoveryRecorder && s.room.state.take?.id===${JSON.stringify(takeId)} && s.room.state.take.phase==='recording' && s.room.state.peers.find(p=>p.id===s.room.credentials.participantId)?.connectionId!==recoveryConnection`,
+          "Coordinator restart preserves the active recorder and take",
+        );
+      for (const [page, before] of [
+        [host, hostBefore],
+        [guest, guestBefore],
+      ])
+        await wait(
+          page,
+          `(await s.store.scan(s.recording.meta.recordingId,s.room.credentials.participantId)).segments.length>${before.length}`,
+          "Recorder commits more segments after coordinator restart",
+        );
+      await evaluate(host, "await s.record(); true");
+    } else {
+      for (const page of [host, guest])
+        await wait(
+          page,
+          `s.room.connected && !s.recording && !s.pendingStart && s.lastRecording?.meta.recordingId===${JSON.stringify(takeId)} && s.room.state.take===null`,
+          "Orphaned recorder finalizes after coordinator restart",
+        );
+    }
     await settled(takeId);
     assert.deepEqual(await identity(host), originalHost);
     assert.deepEqual(await identity(guest), originalGuest);
     const inventories = await evaluate(
       host,
-      `s.library.filter(i=>i.recording.recordingId===${JSON.stringify(takeId)}).map(i=>({id:i.recording.participantId,segments:i.segments.map(t=>({trackId:t.trackId,epochId:t.epochId,sequence:t.sequence,sha256:t.sha256}))}))`,
+      `s.library.filter(i=>i.recording.recordingId===${JSON.stringify(takeId)}).map(i=>({id:i.recording.participantId,complete:i.complete,segments:i.segments.map(t=>({trackId:t.trackId,epochId:t.epochId,sequence:t.sequence,sha256:t.sha256}))}))`,
     );
     for (const [owner, before] of [
       [originalHost, hostBefore],
@@ -219,6 +246,7 @@ export async function recoveryCases(api) {
     ]) {
       const recovered = inventories.find((i) => i.id === owner.participantId);
       assert(recovered, "Restart changed the original participant identity");
+      if (durable) assert.equal(recovered.complete, true);
       for (const segment of before)
         assert(
           recovered.segments.some(
@@ -228,7 +256,9 @@ export async function recoveryCases(api) {
         );
     }
     console.log(
-      "Recovery: real isolated coordinator restart finalizes both orphaned recorders and collects their original take with unchanged segment hashes",
+      durable
+        ? "Recovery: both active recorders continue across a coordinator process restart and deliver complete originals with unchanged segment hashes"
+        : "Recovery: real isolated coordinator restart finalizes both orphaned recorders and collects their original take with unchanged segment hashes",
     );
   }
 }

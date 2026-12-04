@@ -155,6 +155,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("dist/client")),
     );
+    config.take_state_dir = env::var_os("TAKE_STATE_DIR")
+        .filter(|directory| !directory.is_empty())
+        .map(PathBuf::from);
     if let Some(directory) = env::var("TELEMETRY_DIR").ok().filter(|s| !s.is_empty()) {
         let mut options = Options::new(directory);
         options.max_bytes = env::var("TELEMETRY_MAX_BYTES")

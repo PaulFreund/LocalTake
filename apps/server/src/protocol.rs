@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 #[derive(Debug)]
@@ -400,16 +400,16 @@ pub struct Peer {
     pub recording: Option<Value>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Take {
     pub id: String,
     pub created_at: String,
     pub command_id: String,
-    pub phase: &'static str,
+    pub phase: TakePhase,
     pub participants: Vec<String>,
     pub ready: Vec<String>,
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub excluded: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_at: Option<f64>,
@@ -418,18 +418,28 @@ pub struct Take {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Markers set during this take (Paul 04.12.), in press order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TakePhase {
+    Preparing,
+    Recording,
+    Stopping,
+    Done,
+    Cancelled,
 }
 
 /// One take marker: kind A/B/C, optional display name, seconds after the
 /// take's start on the room clock, and who set it.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Marker {
     pub id: String,
     pub kind: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub seconds: f64,
     pub by: String,

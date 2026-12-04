@@ -255,6 +255,55 @@ fn signaling_coordinator_restart_interrupts_take_and_fresh_pick_keeps_previous_b
 }
 
 #[test]
+fn signaling_durable_coordinator_restart_preserves_active_native_recording() {
+    pump::headless(|clock| {
+        let room = Connected::with_take_state();
+        let (main, platform, lease) = room.setup(false);
+        let codec = Factory::new(settings());
+        let (_, channel) = room.arm(&main, &codec);
+        let id = room.prepare(&channel, clock);
+        platform.complete(0, Ok(()));
+        room.recording(&codec, &platform, 0, clock);
+        let before = room.state.borrow().clone();
+        let participant = room.saved.credentials.participant_id;
+        let connection = |state: &Snapshot| {
+            state
+                .participants
+                .iter()
+                .find(|peer| peer.id == participant && peer.connected)
+                .and_then(|peer| peer.connection_id)
+        };
+        let original_connection = connection(&before).unwrap();
+        room.restart.try_send(()).unwrap();
+        room.until(clock, "resume after coordinator restart", || {
+            let state = room.state.borrow();
+            state.connected
+                && state.clock.synchronized
+                && connection(&state).is_some_and(|id| id != original_connection)
+        });
+        {
+            let state = room.state.borrow();
+            assert_eq!(state.server_epoch, before.server_epoch);
+            assert_eq!(state.recorder.phase, Phase::Recording);
+            assert_eq!(state.recorder.token, before.recorder.token);
+            let take = state.room_take.as_ref().unwrap();
+            assert_eq!(take.id, id);
+            assert_eq!(take.start_at, before.room_take.unwrap().start_at);
+        }
+        let frames = codec.inputs().len();
+        room.until(clock, "frames after coordinator restart", || {
+            let _ = platform.probe(0).emit([30, 20, 10, 255], Color::Srgb);
+            codec.inputs().len() >= frames + 3
+        });
+        room.stop(id, &channel, clock);
+        assert_eq!(room.completion(id).sources[0].state, SourceState::Saved);
+        assert_eq!(platform.picks(), 1);
+        room.unchanged();
+        room.close(main, lease, clock);
+    });
+}
+
+#[test]
 fn signaling_picker_failure_then_fresh_take_does_not_rearm_failed_channel() {
     pump::headless(|clock| {
         let room = Connected::new(true);

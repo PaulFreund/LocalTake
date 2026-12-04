@@ -62,8 +62,8 @@ studio.example.com {
 ## Updates und Wiederanlauf
 
 - Beim Wechsel vom Node- zum Rust-Server bleiben Umgebungsvariablen, HTTP-/WebSocket-Protokoll, bestehende Raumtokens und Diagnosevolumes kompatibel. Den bisherigen Signaturschlüssel und das Diagnosevolume beibehalten; Client und Server gemeinsam aus dem gleichen Quellstand bauen.
-- Eine App-Instanz verwaltet den Raumzustand im RAM. Mehrere Instanzen brauchen eine zusätzliche gemeinsame Raumverwaltung.
-- Updates zwischen Takes durchführen. Ein Neustart unterbricht Signalisierung und verliert den aktuellen Raumzustand; Clients können sich mit demselben Signaturschlüssel erneut anmelden. Die lokale Aufnahme ist vom Koordinator getrennt. Vor dem nächsten Take Qualität und Bereitschaft prüfen.
+- Das Compose-Volume `take_state` speichert pro Raum den letzten bestätigten Take mit Teilnehmerliste, Markern und Stoppzeit. Mit demselben Signaturschlüssel und Volume finden laufende Recorder ihren Take nach einem Neustart des Koordinatorprozesses auf demselben Host wieder. Nach einer Stunde ohne Sicherung verfällt der Eintrag. Der Koordinator hält das Volume exklusiv geöffnet.
+- Updates zwischen Takes durchführen. Beim Neustart müssen die Clients die Signalisierung neu verbinden. Eine Aufnahmevorbereitung muss nach dem Neustart erneut bestätigt werden. Außerhalb von Compose aktiviert `TAKE_STATE_DIR` den Wiederanlauf.
 - Raum- und Einladungstokens gelten bei Ausstellung ein Jahr, Relay-Zugangsdaten einen Tag. Tokens haben keine individuelle Widerrufsliste. Ein Wechsel des Signaturschlüssels macht bestehende Raumzugänge ungültig.
 - Browser zwischen Takes neu laden, um eine neue Version zu übernehmen. Der Service Worker erzwingt keinen Seitenwechsel während einer Aufnahme. Websitedaten nicht als Updateweg löschen, da sie gespeicherte Raumidentitäten und Berechtigungen enthalten.
 - Private Umgebungsdateien, Relaykonfiguration, Diagnosen und Sicherungen außerhalb des Repositorys aufbewahren. Vor Updates Konfiguration und eigenes Image sichern. Verwendete Image-Digests kontrolliert aktualisieren.

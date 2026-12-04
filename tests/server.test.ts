@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createApp, type Config } from "./helpers/rust-server.js";
 import type {
   Credentials,
@@ -178,6 +181,160 @@ describe("coordinator over real WebSockets", () => {
     });
     expect(joined.statusCode).toBe(200);
     expect(joined.json().roomId).toBe(old.host.roomId);
+  });
+  it("restores the same running take and an acknowledged stop after hard coordinator restarts", async () => {
+    const prefix = join(resolve(tmpdir()), "localtake-take-state-");
+    const takeStateDirectory = await mkdtemp(prefix);
+    const stages: Awaited<ReturnType<typeof fixture>>[] = [];
+    async function restart() {
+      const current = stages.at(-1);
+      if (current) await current.app.crash();
+      const next = await fixture({ takeStateDirectory });
+      stages.push(next);
+      return next;
+    }
+
+    try {
+      const first = await restart();
+      const guestCredentials = await first.join();
+      const host = await first.connect(first.host, "Archiv");
+      const guest = await first.connect(guestCredentials, "Aufnahme");
+      host.send({ type: "room.quality", quality: "2160" });
+      host.send({
+        type: "ready",
+        ready: false,
+        archiveReady: true,
+        reason: "Nur Archiv",
+      });
+      guest.send({ type: "ready", ready: true });
+      await host.wait(
+        (m) =>
+          m.type === "room.state" &&
+          m.state.peers.some(
+            (p) => p.id === first.host.participantId && !!p.archiveReady,
+          ) &&
+          m.state.peers.some(
+            (p) => p.id === guestCredentials.participantId && p.ready,
+          ),
+      );
+      const commandId = randomUUID().toUpperCase();
+      host.send({ type: "record.prepare", commandId });
+      const preparation = await guest.wait((m) => m.type === "record.prepare");
+      if (preparation.type !== "record.prepare")
+        throw new Error("Missing preparation");
+      const recordingId = preparation.take.id;
+      guest.send({
+        type: "record.ready",
+        recordingId,
+        ready: true,
+        prepared: true,
+      });
+      const started = await guest.wait((m) => m.type === "record.start");
+      if (started.type !== "record.start" || started.take.startAt === undefined)
+        throw new Error("Missing start");
+      const markerId = randomUUID();
+      guest.send({
+        type: "record.status",
+        status: { recordingId, state: "recording", sources: [] },
+      });
+      guest.send({
+        type: "marker",
+        recordingId,
+        markerId,
+        kind: "B",
+        at: started.take.startAt,
+      });
+      await host.wait(
+        (m) => m.type === "room.state" && !!m.state.take?.markers?.length,
+      );
+      host.send({ type: "clock.probe", t1: 123 });
+      const previousClock = await host.wait((m) => m.type === "clock.reply");
+      if (previousClock.type !== "clock.reply")
+        throw new Error("Missing clock");
+
+      const second = await restart();
+      const continued = await second.connect(guestCredentials, "Aufnahme");
+      expect(continued.welcome).toMatchObject({
+        serverEpoch: previousClock.epoch,
+        state: {
+          roomId: first.host.roomId,
+          quality: "2160",
+          archiveDestinationId: first.host.participantId,
+          take: {
+            id: recordingId,
+            commandId,
+            phase: "recording",
+            startAt: started.take.startAt,
+            participants: [guestCredentials.participantId],
+            excluded: { [first.host.participantId]: "Nur Archiv" },
+            markers: [{ id: markerId, seconds: 0 }],
+          },
+        },
+      });
+      if (continued.welcome.type !== "welcome")
+        throw new Error("Missing welcome");
+      expect(continued.welcome.state.peers).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: first.host.participantId,
+            connected: false,
+          }),
+          expect.objectContaining({
+            id: guestCredentials.participantId,
+            recording: { recordingId, state: "recording", sources: [] },
+          }),
+        ]),
+      );
+      continued.send({ type: "clock.probe", t1: 124 });
+      const clock = await continued.wait((m) => m.type === "clock.reply");
+      if (clock.type !== "clock.reply") throw new Error("Missing clock");
+      expect(clock.t2).toBeGreaterThanOrEqual(previousClock.t3 - 10);
+      const reconnectedHost = await second.connect(first.host, "Archiv");
+      const stop = {
+        type: "record.stop",
+        recordingId,
+        commandId: randomUUID(),
+      };
+      reconnectedHost.send(stop);
+      const stopped = await continued.wait((m) => m.type === "record.stop");
+      if (stopped.type !== "record.stop" || stopped.stopAt === undefined)
+        throw new Error("Missing stop time");
+
+      const third = await restart();
+      const stoppingGuest = await third.connect(guestCredentials, "Aufnahme");
+      expect(stoppingGuest.welcome).toMatchObject({
+        serverEpoch: previousClock.epoch,
+        state: {
+          take: {
+            id: recordingId,
+            phase: "stopping",
+            stopAt: stopped.stopAt,
+          },
+        },
+      });
+      const stoppingHost = await third.connect(first.host, "Archiv");
+      const duplicateStops: ServerMessage[] = [];
+      stoppingHost.ws.on("message", (raw) => {
+        const message = JSON.parse(raw.toString()) as ServerMessage;
+        if (message.type === "record.stop") duplicateStops.push(message);
+      });
+      stoppingHost.send(stop);
+      stoppingHost.send({ type: "clock.probe", t1: 125 });
+      await stoppingHost.wait((m) => m.type === "clock.reply");
+      expect(duplicateStops).toEqual([]);
+      stoppingGuest.send({
+        type: "record.status",
+        status: { recordingId, state: "partial", sources: [] },
+      });
+      await stoppingHost.wait(
+        (m) => m.type === "room.state" && m.state.take?.phase === "done",
+      );
+    } finally {
+      for (const stage of stages) await stage.app.close();
+      if (!resolve(takeStateDirectory).startsWith(prefix))
+        throw new Error("Unexpected take state test directory");
+      await rm(takeStateDirectory, { recursive: true, force: true });
+    }
   });
   it("rejects missing or foreign WebSocket origins with the original close code", async () => {
     const f = await fixture();

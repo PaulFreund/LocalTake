@@ -21,6 +21,7 @@ export type Config = {
   turnSecret?: string;
   iceTransportPolicy?: "all" | "relay";
   clientDir?: string;
+  takeStateDirectory?: string;
   telemetry?: boolean;
 };
 
@@ -52,22 +53,26 @@ export async function createApp(config: Config) {
       TURN_SHARED_SECRET: config.turnSecret ?? "",
       ICE_TRANSPORT_POLICY: config.iceTransportPolicy ?? "all",
       CLIENT_DIR: config.clientDir ?? join(directory, "no-client"),
+      TAKE_STATE_DIR: config.takeStateDirectory ?? "",
       TELEMETRY_DIR: config.telemetry ? telemetryDir : "",
       TELEMETRY_MAX_BYTES: "900000000",
     },
   });
   let errors = "";
   child.stderr.on("data", (chunk: Buffer) => (errors += chunk.toString()));
-  async function cleanup() {
+  async function stop(signal?: NodeJS.Signals) {
     if (
       child.pid !== undefined &&
       child.exitCode === null &&
       child.signalCode === null
     ) {
       const exited = once(child, "exit");
-      child.kill();
+      child.kill(signal);
       await exited;
     }
+  }
+  async function cleanup() {
+    await stop();
     const resolved = resolve(directory);
     if (
       !resolved.startsWith(
@@ -113,6 +118,7 @@ export async function createApp(config: Config) {
     telemetryDir,
     listen: async (_options: { host: string; port: number }) => address,
     close: cleanup,
+    crash: () => stop("SIGKILL"),
     async inject(
       options:
         | string

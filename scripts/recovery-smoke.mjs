@@ -2,15 +2,20 @@
 // synthetic browser; it never stops a production process or reads user media.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 if (process.argv[2] === "native-folder") {
   const { runNativeFolder } = await import("./native-folder-smoke.mjs");
   await runNativeFolder(process.argv[3]);
 } else {
+  const durableRestart = process.argv[2] === "durable-restart";
+  const statePrefix = join(resolve(tmpdir()), "localtake-recovery-state-");
+  const takeStateDir = durableRestart ? await mkdtemp(statePrefix) : "";
   const children = new Set();
   const launch = (file, args, env) => {
     const child = spawn(file, args, {
@@ -24,10 +29,10 @@ if (process.argv[2] === "native-folder") {
     child.stderr.on("data", (chunk) => process.stderr.write(chunk));
     return child;
   };
-  const stop = async (child) => {
+  const stop = async (child, signal) => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, "exit");
-    child.kill();
+    child.kill(signal);
     await exited;
   };
   const freePort = async () => {
@@ -68,8 +73,11 @@ if (process.argv[2] === "native-folder") {
       TURN_ENABLED: "false",
       TURN_URLS: "",
       TELEMETRY_DIR: "",
+      TAKE_STATE_DIR: takeStateDir,
       LOCALTAKE_SMOKE_RESTART_COORDINATOR: "1",
-      LOCALTAKE_SMOKE_ONLY_RESTART: process.argv[2] === "restart" ? "1" : "0",
+      LOCALTAKE_SMOKE_ONLY_RESTART:
+        durableRestart || process.argv[2] === "restart" ? "1" : "0",
+      LOCALTAKE_SMOKE_DURABLE_RESTART: durableRestart ? "1" : "0",
     };
     const binary = resolve(
       "target/debug/localtake-server" +
@@ -117,7 +125,7 @@ if (process.argv[2] === "native-folder") {
       if (output.includes("RECOVERY_RESTART_COORDINATOR")) {
         output = "";
         restart = (async () => {
-          await stop(server);
+          await stop(server, "SIGKILL");
           server = launch(binary, [], env);
           await ready(`http://127.0.0.1:${serverPort}/healthz`, server);
           console.log(
@@ -137,6 +145,11 @@ if (process.argv[2] === "native-folder") {
     if (code !== 0)
       throw new Error(`Recovery browser failed with exit ${code}`);
   } finally {
-    await Promise.allSettled([...children].map(stop));
+    await Promise.allSettled([...children].map((child) => stop(child)));
+    if (takeStateDir) {
+      if (!resolve(takeStateDir).startsWith(statePrefix))
+        throw new Error("Unexpected take state test directory");
+      await rm(takeStateDir, { recursive: true, force: true });
+    }
   }
 }

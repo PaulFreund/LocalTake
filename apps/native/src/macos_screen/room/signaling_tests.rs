@@ -26,11 +26,12 @@ struct Server {
     task: JoinHandle<()>,
 }
 impl Server {
-    async fn start(address: &str) -> Self {
+    async fn start(address: &str, take_state_dir: Option<&Path>) -> Self {
         let listener = TcpListener::bind(address).await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut config = Config::new("n".repeat(64), format!("http://{address}"));
         config.turn_enabled = false;
+        config.take_state_dir = take_state_dir.map(Path::to_owned);
         assert!(config.telemetry.is_none() && config.client_dir.is_none());
         let coordinator = Coordinator::new(config).unwrap();
         let app = coordinator.clone();
@@ -55,12 +56,19 @@ impl Server {
         }
     }
     async fn close(self) {
+        let coordinator = Arc::downgrade(&self.coordinator);
         self.coordinator.shutdown();
+        drop(self.coordinator);
         let _ = self.stop.send(());
-        timeout(Duration::from_secs(5), self.task)
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            self.task.await.unwrap();
+            // Upgraded WebSockets can outlive the HTTP listener and still own the volume.
+            while coordinator.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 async fn wait(
@@ -116,6 +124,9 @@ impl Connected {
     fn new(archive: bool) -> Self {
         Self::with_media(archive, None)
     }
+    fn with_take_state() -> Self {
+        Self::open(true, None, None, true)
+    }
     fn with_media(
         archive: bool,
         playback: Option<localtake_native_core::playback::Factory>,
@@ -126,6 +137,14 @@ impl Connected {
         archive: bool,
         playback: Option<localtake_native_core::playback::Factory>,
         endpoint: Option<String>,
+    ) -> Self {
+        Self::open(archive, playback, endpoint, false)
+    }
+    fn open(
+        archive: bool,
+        playback: Option<localtake_native_core::playback::Factory>,
+        endpoint: Option<String>,
+        durable: bool,
     ) -> Self {
         let external = endpoint.is_some();
         let root = tempfile::tempdir().unwrap();
@@ -139,8 +158,9 @@ impl Connected {
         let (ready, result) = sync_channel::sync_channel(1);
         let worker = thread::spawn(move || {
             runtime().block_on(async move {
+                let take_state_dir = durable.then(|| path.join("take-state"));
                 let mut server = if endpoint.is_none() {
-                    Some(Server::start("127.0.0.1:0").await)
+                    Some(Server::start("127.0.0.1:0", take_state_dir.as_deref()).await)
                 } else {
                     None
                 };
@@ -210,7 +230,7 @@ impl Connected {
                             let current = server.take().expect("restart belongs to the fixture's own coordinator");
                             let address = current.address.to_string();
                             current.close().await;
-                            server = Some(Server::start(&address).await);
+                            server = Some(Server::start(&address, take_state_dir.as_deref()).await);
                         },
                     }
                 }

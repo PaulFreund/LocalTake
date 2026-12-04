@@ -17,8 +17,10 @@ services:
       TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
       TELEMETRY_DIR: /var/log/localtake
       TELEMETRY_MAX_BYTES: "900000000"
+      TAKE_STATE_DIR: /var/lib/localtake
     volumes:
       - telemetry:/var/log/localtake
+      - take_state:/var/lib/localtake
     logging:
       driver: json-file
       options:
@@ -44,5 +46,6 @@ services:
         condition: service_healthy
 volumes:
   telemetry:
+  take_state:
   caddy_data:
   caddy_config:
