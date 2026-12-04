@@ -70,6 +70,13 @@ async fn shared_stop_revalidates_role_phase_identity_and_lifecycle_before_queuei
         control,
         stop,
     });
+    let request = |command_id, recording_id| {
+        Control::RecordStop(RecordStop {
+            command_id,
+            recording_id,
+            epoch: "synthetic-stop-epoch".into(),
+        })
+    };
     let mut cases: Vec<(&str, Snapshot)> = Vec::new();
     for phase in ["stopping", "done", "cancelled"] {
         let mut state = good.clone();
@@ -103,10 +110,7 @@ async fn shared_stop_revalidates_role_phase_identity_and_lifecycle_before_queuei
                 &running,
                 &updates,
                 command_id,
-                Control::RecordStop {
-                    command_id,
-                    recording_id: id
-                }
+                request(command_id, id),
             )
             .is_err(),
             "{label}"
@@ -120,10 +124,7 @@ async fn shared_stop_revalidates_role_phase_identity_and_lifecycle_before_queuei
                 &running,
                 &updates,
                 command_id,
-                Control::RecordStop {
-                    command_id,
-                    recording_id
-                }
+                request(command_id, recording_id),
             )
             .is_err()
         );
@@ -134,14 +135,11 @@ async fn shared_stop_revalidates_role_phase_identity_and_lifecycle_before_queuei
         &running,
         &updates,
         command_id,
-        Control::RecordStop {
-            command_id,
-            recording_id: id,
-        },
+        request(command_id, id),
     )
     .unwrap();
     assert!(
-        matches!(receiver.try_recv().unwrap(), Control::RecordStop { recording_id, .. } if recording_id == id)
+        matches!(receiver.try_recv().unwrap(), Control::RecordStop(request) if request.recording_id == id)
     );
     assert!(receiver.try_recv().is_err());
     running.unwrap().task.await.unwrap();
@@ -270,21 +268,37 @@ async fn shared_stop_uses_validated_welcome_and_state_and_clears_on_room_close()
         })
         .await
         .unwrap();
-    let stopped: Value = timeout(Duration::from_secs(4), async {
-        loop {
-            let message = socket.next().await.unwrap().unwrap();
-            if let Message::Text(text) = message {
-                let value: Value = serde_json::from_str(&text).unwrap();
-                if value["type"] == "record.stop" {
-                    return value;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let stopped = next_stop(&mut socket).await;
     assert_eq!(stopped["recordingId"], current_id.to_string());
     assert_eq!(stopped["commandId"], command_id.to_string());
+    // Drop the transport before the coordinator acknowledges or applies the stop.
+    drop(socket);
+    let tcp = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    assert!(
+        socket
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("\"auth\"")
+    );
+    socket
+        .send(Message::Text(
+            json!({"type":"welcome", "participantId":own,
+        "serverEpoch":"synthetic-stop-epoch", "state":room_state})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next_stop(&mut socket).await, stopped);
     room_state.take.as_mut().unwrap().phase = "cancelled".into();
     socket
         .send(Message::Text(
@@ -338,4 +352,19 @@ async fn shared_stop_uses_validated_welcome_and_state_and_clears_on_room_close()
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read(room_file).unwrap(), before);
+}
+
+async fn next_stop(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "record.stop" {
+                    return value;
+                }
+            }
+        }
+    })
+    .await
+    .expect("shared stop message deadline")
 }
