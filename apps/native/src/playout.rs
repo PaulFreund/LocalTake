@@ -18,7 +18,12 @@ pub(super) const RADIUS: usize = 24;
 const HISTORY: usize = 2 * RADIUS;
 pub(super) const CAPACITY: usize = 9600 + HISTORY;
 const SPANS: usize = 82; // 120-sample minimum Opus packets, including history
-const MIN_RESERVE: usize = 1920;
+/// 30 ms (was 40 ms): one 20 ms packet plus a third for arrival and output
+/// jitter. An underrun raises the floor by 20 ms, which decays every 4 s.
+/// Measured 04.12.: ~60-70 ms of ~136 ms Windows -> Mac audio sat here.
+const MIN_RESERVE: usize = 1440;
+/// Reserve per unit of smoothed jitter (was 4).
+const JITTER_FACTOR: f64 = 3.;
 const MAX_RESERVE: usize = 5760;
 const STEP: usize = 480;
 /// At most 0.2 % (3.5 cents, inaudible for speech): drains 2 ms of surplus
@@ -63,7 +68,7 @@ impl Timing {
         self.arrival = Some((timestamp, at));
     }
     fn target(&self) -> usize {
-        (((MIN_RESERVE as f64 + 4. * self.jitter) / STEP as f64).ceil() as usize * STEP)
+        (((MIN_RESERVE as f64 + JITTER_FACTOR * self.jitter) / STEP as f64).ceil() as usize * STEP)
             .clamp(MIN_RESERVE, MAX_RESERVE)
             .max(self.floor)
     }

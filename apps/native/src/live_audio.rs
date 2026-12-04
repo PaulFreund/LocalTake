@@ -461,6 +461,12 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("localtake-live-audio".into())
             .spawn(move || {
+                // Audio before video (Paul, 04.12.): every live packet passes
+                // this resampler/encoder thread.
+                #[cfg(windows)]
+                let _pro_audio = crate::mmcss::ProAudio::enter();
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                crate::audio_qos::interactive();
                 struct Retire(Arc<Mailbox>);
                 impl Drop for Retire {
                     fn drop(&mut self) {

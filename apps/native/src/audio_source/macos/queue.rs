@@ -244,6 +244,9 @@ pub(super) fn run<R: Registration>(
     control: Control,
     clock: impl Fn() -> Result<Correlation>,
 ) -> Result<()> {
+    // Audio before video (Paul, 04.12.): keep the capture drain on time.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    crate::audio_qos::interactive();
     let format = Format::float(input.settings())?;
     let mut sink = None;
     let mut delivery = None;

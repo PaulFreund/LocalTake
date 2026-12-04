@@ -62,6 +62,8 @@ struct Render {
     position: Option<Position>,
     event: Event,
     signal: Arc<Signal>,
+    /// The 30 ms fill target needs this output thread on time (MMCSS).
+    _pro_audio: crate::mmcss::ProAudio,
     _apartment: Apartment,
 }
 fn native<T>(v: ::windows::core::Result<T>) -> Result<T> {
@@ -125,6 +127,7 @@ pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
         position: None,
         event,
         signal,
+        _pro_audio: crate::mmcss::ProAudio::enter(),
         _apartment: apartment,
     }))
 }

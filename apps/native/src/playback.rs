@@ -290,6 +290,10 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("localtake-playback".into())
             .spawn(move || {
+                // Audio before video (Paul, 04.12.): small output buffers
+                // need this worker on time. Windows uses MMCSS in its backend.
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                crate::audio_qos::interactive();
                 struct Panic(Audio, u64);
                 impl Drop for Panic {
                     fn drop(&mut self) {

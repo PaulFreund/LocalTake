@@ -256,8 +256,9 @@ fn slow_clock_feedback_bounds_opposite_700ppm_sources_in_ten_minute_models() {
             maximum = maximum.max(queue);
             assert!((1. - MAX_RATIO_DELTA..=1. + MAX_RATIO_DELTA).contains(&t.ratio));
         }
+        // Never more than one 20 ms packet below the reserve floor.
         assert!(
-            minimum > 960. && maximum < 6000.,
+            minimum > (MIN_RESERVE - 960) as f64 && maximum < 6000.,
             "ppm {ppm}: {minimum}..{maximum}"
         );
         assert!((t.ratio - (1. + ppm / 1_000_000.)).abs() < 0.00001);

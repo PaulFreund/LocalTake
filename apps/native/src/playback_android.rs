@@ -106,6 +106,7 @@ pub(super) fn open(signal: Arc<Signal>, choice: Choice) -> Result<Box<dyn Output
         AAudioStreamBuilder_setSampleRate(builder.0, RATE as i32);
         AAudioStreamBuilder_setChannelCount(builder.0, 2);
         AAudioStreamBuilder_setBufferCapacityInFrames(builder.0, 1920);
+        // Capacity stays 40 ms; the used buffer size below is 30 ms.
         AAudioStreamBuilder_setPerformanceMode(
             builder.0,
             AAUDIO_PERFORMANCE_MODE_LOW_LATENCY as i32,
@@ -140,12 +141,15 @@ pub(super) fn open(signal: Arc<Signal>, choice: Choice) -> Result<Box<dyn Output
     {
         return Err("Android-Ausgabe unterstützt das Liveformat nicht.");
     }
-    let size = unsafe { AAudioStream_setBufferSizeInFrames(raw, 1920) };
+    // Live audio before video (Paul, 04.12.): 30 ms used buffer refilled in
+    // half-buffer writes keeps 15-30 ms queued (was 20-40 ms with 20 ms writes
+    // into 40 ms). Blocking writes still wake on every half.
+    let size = unsafe { AAudioStream_setBufferSizeInFrames(raw, 1440) };
     if size <= 0 || size as usize > PCM {
         return Err("Android-Audioausgabepuffer außerhalb des Livebudgets.");
     }
     render.buffer = size as usize;
-    render.quantum = render.buffer.min(contract::QUANTUM);
+    render.quantum = (render.buffer / 2).clamp(1, contract::QUANTUM);
     let silence = [0f32; contract::QUANTUM * 2];
     let prime =
         unsafe { AAudioStream_write(raw, silence.as_ptr().cast(), render.quantum as i32, 0) };

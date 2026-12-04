@@ -107,6 +107,10 @@ pub(crate) mod source_choices;
 #[path = "screen_ui/android.rs"]
 mod android_screen_ui;
 #[cfg(windows)]
+pub(crate) mod mmcss;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) mod audio_qos;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) mod screen_cadence;
 #[cfg(windows)]
@@ -406,6 +410,14 @@ fn launch_with(
     let store = Arc::new(store);
     let app = StudioWindow::new()?;
     app.set_server_text(SERVER.into());
+    app.set_app_version(
+        format!(
+            "v{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            env!("LOCALTAKE_COMMIT")
+        )
+        .into(),
+    );
     #[cfg(target_os = "android")]
     let _permission_ui = android_platform::bind(&app);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -256,6 +256,8 @@ fn drain(
 
 pub(super) fn run(id: &str, control: Control) -> Result<()> {
     let _apartment = Apartment::new()?;
+    // Capture periods are ~10 ms; keep this thread on time under load.
+    let _pro_audio = crate::mmcss::ProAudio::enter();
     if control.stopped() {
         return Ok(());
     }

@@ -10,7 +10,9 @@ pub(crate) struct Encoder {
 }
 impl Encoder {
     pub(crate) fn new() -> Result<Self, ErrorCode> {
-        let mut codec = Codec::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)?;
+        // Live only (originals are uncompressed): restricted low delay drops
+        // the encoder lookahead from 6.5 ms to 2.5 ms (03./04.12.).
+        let mut codec = Codec::new(Channels::Mono, SampleRate::Hz48000, Application::LowDelay)?;
         codec.set_bitrate(Bitrate::Value(BITRATE))?;
         codec.set_complexity(5)?;
         codec.set_vbr(true)?;
@@ -50,7 +52,8 @@ mod tests {
         assert_eq!(encoder.codec.get_complexity().unwrap(), 5);
         assert!(encoder.codec.get_vbr().unwrap() && encoder.codec.get_vbr_constraint().unwrap());
         assert!(!encoder.codec.get_dtx().unwrap());
-        assert!(encoder.lookahead() > 0 && encoder.lookahead() < SAMPLES as u32);
+        // Restricted low delay: 2.5 ms (120 samples) at 48 kHz.
+        assert!(encoder.lookahead() > 0 && encoder.lookahead() <= 120);
         assert_eq!(localtake_native_core::live_audio::RATE, 48_000);
         assert!(encoder.packet(&[0.; SAMPLES - 1]).is_err());
         assert!(encoder.packet(&[f32::NAN; SAMPLES]).is_err());
