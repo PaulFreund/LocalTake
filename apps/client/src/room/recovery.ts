@@ -27,18 +27,8 @@ export function reconnectedRecordingStatus(
   if (local) return local;
   if (!previous || !["recording", "finalizing"].includes(previous.state))
     return null;
-  return {
-    ...previous,
-    state: "partial",
-    sources: previous.sources.map((source) =>
-      ["recording", "finalizing"].includes(source.state)
-        ? {
-            ...source,
-            state: "partial",
-            warning:
-              "Aufnahme durch Neuladen unterbrochen. Gesicherte Segmente bleiben im Aufnahmeordner erhalten.",
-          }
-        : source,
-    ),
-  };
+  // The recorder's former counters are not evidence of files on this page.
+  // The archive scan and the normal transfer inventory check segment receipts
+  // independently of the interrupted signaling status.
+  return { recordingId: previous.recordingId, state: "partial", sources: [] };
 }

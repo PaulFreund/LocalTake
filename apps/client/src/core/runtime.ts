@@ -2240,7 +2240,9 @@ export class StudioRuntime extends EventTarget {
           role: peer?.role ?? before?.role ?? "guest",
           state: status?.state ?? before?.state,
           bytes: status
-            ? status.sources.reduce((n, s) => n + s.bytes, 0)
+            ? status.sources.length
+              ? status.sources.reduce((n, s) => n + s.bytes, 0)
+              : undefined
             : before?.bytes,
         };
       }),

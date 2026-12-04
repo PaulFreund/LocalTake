@@ -59,14 +59,13 @@ describe("recording status after reconnect", () => {
       expect(result).toMatchObject({
         recordingId: active.recordingId,
         state: "partial",
-        sources: [{ state: "partial", bytes: 1024, segments: 2 }],
+        sources: [],
       });
-      expect(result!.sources[0].warning).toMatch(/Neuladen unterbrochen/);
       expect(active.state).toBe("recording");
       expect(active.sources[0].state).toBe("recording");
     },
   );
-  it("leaves durable source failures and completed reports intact", () => {
+  it("does not reuse per-source reports or replace an already finalized take", () => {
     const failure = {
       ...active.sources[0],
       state: "failed" as const,
@@ -74,8 +73,8 @@ describe("recording status after reconnect", () => {
     };
     expect(
       reconnectedRecordingStatus(undefined, { ...active, sources: [failure] })!
-        .sources[0],
-    ).toBe(failure);
+        .sources,
+    ).toEqual([]);
     expect(
       reconnectedRecordingStatus(undefined, { ...active, state: "saved" }),
     ).toBeNull();
