@@ -1530,8 +1530,18 @@ Geändert in 8b3657f:
 - Diagnose: Kamerakacheln tragen zusätzlich „Ton X ms“ (Senderuhr bis
   Ausgabe-Lesekopf desselben Teilnehmers, ohne Gerätelatenz danach).
 
-Offen: Messung auf AMBOSS/PRIDE (beide nachts offline), AAudio-Aufnahme im
-Low-Latency-Modus, Opus „Low Delay“, Stille-Vorlauf beim Start.
+Messung 04.12. (Windows B60 → Mac m35, 27 Werte, AMBOSS-Uhr per w32tm um
+317 ms korrigiert, PRIDE ±4 ms): Bild ~63 ms gesamt (lokal 30 ms; vorher
+~120–150 ms), Ton ~136 ms bis zum Lesekopf der Mac-Ausgabe (Streuung ±11 ms,
+ohne Gerätelatenz danach). Der Ton liegt damit ~70 ms hinter dem Bild; der
+Mac hat keine Geräteuhr und deshalb keinen Lippensynchron-Halt. Grob
+aufgeteilt: Aufnahme ~10, Opus-Rahmen + Lookahead 26,5, Senden/Netz ~5–10,
+Mac-Ausgabe ~27, Rest ~60–70 ms Jitterpuffer. m35 meldet dafür die
+Ausgabe-Leseposition aus den AudioQueue-Rückgaben (e60fc11).
+
+Offen: Jitterpuffer (Untergrenze 40 ms + 4 × Jitter) nur mit Hörtest
+verkleinern, AAudio-Aufnahme im Low-Latency-Modus, Opus „Low Delay“,
+Stille-Vorlauf beim Start.
 ## Ursache der stockenden Slint-Bedienung
 
 Gemessen mit `apps/native/examples/ui_perf_probe.rs`: tatsächliches Winit-Fenster,
