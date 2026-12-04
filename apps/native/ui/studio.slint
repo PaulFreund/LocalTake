@@ -3,12 +3,13 @@ import { ScreenLiveControls } from "screen-live.slint";
 import { MacScreenControls } from "macos-screen.slint";
 import { QualityChoice, RoomActions } from "room-actions.slint";
 import { AndroidScreenLiveConsent } from "android-screen-live-consent.slint";
+import { MarkerButton, MarkerSettings } from "markers.slint";
 import { ActionButton, Card, Chip, ControlButton, Details, Hint, Icon, IconButton, MenuRow, NavItem, Paragraph, Pill, RoundButton, Switch, Theme, Tile, Tone } from "widgets.slint";
 
 export struct SavedRoomRow { key: string, label: string, name: string, server: string, detail: string }
 export struct ChatRow { name: string, text: string, own: bool }
 export struct OriginalRow { recording-key: string, participant-key: string, label: string, web-path: string }
-export struct SessionRow { recording-key: string, label: string }
+export struct SessionRow { recording-key: string, label: string, markers: string }
 export struct WebArchiveRow { recording-key: string, participant-key: string, room-key: string, take-key: string, catalog-key: string, label: string }
 export struct VideoPeerRow { key: string, name: string, connected: bool }
 export struct RemoteVideoRow { peer-key: string, label: string, note: string, has-frame: bool, image: image, detail: string }
@@ -443,6 +444,17 @@ export component StudioWindow inherits Window {
     in property <int> source-count;
     in-out property <string> source-error;
     in property <bool> source-choice-locked;
+    // Take markers (Paul 04.12.): settings, live buttons and this take's list.
+    in property <[string]> marker-names: ["Schnitt", "Interessant", "Marker C"];
+    in property <[string]> marker-keys: ["S", "I", "C"];
+    in property <bool> marker-c-enabled;
+    in property <[int]> marker-counts: [0, 0, 0];
+    in property <[MarkerButton]> marker-buttons;
+    in property <string> take-markers;
+    in property <string> marker-error;
+    callback mark(int);
+    callback marker-key(string, bool, bool, bool) -> bool;
+    callback save-markers(string, string, string, string, string, string, bool);
     // Windows: cameras/microphones may be added or replaced in the room
     // between takes; the next take pins the new layout (Paul 04.12.).
     in property <bool> room-devices-supported;
@@ -1023,6 +1035,7 @@ export component StudioWindow inherits Window {
                         }
                     }
                     if root.in-room && root.recording-phase == 2 && root.saved-time != "" && !root.narrow-layout: Text { text: "gesichert bis " + root.saved-time; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    if root.in-room && root.recording-phase == 2 && root.take-markers != "" && !root.narrow-layout: Text { text: "Marker: " + root.take-markers; color: Theme.muted; font-size: 12px; vertical-alignment: center; overflow: elide; max-width: 420px; }
                     if root.in-room && root.transfer-count > 0 && root.recording-phase == 0: IconButton {
                         icon: @image-url("icons/download.svg");
                         label: "Übertragung";
@@ -1578,6 +1591,14 @@ export component StudioWindow inherits Window {
                                 reconnect => { root.reconnect-room(); }
                                 narrow: root.narrow-layout;
                                 if !root.narrow-layout: Rectangle { width: 12px; }
+                                // Markers while the take records (Paul 04.12.).
+                                for marker in root.recording-phase == 2 ? root.marker-buttons : []: ControlButton {
+                                    width: root.bar-button;
+                                    icon: @image-url("icons/flag.svg");
+                                    label: marker.label + (marker.count > 0 ? " · " + marker.count : "");
+                                    description: "Marker setzen: " + marker.label + (marker.key != "" ? " (Taste " + marker.key + ")" : "");
+                                    clicked => { root.mark(marker.index); }
+                                }
                                 mic-button := ControlButton {
                                     width: root.bar-button;
                                     icon: root.audio-allowed && root.audio-enabled ? @image-url("icons/mic.svg") : @image-url("icons/mic-off.svg");
@@ -2037,6 +2058,15 @@ export component StudioWindow inherits Window {
                             if root.in-room: Hint { text: root.clock-status; }
                         
                                     }
+                                    if root.setup-section == 0: Card { title: "Marker"; has-icon: true; icon: @image-url("icons/flag.svg");
+                                        MarkerSettings {
+                                            names: root.marker-names;
+                                            keys: root.marker-keys;
+                                            c-enabled: root.marker-c-enabled;
+                                            error: root.marker-error;
+                                            save(an, ak, bn, bk, cn, ck, c) => { root.save-markers(an, ak, bn, bk, cn, ck, c); }
+                                        }
+                                    }
                                     if root.setup-section == 1: Card { title: "Kamera, Mikrofon und Lautsprecher"; has-icon: true; icon: @image-url("icons/camera.svg");
                             DeviceParagraph { text: root.device-status; }
                             if root.camera-permission-required: VerticalLayout {
@@ -2387,6 +2417,13 @@ export component StudioWindow inherits Window {
                                             clicked => { root.export-selected-index = oi + 1; root.export-recording(); }
                                         }
                                     }
+                                    // Take markers next to the tracks (Paul 04.12.).
+                                    if session.markers != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        padding-left: 26px;
+                                        VerticalLayout { alignment: start; Icon { source: @image-url("icons/flag.svg"); colorize: Theme.muted; width: 14px; height: 14px; } }
+                                        Text { text: session.markers; color: Theme.muted; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
+                                    }
                                 }
                             }
                             if root.export-running: ActionButton { has-icon: false; text: root.export-cancelling ? "Abbruch wird abgewartet …" : "Export abbrechen"; enabled: !root.export-cancelling; clicked => { root.cancel-export(); } }
@@ -2565,6 +2602,10 @@ export component StudioWindow inherits Window {
         key-pressed(event) => {
             if event.text == Key.Back && (self.back-pending || root.handle-back()) {
                 self.back-pending = true;
+                return accept;
+            }
+            // Marker shortcuts first: they may use Strg/Alt/Umschalt.
+            if root.recording-phase == 2 && root.marker-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift) {
                 return accept;
             }
             if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {

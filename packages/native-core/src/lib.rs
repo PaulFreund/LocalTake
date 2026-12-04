@@ -6,6 +6,7 @@ mod archive_send_session;
 mod archive_session;
 mod clock;
 pub mod diagnostics;
+pub mod marker_settings;
 mod endpoint;
 #[cfg(all(feature = "rtc", feature = "originals"))]
 mod export_session;
@@ -42,6 +43,8 @@ mod original_completion_tests;
 mod original_finalization;
 #[cfg(feature = "originals")]
 mod original_clock_observation;
+#[cfg(feature = "originals")]
+mod take_markers;
 #[cfg(feature = "originals")]
 mod original_format;
 #[cfg(feature = "originals")]
@@ -112,7 +115,7 @@ mod web_archive_check_session;
 #[cfg(all(feature = "rtc", feature = "originals"))]
 mod web_original_check_session;
 pub use protocol::{Credentials, Peer, Quality, RecordingState, RoomState, RoomTake};
-pub use recorder::{PreparedTake, RecorderError, RecorderTake, StartedTake, StoppedTake};
+pub use recorder::{PreparedTake, RecorderError, RecorderTake, StartedTake, StoppedTake, TakeMarker};
 #[cfg(all(feature = "rtc", feature = "originals"))]
 pub use session::run_with_lifecycle;
 #[cfg(all(feature = "rtc", feature = "originals"))]

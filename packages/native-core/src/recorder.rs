@@ -17,6 +17,32 @@ pub struct RecorderTake {
     pub ready: Vec<Uuid>,
     pub start_at: Option<f64>,
     pub stop_at: Option<f64>,
+    /// Markers set during this take (Paul 04.12.); older coordinators omit it.
+    #[serde(default)]
+    pub markers: Vec<TakeMarker>,
+}
+
+/// One marker of a take: kind A/B/C, optional name, seconds after the take's
+/// start on the room clock, and the participant who set it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeMarker {
+    pub id: Uuid,
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    pub seconds: f64,
+    pub by: Uuid,
+}
+impl TakeMarker {
+    fn valid(&self) -> bool {
+        !self.id.is_nil()
+            && matches!(self.kind.as_str(), "A" | "B" | "C")
+            && self.name.chars().count() <= 40
+            && !self.name.chars().any(char::is_control)
+            && self.seconds.is_finite()
+            && (0.0..=86_400.0 * 7.0).contains(&self.seconds)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +114,8 @@ impl RecorderTake {
             || self.ready.iter().any(|id| !self.participants.contains(id))
             || self.start_at.is_some_and(|t| !valid_time(t))
             || self.stop_at.is_some_and(|t| !valid_time(t))
+            || self.markers.len() > 500
+            || !self.markers.iter().all(TakeMarker::valid)
         {
             return Err(RecorderError::Take);
         }
@@ -268,6 +296,7 @@ mod tests {
             ready: vec![],
             start_at: None,
             stop_at: None,
+            markers: Vec::new(),
         };
         (clock, take, participant)
     }

@@ -14,6 +14,7 @@ pub fn callbacks(app: &StudioWindow, receiver: &mut tokio::sync::mpsc::Receiver<
             participant_id,
             issue: None,
             completion: localtake_native_core::originals::CompletionMetadata::Unchecked,
+            markers: Vec::new(),
             recording: Some(Recording {
                 format_version: 1,
                 recording_id,
@@ -46,6 +47,7 @@ pub fn callbacks(app: &StudioWindow, receiver: &mut tokio::sync::mpsc::Receiver<
             recording: None,
             issue: Some("synthetic broken metadata".into()),
             completion: localtake_native_core::originals::CompletionMetadata::Unchecked,
+            markers: Vec::new(),
         },
     ];
     state.archive.sessions = vec![

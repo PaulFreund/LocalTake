@@ -43,9 +43,18 @@ import {
   qualitySchema,
   type Inventory,
   type RoomState,
+  type RoomTake,
+  type TakeMarker,
   type ServerMessage,
   type SessionManifest,
 } from "../../../../packages/protocol/src/index.js";
+import {
+  KINDS,
+  loadMarkers,
+  markerEnabled,
+  saveMarkers,
+  type MarkerSettings,
+} from "./markers.js";
 
 // Sources and storage are checked again after every change; a passing setup is
 // re-verified rarely, because each check records a few seconds to disk.
@@ -195,6 +204,12 @@ export class StudioRuntime extends EventTarget {
   private probeIo: { stage: string; started: number } | null = null;
   private cancelProbeDelay: (() => void) | null = null;
   private presenceSent = "";
+  /** Take markers (Paul 04.12.): this device's names/shortcuts. */
+  markers: MarkerSettings = loadMarkers();
+  private storedMarkers = new Set<string>();
+  /** Markers per recording id, read from the library's event files. */
+  sessionMarkers = new Map<string, TakeMarker[]>();
+  private markerScanned = new Set<string>();
   private uploadSent = "";
   private showedUpload = false;
   private syncRefreshing = false;
@@ -1688,6 +1703,96 @@ export class StudioRuntime extends EventTarget {
         { muted },
       );
   }
+  /** Mark the running take for everyone (marker index 0-2 = A/B/C). */
+  mark(index: number): boolean {
+    const take = this.room.state?.take;
+    if (
+      !take ||
+      take.phase !== "recording" ||
+      !this.room.markers ||
+      !markerEnabled(this.markers, index)
+    )
+      return false;
+    return this.room.send({
+      type: "marker",
+      recordingId: take.id,
+      markerId: crypto.randomUUID(),
+      kind: KINDS[index],
+      name: this.markers.markers[index].name,
+      at: this.room.clock.localToServer(performance.now()),
+    });
+  }
+  // Markers are shown next to the tracks in the library; every participant
+  // recording carries the same markers, so deduplicate by marker id.
+  private async loadSessionMarkers() {
+    const store = this.store;
+    if (!store) return;
+    let found = false;
+    for (const inventory of this.library) {
+      const { recordingId, participantId } = inventory.recording;
+      const key = `${recordingId}/${participantId}`;
+      if (this.markerScanned.has(key)) continue;
+      // A still-open recording may receive markers later; scan it again.
+      if (inventory.complete) this.markerScanned.add(key);
+      try {
+        for (const file of await store.auxiliary(inventory.recording)) {
+          const d = file.data as Record<string, unknown> | undefined;
+          if (d?.type !== "marker" || typeof d.markerId !== "string") continue;
+          const list = this.sessionMarkers.get(recordingId) ?? [];
+          if (list.some((m) => m.id === d.markerId)) continue;
+          list.push({
+            id: d.markerId,
+            kind: (["A", "B", "C"].includes(String(d.kind))
+              ? d.kind
+              : "A") as TakeMarker["kind"],
+            name: typeof d.name === "string" ? d.name : "",
+            seconds: Number(d.seconds) || 0,
+            by: String(d.by ?? ""),
+          });
+          this.sessionMarkers.set(recordingId, list);
+          found = true;
+        }
+      } catch {
+        // Unreadable events never block the library.
+      }
+    }
+    if (found) this.changed();
+  }
+  saveMarkerSettings(settings: MarkerSettings) {
+    this.markers = saveMarkers(settings);
+    this.changed();
+  }
+  /** Markers of the take that is recording now. */
+  get takeMarkers() {
+    const take = this.room.state?.take;
+    return take && ["recording", "stopping"].includes(take.phase)
+      ? (take.markers ?? [])
+      : [];
+  }
+  // Every recording participant stores the take's markers with its own
+  // originals; the host's archive deduplicates by marker id.
+  private storeMarkers(take: RoomTake | null) {
+    const recording = this.recording;
+    if (!take?.markers?.length || !recording) return;
+    if (take.id !== recording.meta.recordingId || take.startAt === undefined)
+      return;
+    for (const marker of take.markers) {
+      if (this.storedMarkers.has(marker.id)) continue;
+      this.storedMarkers.add(marker.id);
+      void recording.event("marker", {
+        formatVersion: 1,
+        localMs: this.room.clock.serverToLocal(
+          take.startAt + marker.seconds * 1000,
+        ),
+        recordingId: take.id,
+        markerId: marker.id,
+        kind: marker.kind,
+        name: marker.name ?? "",
+        seconds: marker.seconds,
+        by: marker.by,
+      });
+    }
+  }
   async pauseLive() {
     await this.mesh.pause(!this.mesh.paused);
     this.publishPresence();
@@ -1760,6 +1865,7 @@ export class StudioRuntime extends EventTarget {
     }
     if (message.type === "room.state" || message.type === "welcome") {
       const take = message.state.take;
+      this.storeMarkers(take);
       // A participant that was offline when the host stopped still records.
       if (
         take &&
@@ -2204,6 +2310,7 @@ export class StudioRuntime extends EventTarget {
       this.lastHousekeepingAt = Date.now();
       if (this.store === store) {
         this.library = this.coveredLibrary(library, manifests);
+        void this.loadSessionMarkers();
         if (
           this.isDestination &&
           library.some(

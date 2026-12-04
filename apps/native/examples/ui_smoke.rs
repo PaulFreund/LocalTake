@@ -842,6 +842,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ready: state.participant_id.into_iter().collect(),
         start_at: Some(1000.),
         stop_at: None,
+        markers: Vec::new(),
     });
     frontend::render(&app, state.clone());
     assert!(!app.get_can_prepare() && app.get_can_stop());

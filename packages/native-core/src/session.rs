@@ -71,6 +71,12 @@ pub enum Command {
         command_id: Uuid,
         recording_id: Uuid,
     },
+    /// Mark the running take now (Paul 04.12.): kind 'A', 'B' or 'C' and the
+    /// participant's own name for it. Ignored outside a recording take.
+    Marker {
+        kind: char,
+        name: String,
+    },
     #[cfg(all(feature = "rtc", feature = "originals"))]
     Archive {
         directory: Option<std::path::PathBuf>,
@@ -247,6 +253,12 @@ enum Control {
     RecordStop {
         command_id: Uuid,
         recording_id: Uuid,
+    },
+    Marker {
+        recording_id: Uuid,
+        kind: char,
+        name: String,
+        pressed: std::time::Instant,
     },
     #[cfg(all(feature = "rtc", feature = "originals"))]
     SyncArchive,
@@ -676,6 +688,15 @@ async fn run_inner(
                 };
                 if let Err(e) = result {
                     state.send_modify(|s| s.error = e.to_string());
+                }
+                continue;
+            }
+            Command::Marker { kind, name } => {
+                let pressed = std::time::Instant::now();
+                let recording = state.borrow().room_take.as_ref().filter(|t| t.phase == "recording").map(|t| t.id);
+                let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+                if let (Some(recording_id), true) = (recording, matches!(kind, 'A' | 'B' | 'C')) {
+                    let _ = send_control(&running, &state, Control::Marker { recording_id, kind, name, pressed });
                 }
                 continue;
             }
@@ -1622,6 +1643,11 @@ async fn connection(
     mesh.set_video(received_video.clone());
     #[cfg(feature = "rtc")]
     mesh.set_received_screen(received_screen.clone());
+    // Take markers go into this participant's own recording (take_markers).
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    let marker_archive = archive.clone().filter(|_| state.borrow().archive.available);
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    let markers_written = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     #[cfg(all(feature = "rtc", feature = "originals"))]
     mesh.set_archive(
         room.credentials.room_id,
@@ -1662,6 +1688,8 @@ async fn connection(
     let mut diag_tick = tokio::time::interval(DIAG_INTERVAL);
     diag_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut diag_supported = false;
+    // Older coordinators reject unknown messages; markers need "marker".
+    let mut marker_supported = false;
     loop {
         tokio::select! {
             _ = stopped(stop) => {
@@ -1796,12 +1824,17 @@ async fn connection(
                         roster.observe(&room_state,room.credentials.participant_id,state).await;
                         #[cfg(all(feature = "rtc", feature = "originals"))]
                         { recorder.connected(); recorder.reconcile(&room_state,clock,room.credentials.participant_id); }
+                        #[cfg(all(feature = "rtc", feature = "originals"))]
+                        if let (Some(archive), Some(take)) = (&marker_archive, &room_state.take) {
+                            crate::take_markers::persist(archive, take, room.credentials.participant_id, clock, &markers_written);
+                        }
                         #[cfg(feature = "rtc")]
                         { mesh.configure(ice_servers, &ice_transport_policy)?; mesh.sync(&room_state).await?; }
                         #[cfg(not(feature = "rtc"))]
                         let _ = (ice_servers, ice_transport_policy);
                         welcomed = true;
                         diag_supported = features.iter().any(|f| f == "diag");
+                        marker_supported = features.iter().any(|f| f == "marker");
                         burst_left = 5;
                         burst_extra = PROBE_EXTRA;
                         next_probe = Some(Instant::now());
@@ -1840,6 +1873,10 @@ async fn connection(
                         roster.observe(&room_state,room.credentials.participant_id,state).await;
                         #[cfg(all(feature = "rtc", feature = "originals"))]
                         recorder.reconcile(&room_state,clock,room.credentials.participant_id);
+                        #[cfg(all(feature = "rtc", feature = "originals"))]
+                        if let (Some(archive), Some(take)) = (&marker_archive, &room_state.take) {
+                            crate::take_markers::persist(archive, take, room.credentials.participant_id, clock, &markers_written);
+                        }
                         #[cfg(feature = "rtc")]
                         mesh.sync(&room_state).await?;
                         #[cfg(all(feature = "rtc", feature = "originals"))]
@@ -1988,6 +2025,14 @@ async fn connection(
                     Control::Quality(quality) => json!({"type":"room.quality","quality":quality}),
                     Control::RecordPrepare(command_id) => json!({"type":"record.prepare","commandId":command_id}),
                     Control::RecordStop {command_id,recording_id} => json!({"type":"record.stop","commandId":command_id,"recordingId":recording_id}),
+                    Control::Marker {..} if !marker_supported => continue,
+                    Control::Marker {recording_id,kind,name,pressed} => {
+                        // The press instant on the room clock; no network delay.
+                        let local = clock.now_ms() - pressed.elapsed().as_secs_f64() * 1000.;
+                        let Some(m) = clock.mapping(clock.now_ms()) else { continue; };
+                        let at = m.local_ms + m.offset_ms + (local - m.local_ms) * m.drift;
+                        json!({"type":"marker","recordingId":recording_id,"markerId":Uuid::new_v4(),"kind":kind.to_string(),"name":name,"at":at})
+                    }
                     #[cfg(all(feature = "rtc", feature = "originals"))] Control::SyncArchive => unreachable!()
                 };
                 if send(&mut socket, message).await.is_err() {

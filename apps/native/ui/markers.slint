@@ -1,0 +1,48 @@
+// Take markers A/B/C (Paul 04.12.): names and shortcuts per device. A and B
+// are always available; C is optional and off by default.
+import { LineEdit } from "std-widgets.slint";
+import { ActionButton, Hint, Paragraph, Switch, Theme, Tone } from "widgets.slint";
+
+export struct MarkerButton { index: int, label: string, key: string, count: int }
+
+component MarkerRow inherits HorizontalLayout {
+    in property <string> kind;
+    in-out property <string> name;
+    in-out property <string> key;
+    in property <bool> enabled: true;
+    spacing: 8px;
+    Text { text: root.kind; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; width: 18px; }
+    LineEdit { text <=> root.name; enabled: root.enabled; placeholder-text: "Name"; accessible-label: "Name von Marker " + root.kind; min-width: 0px; min-height: 44px; horizontal-stretch: 1; }
+    LineEdit { text <=> root.key; enabled: root.enabled; placeholder-text: "Taste"; accessible-label: "Taste von Marker " + root.kind; width: 120px; min-height: 44px; }
+}
+
+export component MarkerSettings inherits VerticalLayout {
+    in property <[string]> names;
+    in property <[string]> keys;
+    in property <bool> c-enabled;
+    in property <string> error;
+    callback save(string, string, string, string, string, string, bool);
+    // Local edits start from the saved values and follow them after a save.
+    property <string> a-name: root.names[0];
+    property <string> a-key: root.keys[0];
+    property <string> b-name: root.names[1];
+    property <string> b-key: root.keys[1];
+    property <string> c-name: root.names[2];
+    property <string> c-key: root.keys[2];
+    property <bool> c-on: root.c-enabled;
+    spacing: 8px;
+    Hint { text: "Marker setzen während der Aufnahme eine Zeitmarke für alle; sie werden mit den Originalen gespeichert und exportiert. Taste: ein Zeichen, optional mit Strg, Alt oder Umschalt (z. B. „S“ oder „Strg+K“)."; }
+    MarkerRow { kind: "A"; name <=> root.a-name; key <=> root.a-key; }
+    MarkerRow { kind: "B"; name <=> root.b-name; key <=> root.b-key; }
+    Switch { text: "Marker C verwenden"; checked <=> root.c-on; }
+    MarkerRow { kind: "C"; name <=> root.c-name; key <=> root.c-key; enabled: root.c-on; }
+    if root.error != "": Paragraph { text: root.error; color: Tone.danger; font-size: 13px; }
+    HorizontalLayout {
+        alignment: end;
+        ActionButton {
+            has-icon: false;
+            text: "Marker speichern";
+            clicked => { root.save(root.a-name, root.a-key, root.b-name, root.b-key, root.c-name, root.c-key, root.c-on); }
+        }
+    }
+}

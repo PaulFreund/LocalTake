@@ -351,6 +351,7 @@ pub(crate) fn render(app: &StudioWindow, state: &Snapshot) {
                     entry.recording_id
                 )
                 .into(),
+                markers: session_markers(&state.archive.entries, entry.recording_id).into(),
             })
         })
         .collect();
@@ -448,4 +449,21 @@ pub(crate) fn render(app: &StudioWindow, state: &Snapshot) {
         r.original_files,r.original_bytes,r.original_media_files,r.original_metadata_files,r.source_uncommitted_files,
         if r.source_complete{"vollständig bestätigt"}else{"Teilbestand"},r.archive.declared_inventory_fingerprint,r.source_fingerprint,r.archive.catalog_sha256
     )).unwrap_or_default().into());
+}
+
+/// All markers of one session from its participant recordings: each
+/// recording participant stores the same markers, so deduplicate by id.
+fn session_markers(
+    entries: &[localtake_native_core::originals::OriginalEntry],
+    recording: uuid::Uuid,
+) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let markers: Vec<_> = entries
+        .iter()
+        .filter(|e| e.recording_id == recording)
+        .flat_map(|e| e.markers.iter())
+        .filter(|m| seen.insert(m.id))
+        .cloned()
+        .collect();
+    super::markers_ui::summary(&markers)
 }

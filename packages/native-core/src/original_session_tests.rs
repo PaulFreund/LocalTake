@@ -41,6 +41,7 @@ pub(crate) fn room() -> RoomState {
             ready: vec![],
             start_at: None,
             stop_at: None,
+            markers: Vec::new(),
         }),
         peers,
     }

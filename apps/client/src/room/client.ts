@@ -22,6 +22,8 @@ export class RoomClient extends EventTarget {
   connected = false;
   credentials: Credentials | null = null;
   telemetryEnabled = false;
+  /** Coordinator accepts take markers (older ones reject the message). */
+  markers = false;
   private socket: WebSocket | null = null;
   private retry = 0;
   private closed = true;
@@ -227,6 +229,7 @@ export class RoomClient extends EventTarget {
         clearTimeout(this.connectTimer);
         this.lastWelcomeAt = this.lastMessageAt;
         this.telemetryEnabled = message.telemetry?.enabled ?? false;
+        this.markers = message.features?.includes("marker") ?? false;
         this.diagnostic("authenticated", {
           participantId: message.participantId,
         });

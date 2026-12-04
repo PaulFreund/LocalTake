@@ -28,6 +28,7 @@ import type { Quality } from "../capture/manager.js";
 import { BROWSER_STORAGE_ENABLED } from "../storage/selection.js";
 import MissingSource from "./MissingSource.vue";
 import SourceRow from "./SourceRow.vue";
+import MarkerSettings from "./MarkerSettings.vue";
 import ThemeMenu from "./ThemeMenu.vue";
 import DiagnosticsPanel from "./DiagnosticsPanel.vue";
 import { act, bytes, studio } from "./state";
@@ -329,6 +330,12 @@ const addSynthetic = () =>
             bestätigter Übertragung oder geprüftem Export aufgeräumt.
           </template>
         </Disclosure>
+      </SidebarGroupContent>
+    </SidebarGroup>
+    <SidebarGroup>
+      <SidebarGroupLabel>Marker</SidebarGroupLabel>
+      <SidebarGroupContent class="px-2">
+        <MarkerSettings />
       </SidebarGroupContent>
     </SidebarGroup>
 

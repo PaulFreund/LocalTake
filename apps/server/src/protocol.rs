@@ -232,6 +232,7 @@ pub fn client_message(mut value: Value) -> Result<Value, InvalidMessage> {
         "record.status" => &["type", "status"],
         "chat" => &["type", "text"],
         "diag" => &["type", "diag"],
+        "marker" => &["type", "recordingId", "markerId", "kind", "name", "at"],
         _ => return Err(InvalidMessage),
     };
     object(&mut value, fields)?;
@@ -268,6 +269,17 @@ pub fn client_message(mut value: Value) -> Result<Value, InvalidMessage> {
         }
         "media" => media(obj.get_mut("media").ok_or(InvalidMessage)?)?,
         "diag" => diag(obj.get_mut("diag").ok_or(InvalidMessage)?)?,
+        "marker" => {
+            required(obj, "recordingId", id)?;
+            required(obj, "markerId", id)?;
+            required(obj, "kind", |v| enumeration(v, &["A", "B", "C"]))?;
+            optional(obj, "name", |v| {
+                v.as_str()
+                    .is_some_and(|s| s.chars().count() <= 40 && !s.chars().any(char::is_control))
+            })?;
+            // Press time on the room (coordinator) clock, in ms.
+            required(obj, "at", |v| number(v, false, f64::MAX))?;
+        }
         "ready" | "record.ready" => {
             required(obj, "ready", boolean)?;
             optional(obj, "reason", |v| {
@@ -402,7 +414,24 @@ pub struct Take {
     pub stop_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Markers set during this take (Paul 04.12.), in press order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
 }
+
+/// One take marker: kind A/B/C, optional display name, seconds after the
+/// take's start on the room clock, and who set it.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub seconds: f64,
+    pub by: String,
+}
+pub const MAX_MARKERS: usize = 500;
 
 pub fn initial_media() -> Value {
     json!({"micMuted": false, "camMuted": false, "sharing": false, "livePaused": false})

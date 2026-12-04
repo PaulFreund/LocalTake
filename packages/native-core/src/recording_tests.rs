@@ -450,6 +450,7 @@ fn take(room: &SavedRoom) -> RecorderTake {
         ready: vec![],
         start_at: None,
         stop_at: None,
+        markers: Vec::new(),
     }
 }
 fn state(room: &SavedRoom, take: Option<RecorderTake>) -> RoomState {

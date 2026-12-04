@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ArrowDownToLine } from "@lucide/vue";
+import { ArrowDownToLine, Flag } from "@lucide/vue";
+import { markerSummary } from "../core/markers.js";
 import { Button } from "@/ui/components/button";
 import StatusBadge from "@/ui/patterns/StatusBadge.vue";
 import type { SessionView } from "../core/sessions.js";
@@ -62,6 +63,13 @@ const summary = (session: SessionView) => {
     >
       <SessionProgress :participants="session.participants" />
     </div>
+    <p
+      v-if="studio.sessionMarkers.get(session.id)?.length"
+      class="flex items-start gap-2 text-sm text-muted-foreground"
+    >
+      <Flag class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      <span>{{ markerSummary(studio.sessionMarkers.get(session.id)!) }}</span>
+    </p>
     <div v-if="session.recordings.length" class="grid gap-4 lg:grid-cols-2">
       <RecordingCard
         v-for="inv in session.recordings"

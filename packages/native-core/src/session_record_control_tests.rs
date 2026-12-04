@@ -12,6 +12,7 @@ fn take(own: Uuid, phase: &str) -> RecorderTake {
         ready: vec![own],
         start_at: (phase != "preparing").then_some(1000.),
         stop_at: None,
+        markers: Vec::new(),
     }
 }
 

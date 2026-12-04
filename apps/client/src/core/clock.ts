@@ -93,6 +93,10 @@ export class SessionClock {
       ? m.localMs + (session - m.localMs - m.offsetMs) / m.drift
       : session;
   }
+  /** A local `performance.now()` instant on the coordinator clock. */
+  localToServer(local: number): number {
+    return this.toSession(local) - this.continuityOffset;
+  }
   serverToLocal(serverTime: number): number {
     return this.toLocal(serverTime + this.continuityOffset);
   }

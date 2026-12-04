@@ -21,7 +21,14 @@ import {
   Square,
   Video,
   VideoOff,
+  Flag,
 } from "@lucide/vue";
+import {
+  KINDS,
+  markerEnabled,
+  markerSummary,
+  matchMarkerKey,
+} from "../core/markers.js";
 import { Alert, AlertDescription } from "@/ui/components/alert";
 import { Button } from "@/ui/components/button";
 import {
@@ -86,15 +93,39 @@ const cornerClass = () =>
     "bottom-3 left-3",
     "right-3 bottom-3",
   ][selfCorner.value];
+// Markers while the take records: A/B always, C when enabled in settings.
+const takeRecording = computed(
+  () => studio.value.room.state?.take?.phase === "recording",
+);
+const markerButtons = computed(() =>
+  studio.value.markers.markers
+    .map((m, index) => ({
+      index,
+      label: m.name,
+      key: m.key,
+      count: studio.value.takeMarkers.filter((t) => t.kind === KINDS[index])
+        .length,
+    }))
+    .filter((b) => markerEnabled(studio.value.markers, b.index)),
+);
 // Desktop shortcuts like the native studio: M microphone, V camera, 1/2 view.
 // Typing in a field or with a modifier never triggers them.
 const shortcut = (event: KeyboardEvent) => {
-  if (event.ctrlKey || event.altKey || event.metaKey || event.repeat) return;
+  if (event.repeat) return;
   const target = event.target as HTMLElement | null;
   if (
     target?.closest("input, textarea, select, [contenteditable], [role=menu]")
   )
     return;
+  // Marker shortcuts (Paul 04.12.) may use Strg/Alt/Umschalt.
+  if (takeRecording.value && !event.metaKey) {
+    const index = matchMarkerKey(studio.value.markers, event);
+    if (index !== undefined && studio.value.mark(index)) {
+      event.preventDefault();
+      return;
+    }
+  }
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
   const key = event.key.toLowerCase();
   if (key === "m") void act(() => studio.value.mute("audio"));
   else if (key === "v") void act(() => studio.value.mute("video"));
@@ -505,6 +536,12 @@ const pill =
       />
       <span v-else class="text-muted-foreground">Bereit zur Aufnahme</span>
     </p>
+    <p
+      v-if="takeRecording && studio.takeMarkers.length"
+      class="mx-auto max-w-4xl truncate px-2 text-center text-xs text-muted-foreground"
+    >
+      Marker: {{ markerSummary(studio.takeMarkers) }}
+    </p>
     <div
       class="mx-auto flex w-full max-w-4xl items-end justify-center gap-1 pb-[max(0px,env(safe-area-inset-bottom))] transition-opacity duration-300"
       :class="{ 'pointer-events-none opacity-0': calm }"
@@ -548,6 +585,17 @@ const pill =
         <Circle v-else fill="currentColor" aria-hidden="true" />
       </ControlButton>
       <span class="w-2 shrink-0 sm:w-4" aria-hidden="true" />
+      <template v-if="takeRecording">
+        <ControlButton
+          v-for="marker in markerButtons"
+          :key="marker.index"
+          :label="marker.count ? `${marker.label} · ${marker.count}` : marker.label"
+          :description="`Marker setzen: ${marker.label}${marker.key ? ` (Taste ${marker.key})` : ''}`"
+          @click="studio.mark(marker.index)"
+        >
+          <Flag aria-hidden="true" />
+        </ControlButton>
+      </template>
       <ControlButton
         :label="studio.capture.micMuted ? 'Stumm' : 'Mikrofon'"
         :description="

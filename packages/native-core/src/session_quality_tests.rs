@@ -129,6 +129,7 @@ async fn coordinator_restart_restores_only_the_same_hosts_idle_quality() {
                 ready: vec![],
                 start_at: None,
                 stop_at: None,
+                markers: Vec::new(),
             });
         }
         socket

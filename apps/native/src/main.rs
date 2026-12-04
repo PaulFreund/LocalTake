@@ -52,6 +52,7 @@ mod audio_worker;
 pub(crate) mod device_ui;
 pub(crate) mod devices;
 mod diagnostics_ui;
+mod markers_ui;
 mod export_ui;
 mod folder_picker;
 pub(crate) mod idle_audio;
@@ -403,6 +404,7 @@ fn launch_with(
     let _ = ROOMS_DIR.set(profile.join("rooms"));
     let _ = TITLES_DIR.set(profile.join("room-titles"));
     let _ = HIDDEN_DIR.set(profile.join("room-hidden"));
+    let marker_profile = profile.clone();
     let store = Store::open(profile, base.join("locks"))?;
     #[cfg(target_os = "ios")]
     let ios_folders = ios_storage_ui::Folders::new(&ios_storage::documents_directory()?)?;
@@ -518,6 +520,7 @@ fn launch_with(
     let _own_sources = own_sources_ui::bind(&app, selection.clone());
     let lobby = lobby_preview::Lobby::bind(&app, selection.clone(), preview.clone());
     bind_room_entry(&app, commands.clone(), lobby.clone());
+    markers_ui::bind(&app, commands.clone(), marker_profile);
     // Fill the lobby's camera and microphone lists right away. Listing opens
     // no device; other platforms first need an explicit permission step.
     #[cfg(windows)]
@@ -1027,6 +1030,7 @@ pub(crate) fn bind_inline_about(app: &StudioWindow) {
 }
 
 pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
+    markers_ui::render(app, &state);
     // Before fields move out of the snapshot below (host diagnostics).
     let diagnoses: std::collections::HashMap<_, _> = state
         .participants

@@ -17,6 +17,7 @@ fn plan(
         ready: vec![],
         start_at: None,
         stop_at: None,
+        markers: Vec::new(),
     };
     let plan = clock.prepare_take(room, participant, take.clone()).unwrap();
     take.phase = "recording".into();

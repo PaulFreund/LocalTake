@@ -1520,6 +1520,7 @@ mod tests {
             ready: vec![],
             start_at: None,
             stop_at: None,
+            markers: Vec::new(),
         };
         let prepared = clock
             .prepare_take(Uuid::new_v4(), participant, take.clone())

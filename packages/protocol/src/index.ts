@@ -66,6 +66,16 @@ export type RoomTake = {
   startAt?: number;
   stopAt?: number;
   reason?: string;
+  /** Markers set during this take (Paul 04.12.); older servers omit it. */
+  markers?: TakeMarker[];
+};
+/** One take marker: kind A/B/C, optional name, seconds after the take start. */
+export type TakeMarker = {
+  id: string;
+  kind: "A" | "B" | "C";
+  name?: string;
+  seconds: number;
+  by: string;
 };
 // The host is the session master: it sets the recording quality for everyone
 // and receives all originals (archiveDestinationId is always the host).
@@ -132,6 +142,14 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("archive.status"), status: uploadStatusSchema }),
   z.object({ type: z.literal("record.prepare"), commandId: idSchema }),
   z.object({
+    type: z.literal("marker"),
+    recordingId: idSchema,
+    markerId: idSchema,
+    kind: z.enum(["A", "B", "C"]),
+    name: z.string().max(40).optional(),
+    at: z.number().finite().nonnegative(),
+  }),
+  z.object({
     type: z.literal("record.ready"),
     recordingId: idSchema,
     ready: z.boolean(),
@@ -158,6 +176,8 @@ export type ServerMessage =
       iceTransportPolicy?: IceTransportPolicy;
       serverEpoch: string;
       telemetry?: { enabled: boolean };
+      /** Optional coordinator features ("diag", "marker"). */
+      features?: string[];
       state: RoomState;
     }
   | { type: "room.state"; state: RoomState }

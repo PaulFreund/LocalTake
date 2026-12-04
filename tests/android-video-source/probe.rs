@@ -250,6 +250,7 @@ fn record(app: AndroidApp, mode: &str) -> video_source::Result<String> {
         ready: vec![],
         start_at: None,
         stop_at: None,
+        markers: Vec::new(),
     };
     let plan = clock
         .prepare_take(Uuid::new_v4(), participant, take.clone())

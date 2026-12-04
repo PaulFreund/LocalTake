@@ -50,6 +50,7 @@ fn timing(
         ready: vec![],
         start_at: None,
         stop_at: None,
+        markers: Vec::new(),
     };
     let plan = clock
         .prepare_take(uuid::Uuid::new_v4(), participant, take.clone())

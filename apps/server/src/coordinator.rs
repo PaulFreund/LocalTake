@@ -37,6 +37,61 @@ pub struct Config {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn markers_attach_to_the_running_take_once_and_reach_room_state() {
+        let app =
+            Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into())).unwrap();
+        let room_id = Uuid::new_v4().to_string();
+        let join = |name: &str, role: &str| {
+            let id = Uuid::new_v4().to_string();
+            let token = auth::sign(
+                &app.claims("session", room_id.clone(), "Test".into(), Some(id.clone()), role),
+                &app.config.secret,
+            );
+            let identity = app
+                .authenticate(&SocketHandle::test_handle(), &json!({"type": "auth", "token": token, "name": name}))
+                .unwrap();
+            (id, identity)
+        };
+        let (_, host) = join("Host", "host");
+        let (guest_id, guest) = join("Gast", "guest");
+        let msg = |v: Value| crate::protocol::client_message(v).unwrap();
+        for who in [&host, &guest] {
+            app.handle(who, json!({"type": "ready", "ready": true}), 0.0).unwrap();
+        }
+        app.handle(&host, msg(json!({"type": "record.prepare", "commandId": Uuid::new_v4().to_string()})), 0.0).unwrap();
+        let take_id = app.rooms.lock().unwrap()[&room_id].take.as_ref().unwrap().id.clone();
+        let marker = |id: &str, kind: &str, at: f64| {
+            msg(json!({"type": "marker", "recordingId": take_id, "markerId": id, "kind": kind, "name": " Schnitt ", "at": at}))
+        };
+        // Before the take records: dropped without an error reply.
+        let early = Uuid::new_v4().to_string();
+        app.handle(&guest, marker(&early, "A", 0.0), 0.0).unwrap();
+        assert!(app.rooms.lock().unwrap()[&room_id].take.as_ref().unwrap().markers.is_empty());
+        for who in [&host, &guest] {
+            app.handle(who, msg(json!({"type": "record.ready", "recordingId": take_id, "ready": true, "prepared": true})), 0.0).unwrap();
+        }
+        let start = app.rooms.lock().unwrap()[&room_id].take.as_ref().unwrap().start_at.unwrap();
+        let id = Uuid::new_v4().to_string();
+        app.handle(&guest, marker(&id, "A", start), 0.0).unwrap();
+        app.handle(&guest, marker(&id, "B", start), 0.0).unwrap(); // same id: once
+        app.handle(&guest, marker(&Uuid::new_v4().to_string(), "B", start - 5.0), 0.0).unwrap(); // before start
+        let rooms = app.rooms.lock().unwrap();
+        let state = rooms[&room_id].state();
+        let markers = state["take"]["markers"].as_array().unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0]["kind"], "A");
+        assert_eq!(markers[0]["name"], "Schnitt");
+        assert_eq!(markers[0]["seconds"], 0.0);
+        assert_eq!(markers[0]["by"], guest_id);
+        for bad in [
+            json!({"type": "marker", "recordingId": take_id, "markerId": id, "kind": "D", "at": 1.0}),
+            json!({"type": "marker", "recordingId": take_id, "markerId": id, "kind": "A", "name": "x".repeat(41), "at": 1.0}),
+            json!({"type": "marker", "recordingId": take_id, "markerId": id, "kind": "A"}),
+        ] {
+            assert!(crate::protocol::client_message(bad).is_err());
+        }
+    }
+    #[tokio::test]
     async fn diagnostics_reach_only_other_hosts() {
         let app =
             Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into())).unwrap();
@@ -603,7 +658,7 @@ impl Coordinator {
             room.members.push(member);
             room.members.len() - 1
         };
-        socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "features": ["diag"], "state": room.state()}));
+        socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "features": ["diag", "marker"], "state": room.state()}));
         self.log(
             if previous_index.is_some() {
                 "participant.reconnected"
@@ -791,6 +846,7 @@ impl Coordinator {
                     start_at: None,
                     stop_at: None,
                     reason: None,
+                    markers: Vec::new(),
                 });
                 let room_id = room.id.clone();
                 let weak = Arc::downgrade(self);
@@ -888,6 +944,45 @@ impl Coordinator {
                     stopped["stopAt"] = json!(at);
                 }
                 room.broadcast(stopped);
+                self.publish(room);
+            }
+            "marker" => {
+                // Anyone in the room may mark a running take. The press time
+                // comes from the client's room clock (no network delay), but
+                // must lie inside the take and near the coordinator's now. A
+                // late or stale press is dropped silently: an error reply
+                // would show the client a rejection banner.
+                let now = self.clock();
+                let by = identity.participant_id.clone();
+                let Some(take) = room
+                    .take
+                    .as_mut()
+                    .filter(|t| t.id == message["recordingId"])
+                else {
+                    return Ok(());
+                };
+                let Some(start) = take.start_at.filter(|_| matches!(take.phase, "recording" | "stopping")) else {
+                    return Ok(());
+                };
+                let at = message["at"].as_f64().unwrap();
+                let end = take.stop_at.unwrap_or(now + 1000.0);
+                if at < start || at > end || at < now - 10_000.0 {
+                    return Ok(());
+                }
+                let marker_id = message["markerId"].as_str().unwrap();
+                if take.markers.iter().any(|m| m.id == marker_id) {
+                    return Ok(());
+                }
+                if take.markers.len() >= crate::protocol::MAX_MARKERS {
+                    return Ok(());
+                }
+                take.markers.push(crate::protocol::Marker {
+                    id: marker_id.to_owned(),
+                    kind: message["kind"].as_str().unwrap().to_owned(),
+                    name: crate::protocol::trim(message["name"].as_str().unwrap_or("")).to_owned(),
+                    seconds: ((at - start) / 1000.0 * 1000.0).round() / 1000.0,
+                    by,
+                });
                 self.publish(room);
             }
             "record.status" => {

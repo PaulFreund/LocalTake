@@ -199,6 +199,9 @@ pub struct OriginalEntry {
     pub issue: Option<String>,
     #[serde(default)]
     pub completion: CompletionMetadata,
+    /// Take markers stored in this recording's events (take_markers).
+    #[serde(default)]
+    pub markers: Vec<crate::recorder::TakeMarker>,
 }
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -420,6 +423,7 @@ impl Archive {
                     }),
                     recording: recording.ok(),
                     completion,
+                    markers: crate::take_markers::read(&path),
                 });
             }
         }

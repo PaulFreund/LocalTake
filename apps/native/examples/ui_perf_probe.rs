@@ -261,7 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // View proofs: layouts, a portrait phone width and the entry before a room.
     let shot = |name: &str| save(window, &output.join(format!("{label}-{name}.png")));
     // Display rows only: two sessions with their participants for the cards.
-    let session = |key: &str, label: &str| frontend::SessionRow { recording_key: key.into(), label: label.into() };
+    let session = |key: &str, label: &str| frontend::SessionRow { recording_key: key.into(), label: label.into(), markers: Default::default() };
     let original = |key: &str, who: &str, label: &str| frontend::OriginalRow {
         recording_key: key.into(),
         participant_key: who.into(),

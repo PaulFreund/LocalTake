@@ -525,6 +525,7 @@ async fn receive_enabled(
                                 // Receipt admission is separate from the catalog's
                                 // bounded stop-report read on explicit refresh.
                                 completion: crate::originals::CompletionMetadata::Unchecked,
+                                markers: Vec::new(),
                             }),
                         );
                     }
@@ -603,6 +604,7 @@ mod tests {
                 ready: vec![],
                 start_at: None,
                 stop_at: None,
+                markers: Vec::new(),
             });
             assert!(!room.archive_host(own));
         }
@@ -616,6 +618,7 @@ mod tests {
                 ready: vec![],
                 start_at: None,
                 stop_at: None,
+                markers: Vec::new(),
             });
             assert!(room.archive_source(own, source));
         }
@@ -678,6 +681,7 @@ mod tests {
                 ready: vec![],
                 start_at: None,
                 stop_at: None,
+                markers: Vec::new(),
             });
             assert!(!room.archive_target(own, host));
         }

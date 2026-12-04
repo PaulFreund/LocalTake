@@ -232,6 +232,7 @@ fn failed_local_recorder_keeps_the_shared_host_stop_enabled_with_the_current_tak
                 ready: vec![own],
                 start_at: Some(1000.),
                 stop_at: None,
+                markers: Vec::new(),
             }),
             ..Snapshot::default()
         };
