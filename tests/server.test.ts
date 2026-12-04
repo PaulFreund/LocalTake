@@ -322,6 +322,53 @@ describe("coordinator over real WebSockets", () => {
       recordingId: prepare.take.id,
     });
   });
+  it("lets anyone mark a recording take and shares the markers in the room state", async () => {
+    const f = await fixture();
+    const host = await f.connect(f.host, "Host");
+    const guest = await f.connect(await f.join(), "Guest");
+    expect(host.welcome).toMatchObject({ features: ["diag", "marker"] });
+    host.send({ type: "ready", ready: true, archiveReady: true });
+    guest.send({ type: "ready", ready: true });
+    await host.wait(
+      (m) => m.type === "room.state" && m.state.peers.every((p) => p.ready),
+    );
+    host.send({ type: "record.prepare", commandId: randomUUID() });
+    const prepare = await host.wait((m) => m.type === "record.prepare");
+    if (prepare.type !== "record.prepare") throw new Error("Expected prepare");
+    for (const who of [host, guest])
+      who.send({
+        type: "record.ready",
+        recordingId: prepare.take.id,
+        ready: true,
+        prepared: true,
+      });
+    const start = await host.wait((m) => m.type === "record.start");
+    if (start.type !== "record.start") throw new Error("Expected start");
+    const startAt = start.take.startAt!;
+    const markerId = randomUUID();
+    const marker = {
+      type: "marker",
+      recordingId: prepare.take.id,
+      markerId,
+      kind: "B",
+      name: "Interessant",
+      at: startAt,
+    };
+    guest.send(marker);
+    guest.send(marker); // duplicate press: stored once
+    const state = await host.wait(
+      (m) => m.type === "room.state" && !!m.state.take?.markers?.length,
+    );
+    if (state.type !== "room.state") throw new Error("Expected state");
+    expect(state.state.take?.markers).toEqual([
+      expect.objectContaining({
+        id: markerId,
+        kind: "B",
+        name: "Interessant",
+        seconds: 0,
+      }),
+    ]);
+  });
   it("makes the host the receiver, lets only the host set the quality and reports a participant's blocking reason", async () => {
     const f = await fixture();
     const host = await f.connect(f.host, "Host");
