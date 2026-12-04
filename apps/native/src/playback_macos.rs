@@ -15,8 +15,8 @@ use std::{
 #[path = "playback_macos/native.rs"]
 mod native;
 #[cfg(target_os = "macos")]
-pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
-    native::open(signal)
+pub(super) fn open(signal: Arc<Signal>, chosen: Option<String>) -> Result<Box<dyn Output>> {
+    native::open(signal, chosen)
 }
 #[cfg(target_os = "ios")]
 #[path = "playback_macos/ios.rs"]

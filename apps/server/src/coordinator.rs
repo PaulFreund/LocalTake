@@ -36,6 +36,59 @@ pub struct Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn diagnostics_reach_only_other_hosts() {
+        let app =
+            Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into())).unwrap();
+        let room_id = Uuid::new_v4().to_string();
+        let join = |name: &str, role: &str| {
+            let id = Uuid::new_v4().to_string();
+            let token = auth::sign(
+                &app.claims("session", room_id.clone(), "Test".into(), Some(id.clone()), role),
+                &app.config.secret,
+            );
+            let (handle, receiver) = SocketHandle::test_pair();
+            let identity = app
+                .authenticate(&handle, &json!({"type": "auth", "token": token, "name": name}))
+                .unwrap();
+            (id, identity, receiver)
+        };
+        let (_, host, mut host_rx) = join("Host", "host");
+        let (guest_id, guest, mut guest_rx) = join("Gast", "guest");
+        let (_, _other, mut other_rx) = join("Andere", "guest");
+        SocketHandle::test_texts(&mut host_rx);
+        SocketHandle::test_texts(&mut guest_rx);
+        SocketHandle::test_texts(&mut other_rx);
+        let message = crate::protocol::client_message(json!({"type": "diag", "diag": {
+            "mic": "USB-Mikrofon", "version": "v0.1.0", "rttMs": 23.5, "sendKbps": 1800,
+            "secret": "dropped",
+            "peers": [{"id": Uuid::new_v4().to_string(), "videoKbps": 900, "videoLoss": 1.5}]
+        }}))
+        .unwrap();
+        app.handle(&guest, message, 0.0).unwrap();
+        let host_texts = SocketHandle::test_texts(&mut host_rx);
+        assert_eq!(host_texts.len(), 1);
+        let relayed: Value = serde_json::from_str(&host_texts[0]).unwrap();
+        assert_eq!(relayed["type"], "peer.diag");
+        assert_eq!(relayed["from"], guest_id);
+        assert_eq!(relayed["diag"]["mic"], "USB-Mikrofon");
+        assert!(relayed["diag"].get("secret").is_none());
+        assert!(SocketHandle::test_texts(&mut guest_rx).is_empty());
+        assert!(SocketHandle::test_texts(&mut other_rx).is_empty());
+        // The host's own report goes to no one.
+        let own = crate::protocol::client_message(json!({"type": "diag", "diag": {}})).unwrap();
+        app.handle(&host, own, 0.0).unwrap();
+        assert!(SocketHandle::test_texts(&mut guest_rx).is_empty());
+        assert!(SocketHandle::test_texts(&mut host_rx).is_empty());
+        for bad in [
+            json!({"type": "diag", "diag": {"mic": "x".repeat(121)}}),
+            json!({"type": "diag", "diag": {"rttMs": -1}}),
+            json!({"type": "diag", "diag": {"peers": [{"id": "nope"}]}}),
+            json!({"type": "diag"}),
+        ] {
+            assert!(crate::protocol::client_message(bad).is_err());
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn preparation_times_out_and_cancellation_stops_its_timer() {
         let app =
@@ -548,7 +601,7 @@ impl Coordinator {
             room.members.push(member);
             room.members.len() - 1
         };
-        socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "state": room.state()}));
+        socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "features": ["diag"], "state": room.state()}));
         self.log(
             if previous_index.is_some() {
                 "participant.reconnected"
@@ -649,6 +702,19 @@ impl Coordinator {
             "archive.status" => {
                 room.members[index].peer.upload = Some(message["status"].clone());
                 self.publish(room);
+            }
+            "diag" => {
+                // Hosts only: device names stay out of other guests' view.
+                let forwarded = socket::encode(
+                    &json!({"type": "peer.diag", "from": identity.participant_id, "diag": message["diag"]}),
+                );
+                for member in &room.members {
+                    if member.peer.role == "host" && member.peer.id != identity.participant_id {
+                        if let Some(target) = &member.socket {
+                            target.send(forwarded.clone());
+                        }
+                    }
+                }
             }
             "chat" => {
                 room.broadcast(json!({"type": "chat", "from": identity.participant_id, "name": room.members[index].peer.name, "text": message["text"], "id": Uuid::new_v4().to_string()}));

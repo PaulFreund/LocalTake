@@ -51,6 +51,7 @@ mod audio_source;
 mod audio_worker;
 pub(crate) mod device_ui;
 pub(crate) mod devices;
+mod diagnostics_ui;
 mod export_ui;
 mod folder_picker;
 pub(crate) mod idle_audio;
@@ -410,6 +411,20 @@ fn launch_with(
     let store = Arc::new(store);
     let app = StudioWindow::new()?;
     app.set_server_text(SERVER.into());
+    localtake_native_core::diagnostics::set_app(
+        &format!("v{} {}", env!("CARGO_PKG_VERSION"), env!("LOCALTAKE_COMMIT")),
+        if cfg!(windows) {
+            "Windows"
+        } else if cfg!(target_os = "macos") {
+            "macOS"
+        } else if cfg!(target_os = "android") {
+            "Android"
+        } else if cfg!(target_os = "ios") {
+            "iOS"
+        } else {
+            "Linux"
+        },
+    );
     app.set_app_version(
         format!(
             "v{} · {}",
@@ -1012,6 +1027,12 @@ pub(crate) fn bind_inline_about(app: &StudioWindow) {
 }
 
 pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
+    // Before fields move out of the snapshot below (host diagnostics).
+    let diagnoses: std::collections::HashMap<_, _> = state
+        .participants
+        .iter()
+        .map(|p| (p.id, diagnostics_ui::describe(&state, p.id)))
+        .collect();
     if app.get_application_closing() {
         return;
     }
@@ -1406,6 +1427,7 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
                 .links
                 .iter()
                 .any(|link| link.peer_id == p.id && link.archive_done),
+            diagnosis: diagnoses.get(&p.id).cloned().unwrap_or_default().into(),
         })
         .collect();
     app.set_transfer_count(people.iter().filter(|r| !r.transfer.is_empty()).count() as i32);

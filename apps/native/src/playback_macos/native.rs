@@ -3,6 +3,7 @@ use crate::audio_source::MacQueuePermit;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use ffi::os::*;
+use objc2_core_foundation::{CFRetained, CFString};
 use std::{mem::size_of, sync::OnceLock};
 static OCCUPIED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 struct Native {
@@ -11,6 +12,9 @@ struct Native {
     buffers: [*mut ffi::QueueBuffer; BUFFERS],
     callback: Arc<Callback>,
     dispatch: DispatchRetained<DispatchQueue>,
+    /// Chosen output device UID, retained for the queue's lifetime; None
+    /// plays on the system output (Paul, 04.12.).
+    device: Option<CFRetained<CFString>>,
     _block: RcBlock<OutputBlock>,
     _permit: MacQueuePermit,
 }
@@ -18,7 +22,7 @@ fn status(code: i32, message: &'static str) -> Result<()> {
     if code == 0 { Ok(()) } else { Err(message) }
 }
 impl Native {
-    fn new(callback: Arc<Callback>, permit: MacQueuePermit) -> Self {
+    fn new(callback: Arc<Callback>, permit: MacQueuePermit, device: Option<String>) -> Self {
         let dispatch = DispatchQueue::new("dev.localtake.audio.output", None);
         let state = callback.clone();
         let block = RcBlock::new(
@@ -46,6 +50,7 @@ impl Native {
             buffers: [ptr::null_mut(); BUFFERS],
             callback,
             dispatch,
+            device: device.map(|uid| CFString::from_str(&uid)),
             _block: block,
             _permit: permit,
         }
@@ -61,6 +66,22 @@ impl Registration for Native {
             return Err("Mac-Audioausgabe fehlt.");
         }
         self.callback.token.bind(self.queue).map_err(|_| ROUTE)?;
+        // Bind the chosen device before the change listeners: only a later,
+        // external route change is reported as one.
+        if let Some(uid) = &self.device {
+            let uid = CFRetained::as_ptr(uid).as_ptr();
+            status(
+                unsafe {
+                    AudioQueueSetProperty(
+                        self.queue,
+                        ffi::CURRENT_DEVICE,
+                        ptr::from_ref(&uid).cast(),
+                        size_of::<*const CFString>() as u32,
+                    )
+                },
+                "Gewählter Mac-Audioausgang nicht verfügbar. Geräteliste neu laden oder Systemausgang wählen.",
+            )?;
+        }
         for property in [ffi::CURRENT_DEVICE, ffi::STREAM_DESCRIPTION] {
             status(
                 unsafe {
@@ -141,7 +162,7 @@ impl Registration for Native {
         Ok(())
     }
 }
-pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
+pub(super) fn open(signal: Arc<Signal>, chosen: Option<String>) -> Result<Box<dyn Output>> {
     if !signal.active() {
         return Err(CANCELLED);
     }
@@ -151,6 +172,6 @@ pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
         .reserve()
         .map_err(|_| "Mac-Ausgangsbeobachtung nicht verfügbar.")?;
     Ok(Box::new(Render::build(signal, token, move |callback| {
-        Ok(Native::new(callback, permit))
+        Ok(Native::new(callback, permit, chosen))
     })?))
 }

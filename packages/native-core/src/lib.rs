@@ -5,6 +5,7 @@ mod archive_send_session;
 #[cfg(all(feature = "rtc", feature = "originals"))]
 mod archive_session;
 mod clock;
+pub mod diagnostics;
 mod endpoint;
 #[cfg(all(feature = "rtc", feature = "originals"))]
 mod export_session;
@@ -139,6 +140,8 @@ pub enum Error {
     IdentityInUse,
     IdentityConflict,
     MissingRoom,
+    NotHost,
+    NoActiveTake,
 }
 
 impl std::fmt::Display for Error {
@@ -156,6 +159,8 @@ impl std::fmt::Display for Error {
             Self::IdentityInUse => "Diese Raumidentität ist bereits in einem nativen Client auf diesem Rechner geöffnet.",
             Self::IdentityConflict => "Für diesen Raum ist bereits ein anderer Zugang gespeichert. Er wird nicht ersetzt; gespeicherten Raum öffnen.",
             Self::MissingRoom => "Gespeicherter Raum nicht gefunden. Vorhandene Raumzugänge bleiben erhalten.",
+            Self::NotHost => "Nur der Gastgeber dieses Raums kann Aufnahmen starten oder beenden.",
+            Self::NoActiveTake => "Keine laufende Aufnahme zum Beenden: Der Take wurde bereits beendet oder abgebrochen.",
         })
     }
 }

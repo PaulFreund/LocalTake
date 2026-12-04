@@ -104,6 +104,50 @@ fn media(value: &mut Value) -> Result<(), InvalidMessage> {
     Ok(())
 }
 
+/// Live diagnostics a participant reports about itself (Paul, 04.12.): chosen
+/// devices, app version, coordinator round trip, own send rate and what it
+/// receives from each peer. Relayed to hosts only, never stored or broadcast.
+fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
+    object(
+        value,
+        &[
+            "mic", "camera", "output", "version", "platform", "rttMs", "sendKbps", "peers",
+        ],
+    )?;
+    let obj = value.as_object_mut().ok_or(InvalidMessage)?;
+    for key in ["mic", "camera", "output"] {
+        optional(obj, key, |v| string(v, 120))?;
+    }
+    optional(obj, "version", |v| string(v, 40))?;
+    optional(obj, "platform", |v| string(v, 20))?;
+    optional(obj, "rttMs", |v| number(v, false, 600_000.0))?;
+    optional(obj, "sendKbps", |v| number(v, true, 1_000_000.0))?;
+    if let Some(peers) = obj.get_mut("peers") {
+        let peers = peers.as_array_mut().ok_or(InvalidMessage)?;
+        if peers.len() > 16 {
+            return Err(InvalidMessage);
+        }
+        for peer in peers {
+            object(
+                peer,
+                &[
+                    "id", "videoKbps", "videoFps", "videoLoss", "audioKbps", "audioLoss",
+                    "width", "height", "delayMs",
+                ],
+            )?;
+            let p = peer.as_object().ok_or(InvalidMessage)?;
+            required(p, "id", id)?;
+            for key in ["videoKbps", "audioKbps", "width", "height", "delayMs"] {
+                optional(p, key, |v| number(v, true, 1_000_000.0))?;
+            }
+            for key in ["videoFps", "videoLoss", "audioLoss"] {
+                optional(p, key, |v| number(v, false, 1000.0))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn recording(value: &mut Value) -> Result<(), InvalidMessage> {
     object(value, &["recordingId", "state", "sources"])?;
     let obj = value.as_object_mut().ok_or(InvalidMessage)?;
@@ -178,6 +222,7 @@ pub fn client_message(mut value: Value) -> Result<Value, InvalidMessage> {
         "record.stop" => &["type", "commandId", "recordingId"],
         "record.status" => &["type", "status"],
         "chat" => &["type", "text"],
+        "diag" => &["type", "diag"],
         _ => return Err(InvalidMessage),
     };
     object(&mut value, fields)?;
@@ -213,6 +258,7 @@ pub fn client_message(mut value: Value) -> Result<Value, InvalidMessage> {
             }
         }
         "media" => media(obj.get_mut("media").ok_or(InvalidMessage)?)?,
+        "diag" => diag(obj.get_mut("diag").ok_or(InvalidMessage)?)?,
         "ready" | "record.ready" => {
             required(obj, "ready", boolean)?;
             optional(obj, "reason", |v| {

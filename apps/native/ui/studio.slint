@@ -16,7 +16,7 @@ export struct RemoteVideoRow { peer-key: string, label: string, note: string, ha
 export struct OwnSourceRow { title: string, kind: int, live: bool, has-frame: bool, image: image, note: string }
 // progress: 0..1 of the current recording's bytes, -1 without a byte count;
 // done: the receiver confirmed it (Paul 01.12.: visible bar and check mark).
-export struct ParticipantRow { name: string, detail: string, connected: bool, own: bool, initial: string, role: string, state: string, transfer: string, progress: float, done: bool }
+export struct ParticipantRow { name: string, detail: string, connected: bool, own: bool, initial: string, role: string, state: string, transfer: string, progress: float, done: bool, diagnosis: string }
 
 // Nested device sections must reserve the wrapped height even when the
 // inventory and source rows are absent, before the following section.
@@ -1913,6 +1913,8 @@ export component StudioWindow inherits Window {
                                     horizontal-stretch: 1;
                                     Text { text: person.name + (person.own ? " · Du" : ""); color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
                                     Hint { text: person.role + " · " + person.state + (person.transfer != "" ? " · " + person.transfer : ""); }
+                                    // Host diagnostics (Paul, 04.12.): devices, ping, rates and loss.
+                                    if root.is-host && person.diagnosis != "": Hint { text: person.diagnosis; font-size: 11px; }
                                 }
                             }
                             Rectangle { vertical-stretch: 1; }

@@ -862,6 +862,18 @@ impl Choices {
         }
         rows
     }
+    /// Friendly names of the live microphone and camera, for the host's
+    /// diagnostics view only (never in recordings or room status).
+    pub(crate) fn live_labels(&self) -> (Option<String>, Option<String>) {
+        let label = |kind| {
+            let id = self.live_id(kind)?;
+            self.entries
+                .iter()
+                .find(|e| e.kind == kind && e.id == id)
+                .map(|e| e.label.clone())
+        };
+        (label(Kind::Input), label(Kind::Camera))
+    }
     fn live_id(&self, kind: Kind) -> Option<&str> {
         let chosen = match kind {
             Kind::Camera => &self.live_camera,

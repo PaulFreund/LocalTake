@@ -201,6 +201,8 @@ struct Commands {
 struct Mailbox {
     commands: Mutex<Commands>,
     wake: Condvar,
+    /// Set by a capture callback that delivered input (see `Arrivals`).
+    arrived: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
     stop_event: windows::Event,
 }
@@ -209,9 +211,22 @@ impl Mailbox {
         Ok(Self {
             commands: Mutex::new(Commands::default()),
             wake: Condvar::new(),
+            arrived: std::sync::atomic::AtomicBool::new(false),
             #[cfg(windows)]
             stop_event: windows::Event::new(true)?,
         })
+    }
+}
+/// Lock-free input notification for capture callbacks: sets a flag and wakes
+/// the source thread without taking the commands mutex.
+#[derive(Clone)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+pub(crate) struct Arrivals(Arc<Mailbox>);
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+impl Arrivals {
+    pub(crate) fn notify(&self) {
+        self.0.arrived.store(true, std::sync::atomic::Ordering::Release);
+        self.0.wake.notify_all();
     }
 }
 #[derive(Clone)]
@@ -272,6 +287,32 @@ impl Control {
         }
         self.updates.send_replace(State::Running);
         Ok(true)
+    }
+    /// A handle a capture callback uses to end `wait_for_input` early.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn arrivals(&self) -> Arrivals {
+        Arrivals(self.mailbox.clone())
+    }
+    /// Like `wait_until`, but also returns as soon as a callback reports input
+    /// (the Mac drain polled every 10 ms; audio first, Paul 04.12.). A report
+    /// racing the wait still ends at the deadline.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn wait_for_input(&self, deadline: Instant) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut commands = self.mailbox.commands.lock().unwrap();
+        while !commands.stopped {
+            let now = Instant::now();
+            if now >= deadline || self.mailbox.arrived.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            commands = self
+                .mailbox
+                .wake
+                .wait_timeout(commands, deadline - now)
+                .unwrap()
+                .0;
+        }
+        false
     }
     pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
         let mut commands = self.mailbox.commands.lock().unwrap();

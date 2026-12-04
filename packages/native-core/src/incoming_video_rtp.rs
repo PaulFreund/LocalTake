@@ -72,6 +72,15 @@ async fn receive_role(
                     });
                     return;
                 }
+                if !screen {
+                    crate::diagnostics::packet(
+                        peer,
+                        crate::diagnostics::Kind::Video,
+                        packet.header.sequence_number,
+                        packet.payload.len(),
+                        packet.header.marker,
+                    );
+                }
                 let active = source.active();
                 if revision != active {
                     assembler = Assembler::new();

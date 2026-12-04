@@ -426,3 +426,21 @@ async fn output_choice_stays_volatile_and_locked_for_the_entire_room_binding() {
     );
     assert!(Controls::default().output_choice().requested().is_none());
 }
+#[test]
+fn desktop_output_choice_validates_ids_and_names_the_chosen_output() {
+    let controls = Controls::default();
+    assert_eq!(controls.desktop_output(), None);
+    assert!(controls.desktop_output_hint().starts_with("Ausgang: "));
+    for bad in ["", "a\nb", &"x".repeat(1025)] {
+        assert!(controls.select_desktop_output(Some((bad, "Kopfhörer"))).is_err());
+    }
+    controls
+        .select_desktop_output(Some(("{0.0.0.00000000}.{abc}", "Kopf\nhörer")))
+        .unwrap();
+    assert_eq!(controls.desktop_output().as_deref(), Some("{0.0.0.00000000}.{abc}"));
+    assert_eq!(controls.desktop_output_hint(), "Ausgang: Kopf hörer.");
+    controls.select_desktop_output(None).unwrap();
+    assert_eq!(controls.desktop_output(), None);
+    controls.shutdown();
+    assert!(controls.select_desktop_output(None).is_err());
+}

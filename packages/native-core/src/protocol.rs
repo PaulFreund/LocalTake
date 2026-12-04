@@ -185,6 +185,16 @@ pub(crate) enum ServerMessage {
         ice_servers: Vec<serde_json::Value>,
         #[serde(default)]
         ice_transport_policy: String,
+        /// Optional coordinator features; "diag" accepts diagnostics reports.
+        #[serde(default)]
+        features: Vec<String>,
+    },
+    /// Another participant's diagnostics, relayed to hosts. Parsed leniently
+    /// by the session: a malformed report never ends the connection.
+    #[serde(rename = "peer.diag")]
+    PeerDiag {
+        from: Uuid,
+        diag: serde_json::Value,
     },
     #[serde(rename = "room.state")]
     State { state: RoomState },

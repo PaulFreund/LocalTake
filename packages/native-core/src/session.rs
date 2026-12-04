@@ -37,6 +37,8 @@ pub const MEDIA_UNAVAILABLE: &str =
 /// Clock probes 150 ms apart after the first five while still unsynchronized
 /// (at most ~5 s; the coordinator admits 300 messages per 10 s).
 const PROBE_EXTRA: u8 = 35;
+/// Diagnostics sample and report period (host view, Paul 04.12.).
+const DIAG_INTERVAL: Duration = Duration::from_secs(2);
 
 pub enum Command {
     Create {
@@ -144,6 +146,10 @@ pub struct Snapshot {
     pub room_take: Option<crate::RecorderTake>,
     pub chat: VecDeque<ChatLine>,
     pub links: Vec<LinkState>,
+    /// This participant's own live report (sampled every 2 s in a room).
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    /// Reports of the other participants; hosts receive them only.
+    pub peer_diagnostics: Vec<crate::diagnostics::PeerDiagnostics>,
     #[cfg(feature = "rtc")]
     pub live_camera: crate::live::CameraState,
     #[cfg(feature = "rtc")]
@@ -1137,12 +1143,12 @@ fn record_control(
         .iter()
         .any(|p| Some(p.id) == snapshot.participant_id && p.role == "host")
     {
-        return Err(Error::Rejected);
+        return Err(Error::NotHost);
     }
     if let Control::RecordStop { recording_id, .. } = &command
         && snapshot.stop_recording_id() != Some(*recording_id)
     {
-        return Err(Error::Rejected);
+        return Err(Error::NoActiveTake);
     }
     drop(snapshot);
     send_control(running, state, command)
@@ -1653,6 +1659,9 @@ async fn connection(
     let advertised_archive = false;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut diag_tick = tokio::time::interval(DIAG_INTERVAL);
+    diag_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut diag_supported = false;
     loop {
         tokio::select! {
             _ = stopped(stop) => {
@@ -1763,7 +1772,7 @@ async fn connection(
                 let message: ServerMessage = serde_json::from_str(&data).map_err(|_| Error::Protocol)?;
                 last_reply = Instant::now();
                 match message {
-                    ServerMessage::Welcome { participant_id, server_epoch, state: room_state, ice_servers, ice_transport_policy } => {
+                    ServerMessage::Welcome { participant_id, server_epoch, state: room_state, ice_servers, ice_transport_policy, features } => {
                         if welcomed || participant_id != room.credentials.participant_id || server_epoch.len() > 100 { return Err(Error::Protocol.into()); }
                         room_state.validate(&room.credentials)?;
                         // A replacement coordinator restores access from the signed
@@ -1792,6 +1801,7 @@ async fn connection(
                         #[cfg(not(feature = "rtc"))]
                         let _ = (ice_servers, ice_transport_policy);
                         welcomed = true;
+                        diag_supported = features.iter().any(|f| f == "diag");
                         burst_left = 5;
                         burst_extra = PROBE_EXTRA;
                         next_probe = Some(Instant::now());
@@ -1842,6 +1852,19 @@ async fn connection(
                         flush_recorder(&mut socket,clock,state,advertised_archive,&mut advertised_ready,
                             #[cfg(all(feature = "rtc", feature = "originals"))] recorder).await?;
                         state.send_modify(|s| { s.room_name = room_state.name.unwrap_or_default(); s.participants = room_state.peers; s.quality = room_state.quality; s.room_take = room_state.take; });
+                    }
+                    ServerMessage::PeerDiag { from, diag } if welcomed => {
+                        // Hosts only; a malformed or foreign report is ignored.
+                        if let Ok(diagnostics) = serde_json::from_value::<crate::diagnostics::Diagnostics>(diag) {
+                            state.send_modify(|s| {
+                                if !s.participants.iter().any(|p| p.id == from) { return; }
+                                let row = crate::diagnostics::PeerDiagnostics { id: from, diagnostics, received: Some(std::time::Instant::now()) };
+                                match s.peer_diagnostics.iter_mut().find(|d| d.id == from) {
+                                    Some(existing) => *existing = row,
+                                    None => s.peer_diagnostics.push(row),
+                                }
+                            });
+                        }
                     }
                     ServerMessage::Chat { id, from, name, text: message } if welcomed => {
                         text(&name, 60, false)?; text(&message, 2000, false)?;
@@ -1895,6 +1918,25 @@ async fn connection(
                     }
                     ServerMessage::Other => {},
                     _ => return Err(Error::Protocol.into()),
+                }
+            }
+            _ = diag_tick.tick() => {
+                if welcomed {
+                    #[cfg(feature = "rtc")]
+                    let send_kbps = camera.state().active.then(|| camera.link_target_bps()).flatten().map(|bps| bps / 1000);
+                    #[cfg(not(feature = "rtc"))]
+                    let send_kbps = None;
+                    let rtt = state.borrow().clock.rtt_ms;
+                    let report = crate::diagnostics::sample(rtt, send_kbps);
+                    let stale = DIAG_INTERVAL * 5;
+                    state.send_modify(|s| {
+                        s.diagnostics = report.clone();
+                        let present: Vec<Uuid> = s.participants.iter().filter(|p| p.connected).map(|p| p.id).collect();
+                        s.peer_diagnostics.retain(|d| present.contains(&d.id) && d.received.is_some_and(|at| at.elapsed() < stale));
+                    });
+                    if diag_supported {
+                        send(&mut socket, json!({"type": "diag", "diag": report})).await?;
+                    }
                 }
             }
             _ = heartbeat.tick() => {

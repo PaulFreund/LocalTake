@@ -71,13 +71,23 @@ fn native<T>(v: ::windows::core::Result<T>) -> Result<T> {
         |_| "Windows-Audioausgabe fehlgeschlagen. Standardausgabe und Geräteverbindung prüfen.",
     )
 }
-pub(super) fn open(signal: Arc<Signal>) -> Result<Box<dyn Output>> {
+pub(super) fn open(signal: Arc<Signal>, chosen: Option<String>) -> Result<Box<dyn Output>> {
     native(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok())?;
     let apartment = Apartment(PhantomData);
     let event = Event::new(false)?;
     let enumerator: IMMDeviceEnumerator =
         native(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) })?;
-    let device = native(unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })?;
+    // A chosen endpoint never falls back to the default: a missing device
+    // reports an error instead of playing somewhere else.
+    let device = match chosen {
+        Some(id) => {
+            let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
+            unsafe { enumerator.GetDevice(::windows::core::PCWSTR(wide.as_ptr())) }.map_err(|_| {
+                "Gewählter Audioausgang nicht verfügbar. Geräteliste neu laden oder Standardausgabe wählen."
+            })?
+        }
+        None => native(unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })?,
+    };
     let client: IAudioClient = native(unsafe { device.Activate(CLSCTX_INPROC_SERVER, None) })?;
     let format = WAVEFORMATEX {
         wFormatTag: 3,

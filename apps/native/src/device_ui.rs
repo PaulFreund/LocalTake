@@ -49,9 +49,9 @@ pub(crate) struct DeviceUi {
     closing: Cell<bool>,
     cameras: RefCell<Vec<(String, String)>>,
     microphones: RefCell<Vec<(String, String)>>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     outputs: RefCell<Vec<(String, String)>>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     playback: super::playback::Controls,
     selection: Selection,
 }
@@ -94,7 +94,7 @@ impl DeviceUi {
                     .collect(),
             };
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", windows, target_os = "macos"))]
         {
             *self.outputs.borrow_mut() = list
                 .devices
@@ -102,9 +102,7 @@ impl DeviceUi {
                 .filter(|d| d.kind == devices::Kind::Output)
                 .map(|d| (d.id.clone(), d.label.clone()))
                 .collect();
-            let mut labels = vec![slint::SharedString::from(
-                "Android-Systemausgabe beim Einschalten",
-            )];
+            let mut labels = vec![slint::SharedString::from(system_output_label())];
             labels.extend(
                 self.outputs
                     .borrow()
@@ -425,6 +423,13 @@ pub(crate) fn render_selection(app: &StudioWindow, selection: &Selection) {
     }
     app.set_original_audio_muted(choices.original_muted(devices::Kind::Input));
     app.set_original_video_muted(choices.original_muted(devices::Kind::Camera));
+    {
+        let (mic, camera) = choices.live_labels();
+        localtake_native_core::diagnostics::set_inputs(
+            mic.as_deref().filter(|_| choices.audio_requested()),
+            camera.as_deref().filter(|_| choices.live_requested()),
+        );
+    }
     let camera_rows = choices.camera_rows();
     if app
         .get_source_is_camera()
@@ -494,7 +499,7 @@ pub(crate) fn bind_with_playback(
     selection: Selection,
     playback: super::playback::Controls,
 ) -> Rc<DeviceUi> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", windows, target_os = "macos")))]
     let _ = playback;
     let state = Rc::new(DeviceUi {
         #[cfg(any(target_os = "android", test))]
@@ -506,9 +511,9 @@ pub(crate) fn bind_with_playback(
         closing: Cell::new(false),
         cameras: RefCell::new(Vec::new()),
         microphones: RefCell::new(Vec::new()),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", windows, target_os = "macos"))]
         outputs: RefCell::new(Vec::new()),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", windows, target_os = "macos"))]
         playback,
         selection,
     });
@@ -517,8 +522,8 @@ pub(crate) fn bind_with_playback(
     app.set_microphone_selection_supported(devices::source_selection_supported(
         devices::Kind::Input,
     ));
-    app.set_output_choice_supported(cfg!(target_os = "android"));
-    #[cfg(target_os = "android")]
+    app.set_output_choice_supported(cfg!(any(target_os = "android", windows, target_os = "macos")));
+    #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     {
         let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
         app.on_choose_output(move |index| {
@@ -540,7 +545,15 @@ pub(crate) fn bind_with_playback(
             let Some((id, label)) = chosen else {
                 return;
             };
+            #[cfg(target_os = "android")]
             let result = state.playback.select_output(id.as_deref(), &label);
+            #[cfg(any(windows, target_os = "macos"))]
+            let result = state
+                .playback
+                .select_desktop_output(id.as_deref().map(|id| (id, label.as_str())));
+            if result.is_ok() {
+                localtake_native_core::diagnostics::set_output(id.is_some().then_some(label.as_str()));
+            }
             app.set_source_error(result.err().unwrap_or_default().into());
             super::playback_ui::render(&app, &state.playback);
         });
@@ -568,6 +581,11 @@ pub(crate) fn bind_with_playback(
         }
         #[cfg(target_os = "macos")]
         app.invoke_refresh_microphone_permission();
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(message) = state.playback.select_desktop_output(None) {
+            app.set_source_error(message.into());
+            return;
+        }
         #[cfg(target_os = "android")]
         if let Err(message) = state.playback.select_output(None, "") {
             app.set_source_error(message.into());
@@ -590,11 +608,11 @@ pub(crate) fn bind_with_playback(
                 state.retire_android_cameras();
                 #[cfg(any(target_os = "macos", test))]
                 state.retire_mac_catalog();
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", windows, target_os = "macos"))]
                 {
                     state.outputs.borrow_mut().clear();
                     app.set_output_labels(ModelRc::new(VecModel::from(vec![
-                        slint::SharedString::from("Android-Systemausgabe beim Einschalten"),
+                        slint::SharedString::from(system_output_label()),
                     ])));
                     super::playback_ui::render(&app, &state.playback);
                 }
@@ -833,4 +851,14 @@ pub(crate) fn bind_with_playback(
     });
     state.selected(app);
     state
+}
+#[cfg(any(target_os = "android", windows, target_os = "macos"))]
+fn system_output_label() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android-Systemausgabe beim Einschalten"
+    } else if cfg!(target_os = "macos") {
+        "Mac-Systemausgang"
+    } else {
+        "Windows-Standardausgabe"
+    }
 }

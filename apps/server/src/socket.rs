@@ -21,7 +21,7 @@ pub const SEND_BYTES: usize = 256_000;
 pub const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 const SEND_MESSAGES: usize = 64;
 
-struct Outbound {
+pub(crate) struct Outbound {
     message: Message,
     bytes: usize,
     budget: Arc<AtomicUsize>,
@@ -48,6 +48,30 @@ impl SocketHandle {
             close,
             budget: Arc::new(AtomicUsize::new(0)),
         }
+    }
+    /// A handle whose sent messages the test reads back as text.
+    #[cfg(test)]
+    pub(crate) fn test_pair() -> (Self, mpsc::Receiver<Outbound>) {
+        let (queue, receiver) = mpsc::channel(SEND_MESSAGES);
+        let (close, _) = watch::channel(None);
+        (
+            Self {
+                queue,
+                close,
+                budget: Arc::new(AtomicUsize::new(0)),
+            },
+            receiver,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn test_texts(receiver: &mut mpsc::Receiver<Outbound>) -> Vec<String> {
+        let mut texts = Vec::new();
+        while let Ok(row) = receiver.try_recv() {
+            if let Message::Text(text) = &row.message {
+                texts.push(text.to_string());
+            }
+        }
+        texts
     }
     pub fn send(&self, message: Message) -> bool {
         if self.close.borrow().is_some() {

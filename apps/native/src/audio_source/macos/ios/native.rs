@@ -108,6 +108,7 @@ fn prepare(
     let timebase = Timebase::new(raw_timebase.numerator, raw_timebase.denominator)?;
     let (producer, consumer) = input::pool(binding.stream, timebase)?;
     let callback = Callback::new(producer);
+    callback.notify_to(control.arrivals());
     let permit = Permit::acquire(OCCUPIED.get_or_init(|| Arc::new(AtomicBool::new(false))))?;
     let events = events::reserve()?;
     let dispatch = DispatchQueue::new("dev.localtake.ios.audio.input", None);

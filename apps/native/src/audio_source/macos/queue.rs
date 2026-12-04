@@ -29,13 +29,19 @@ impl Drop for Permit {
 pub(super) struct Callback {
     input: input::Producer,
     armed: AtomicBool,
+    /// Wakes the source thread's drain on every delivered buffer.
+    arrivals: std::sync::OnceLock<super::super::Arrivals>,
 }
 impl Callback {
     pub(super) fn new(input: input::Producer) -> Arc<Self> {
         Arc::new(Self {
             input,
             armed: AtomicBool::new(false),
+            arrivals: std::sync::OnceLock::new(),
         })
+    }
+    pub(super) fn notify_to(&self, arrivals: super::super::Arrivals) {
+        let _ = self.arrivals.set(arrivals);
     }
     pub(super) fn fail(&self, error: Error) {
         self.input.fail(error);
@@ -76,6 +82,8 @@ impl Callback {
         .unwrap_or(Err(Error::Thread));
         if let Err(error) = result {
             self.fail(error);
+        } else if let Some(arrivals) = self.arrivals.get() {
+            arrivals.notify();
         }
     }
 }
@@ -308,7 +316,8 @@ pub(super) fn run<R: Registration>(
             } else if now.saturating_duration_since(last) >= Duration::from_secs(2) {
                 return Err(Error::Timeout);
             }
-            if !control.wait_until(now + Duration::from_millis(10)) {
+            // Woken by the next delivered buffer; 10 ms remains the bound.
+            if !control.wait_for_input(now + Duration::from_millis(10)) {
                 break;
             }
         }

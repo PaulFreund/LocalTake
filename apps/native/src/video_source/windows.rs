@@ -251,11 +251,32 @@ impl Color {
     }
 }
 
+/// Native subtypes in order of preference for an exact size/rate. NV12 is used
+/// directly; YUY2 and MJPEG (most webcams offer 1080p30 only as MJPEG over
+/// USB 2) are decoded/converted to NV12 by the source reader, never rescaled.
+fn subtype_rank(subtype: ::windows::core::GUID) -> Option<usize> {
+    [MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoFormat_MJPG]
+        .iter()
+        .position(|s| *s == subtype)
+}
+/// Color of a converted NV12 output. The converter usually states it; else
+/// the native type's statement; else the format's convention (JPEG is full
+/// range BT.601, YUY2 webcams are limited range BT.601).
+fn converted_color(actual: &IMFMediaType, native: &IMFMediaType, rank: usize) -> Color {
+    match Color::from_media_type(actual) {
+        Color::Unknown => match Color::from_media_type(native) {
+            Color::Unknown if rank == 2 => Color::Bt601Full(Transfer::Bt709),
+            Color::Unknown => Color::Bt601Limited(Transfer::Bt709),
+            color => color,
+        },
+        color => color,
+    }
+}
 fn configure(reader: &IMFSourceReader, control: &Control) -> Result<Color> {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let settings = control.settings;
     let size = (u64::from(settings.width) << 32) | u64::from(settings.height);
-    let mut found = None;
+    let mut found: Option<(usize, IMFMediaType)> = None;
     // Webcams list several hundred native types (the BRIO 4K: 339, its NV12
     // 1080p30 at index 325); search all of them, bounded.
     for index in 0..4096 {
@@ -265,27 +286,65 @@ fn configure(reader: &IMFSourceReader, control: &Control) -> Result<Color> {
         let rate = unsafe { format.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(0);
         let num = rate >> 32;
         let den = rate as u32;
-        if unsafe { format.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(MFVideoFormat_NV12)
-            && unsafe { format.GetUINT64(&MF_MT_FRAME_SIZE) }.ok() == Some(size)
+        let Some(rank) = unsafe { format.GetGUID(&MF_MT_SUBTYPE) }
+            .ok()
+            .and_then(subtype_rank)
+        else {
+            continue;
+        };
+        // MJPEG types often leave the interlace mode unset; treat that as progressive.
+        let progressive = match unsafe { format.GetUINT32(&MF_MT_INTERLACE_MODE) }.ok() {
+            Some(mode) => mode == MFVideoInterlace_Progressive.0 as u32,
+            None => rank == 2,
+        };
+        if unsafe { format.GetUINT64(&MF_MT_FRAME_SIZE) }.ok() == Some(size)
             && den != 0
             && num * u64::from(settings.rate_den) == u64::from(settings.rate_num) * u64::from(den)
-            && unsafe { format.GetUINT32(&MF_MT_INTERLACE_MODE) }.ok()
-                == Some(MFVideoInterlace_Progressive.0 as u32)
+            && progressive
+            && found.as_ref().is_none_or(|(best, _)| rank < *best)
         {
-            found = Some(format);
-            break;
+            found = Some((rank, format));
+            if rank == 0 {
+                break;
+            }
         }
     }
-    let format = found.ok_or(Error::Input)?;
+    let (rank, format) = found.ok_or(Error::Input)?;
     native("Kamera-Streamwahl", unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
     })?;
     native("Kamera-Videostream", unsafe {
         reader.SetStreamSelection(stream, true)
     })?;
-    native("Kamera-Formatwahl", unsafe {
-        reader.SetCurrentMediaType(stream, None, &format)
-    })?;
+    if rank == 0 {
+        native("Kamera-Formatwahl", unsafe {
+            reader.SetCurrentMediaType(stream, None, &format)
+        })?;
+    } else {
+        // Fix the exact native mode first, then ask the reader for NV12 of
+        // the same size and rate; it inserts only the decoder/converter.
+        let ex = native("Kamera-Leser (erweitert)", reader.cast::<IMFSourceReaderEx>())?;
+        native("Kamera-Quellformat", unsafe {
+            ex.SetNativeMediaType(stream, &format)
+        })?;
+        let output = native("Kamera-Zielformat", unsafe { MFCreateMediaType() })?;
+        native("Kamera-Zielformat", unsafe {
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+        })?;
+        native("Kamera-Zielformat", unsafe {
+            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+        })?;
+        for key in [MF_MT_FRAME_SIZE, MF_MT_FRAME_RATE] {
+            let value = native("Kamera-Zielformat", unsafe { format.GetUINT64(&key) })?;
+            native("Kamera-Zielformat", unsafe { output.SetUINT64(&key, value) })?;
+        }
+        native("Kamera-Zielformat", unsafe {
+            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+        })?;
+        native("Kamera-Formatwandlung", unsafe {
+            reader.SetCurrentMediaType(stream, None, &output)
+        })?;
+    }
     let actual = native("Tatsächliches Kameraformat", unsafe {
         reader.GetCurrentMediaType(stream)
     })?;
@@ -305,7 +364,11 @@ fn configure(reader: &IMFSourceReader, control: &Control) -> Result<Color> {
     {
         return Err(Error::Input);
     }
-    Ok(Color::from_media_type(&actual))
+    Ok(if rank == 0 {
+        Color::from_media_type(&actual)
+    } else {
+        converted_color(&actual, &format, rank)
+    })
 }
 pub(super) fn run(id: &str, control: Control) -> Result<()> {
     let _runtime = Runtime::new()?;
@@ -353,8 +416,10 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
     native("Asynchroner Kameraleser", unsafe {
         reader_attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback_interface)
     })?;
-    native("Direktes Kameraformat", unsafe {
-        reader_attributes.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)
+    // A direct NV12 mode passes through untouched. Cameras without one get
+    // only the MJPEG/YUY2 → NV12 decoder/converter (configure); no rescaling.
+    native("Kamera-Formatwandlung", unsafe {
+        reader_attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
     })?;
     let reader = native("Kameraleser", unsafe {
         MFCreateSourceReaderFromMediaSource(&source.0, &reader_attributes)

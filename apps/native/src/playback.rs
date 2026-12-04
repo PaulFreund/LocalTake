@@ -397,6 +397,10 @@ struct ControlState {
     output: route::Choice,
     #[cfg(any(target_os = "android", test))]
     output_label: String,
+    /// Chosen Windows endpoint ID / Mac device UID and its label; None is
+    /// the system default (Paul, 04.12.: the sound output must be choosable).
+    #[cfg(any(windows, target_os = "macos", test))]
+    desktop_output: Option<(String, String)>,
 }
 #[derive(Clone)]
 pub(crate) struct Controls {
@@ -414,6 +418,8 @@ impl Default for Controls {
                 output: route::Choice::System,
                 #[cfg(any(target_os = "android", test))]
                 output_label: String::new(),
+                #[cfg(any(windows, target_os = "macos", test))]
+                desktop_output: None,
             })),
             changed: Arc::new(Notify::new()),
         }
@@ -473,6 +479,64 @@ impl Controls {
             "Ausgang: {choice}. Route wird beim Einschalten geprüft. Ein erkannter Routenwechsel schaltet stumm."
         )
     }
+    /// Desktop output choice (None: system default). Applies when room sound
+    /// is next switched on; a running output keeps its device until then.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn select_desktop_output(&self, chosen: Option<(&str, &str)>) -> Result<()> {
+        let clean = |text: &str| -> String {
+            text.chars()
+                .take(256)
+                .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+                .collect()
+        };
+        let choice = match chosen {
+            None => None,
+            Some((id, _)) if id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control) => {
+                return Err("Audioausgang ungültig. Geräteliste neu laden.");
+            }
+            Some((id, label)) => Some((id.to_owned(), clean(label))),
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("Audioausgabe ist beendet.");
+        }
+        state.desktop_output = choice;
+        drop(state);
+        self.changed.notify_one();
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn desktop_output(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .desktop_output
+            .as_ref()
+            .map(|(id, _)| id.clone())
+    }
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn desktop_output_hint(&self) -> String {
+        let state = self.state.lock().unwrap();
+        let system = if cfg!(target_os = "macos") {
+            "Mac-Systemausgang"
+        } else {
+            "Windows-Standardausgabe"
+        };
+        let chosen = match &state.desktop_output {
+            None => system.to_owned(),
+            Some((_, label)) if label.trim().is_empty() => "Gewählter Audioausgang".to_owned(),
+            Some((_, label)) => label.clone(),
+        };
+        let playing = state
+            .current
+            .as_ref()
+            .is_some_and(|(_, audio, _)| audio.state().enabled);
+        if playing {
+            format!("Ausgang: {chosen}. Ein Wechsel gilt, sobald der Raumton aus- und wieder eingeschaltet wird.")
+        } else {
+            format!("Ausgang: {chosen}.")
+        }
+    }
     pub(crate) fn state(&self) -> Option<port::State> {
         self.state
             .lock()
@@ -530,14 +594,14 @@ pub(crate) fn ios_backend() -> Backend {
     Arc::new(macos::open_ios)
 }
 pub(crate) fn factory(controls: Controls) -> port::Factory {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     let route = controls.clone();
     factory_with(
         controls,
         Arc::new(move |signal| {
             #[cfg(windows)]
             {
-                windows::open(signal)
+                windows::open(signal, route.desktop_output())
             }
             #[cfg(target_os = "android")]
             {
@@ -545,7 +609,7 @@ pub(crate) fn factory(controls: Controls) -> port::Factory {
             }
             #[cfg(target_os = "macos")]
             {
-                macos::open(signal)
+                macos::open(signal, route.desktop_output())
             }
             #[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
             {

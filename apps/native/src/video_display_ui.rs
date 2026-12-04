@@ -145,6 +145,9 @@ fn image(
         }
         let image = rgb_image(&frame.rgb, frame.width, frame.height);
         let detail = delay(frame).unwrap_or_default();
+        if !screen && let Some(ms) = delay_ms(frame) {
+            localtake_native_core::diagnostics::received_picture(peer, ms);
+        }
         images.insert(
             (screen, peer),
             TileImage {
@@ -230,6 +233,19 @@ fn delay(frame: &Frame) -> Option<slint::SharedString> {
         .and_then(|p| p.audio_delay_us)
         .map_or(String::new(), |us| format!("; Ton {} ms", us / 1000));
     Some(format!("Verzögerung {total} ms, davon lokal {local} ms (Lippensynchron-Halt {held} ms){audio}").into())
+}
+/// Sender capture to now in ms, for the host diagnostics (None without
+/// sender timing or with an implausible clock).
+fn delay_ms(frame: &Frame) -> Option<u64> {
+    let sender = frame.timing?.sender_time?.unix_micros()?;
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_micros(),
+    )
+    .ok()?;
+    u64::try_from((now - sender) / 1000).ok().filter(|ms| *ms < 600_000)
 }
 /// Physical size of the tile each source is shown in, as conversion bound.
 fn targets(app: &StudioWindow, peers: impl Iterator<Item = Uuid>, screen: bool) -> HashMap<Uuid, (u32, u32)> {

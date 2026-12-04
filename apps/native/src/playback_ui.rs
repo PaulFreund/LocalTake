@@ -6,7 +6,9 @@ use std::sync::{
 pub(crate) fn bind(app: &StudioWindow, controls: Controls) {
     #[cfg(target_os = "android")]
     app.set_playback_device_hint(controls.output_hint().into());
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos"))]
+    app.set_playback_device_hint(controls.desktop_output_hint().into());
+    #[cfg(not(any(target_os = "android", windows, target_os = "macos")))]
     app.set_playback_device_hint(
         if cfg!(windows) {
             "Windows-Standardausgabe"
@@ -28,6 +30,10 @@ pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
     }
     #[cfg(target_os = "android")]
     app.set_playback_device_hint(controls.output_hint().into());
+    #[cfg(any(windows, target_os = "macos"))]
+    if !app.get_ios_audio_candidate() {
+        app.set_playback_device_hint(controls.desktop_output_hint().into());
+    }
     let state = controls.state();
     let available = if app.get_ios_audio_candidate() {
         #[cfg(any(target_os = "ios", test))]

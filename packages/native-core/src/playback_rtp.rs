@@ -40,6 +40,13 @@ pub(crate) async fn receive(
                     source.failed();
                     return;
                 }
+                crate::diagnostics::packet(
+                    peer,
+                    crate::diagnostics::Kind::Audio,
+                    packet.header.sequence_number,
+                    packet.payload.len(),
+                    false,
+                );
                 source.packet_timed(
                     packet.header.sequence_number,
                     packet.header.timestamp,
