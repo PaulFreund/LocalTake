@@ -424,8 +424,10 @@ impl Choices {
         let first = !self.entries.iter().any(|s| s.kind == kind);
         self.entries.push(Self::choice(kind, id, label)?);
         self.chosen_for_room(kind, first);
-        if in_room {
-            self.publish_sources();
+        // Only Windows rooms reach this (devices_in_room); publish inline,
+        // publish_sources exists for Windows only.
+        if in_room && let Some(sender) = &self.active_sources {
+            sender.send_replace(Arc::new(self.specs()));
         }
         Ok(())
     }
