@@ -84,6 +84,12 @@ impl<B: session::Backend> Sources<B> {
             && !self.lifecycle.is_suspended()
             && self.lifecycle.interruption_count() == self.generation
     }
+    pub(super) fn input_inventory(&self) -> session::Result<Option<crate::devices::Inventory>> {
+        if self.closing || !self.current_lifecycle() {
+            return Err(session::Error::Interrupted);
+        }
+        self.owner.as_ref().map(Owner::input_inventory).transpose()
+    }
     /// Reap only a joined or unused source. Merely checking a busy keeper must
     /// not retire the current source. No Source join or wait occurs on main.
     pub(crate) fn reap(&mut self) -> session::Result<Close> {

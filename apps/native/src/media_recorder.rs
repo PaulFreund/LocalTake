@@ -23,7 +23,7 @@ use tokio::sync::watch;
 mod added_devices;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 #[path = "media_recorder/device_test_room.rs"]
-mod device_test_room;
+pub(crate) mod device_test_room;
 #[cfg(all(test, windows))]
 #[path = "media_recorder/android_device_tests.rs"]
 mod android_device_tests;
@@ -53,18 +53,18 @@ pub(crate) struct DeviceEndpoint {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
     _room_owner: Option<Arc<dyn Send + Sync>>,
 }
-#[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
 impl From<&str> for DeviceEndpoint {
     fn from(id: &str) -> Self {
         Self {
             id: id.into(),
             single_camera_owner: false,
-            #[cfg(any(target_os = "macos", target_os = "android", test))]
+            #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
             _room_owner: None,
         }
     }
 }
-#[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
 impl From<String> for DeviceEndpoint {
     fn from(id: String) -> Self {
         Self::from(id.as_str())
@@ -144,7 +144,7 @@ pub(crate) enum Spec {
         codec: Option<super::video_encoder::macos::screen::session_fixture::Factory>,
     },
     Audio {
-        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
         device_id: Option<DeviceEndpoint>,
         source: audio_source::Factory,
         live_source: Option<audio_source::LiveFactory>,
@@ -251,6 +251,8 @@ impl Spec {
         match self {
             #[cfg(not(target_os = "ios"))]
             Self::Audio { .. } | Self::Video { .. } => true,
+            #[cfg(target_os = "ios")]
+            Self::Audio { device_id, .. } => device_id.is_some(),
             #[cfg(any(target_os = "ios", test))]
             Self::IosCamera { device_id, .. } => device_id.is_some(),
             #[cfg(any(target_os = "macos", test))]
@@ -269,8 +271,9 @@ impl Spec {
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     fn device_id(&self) -> Option<&DeviceEndpoint> {
         match self {
+            Self::Audio { device_id, .. } => device_id.as_ref(),
             #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
-            Self::Audio { device_id, .. } | Self::Video { device_id, .. } => device_id.as_ref(),
+            Self::Video { device_id, .. } => device_id.as_ref(),
             #[cfg(any(target_os = "ios", test))]
             Self::IosCamera { device_id, .. } => device_id.as_ref(),
             #[cfg(any(target_os = "macos", test))]
@@ -403,13 +406,13 @@ impl Spec {
                 label,
             },
             Self::Audio {
-                #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                 device_id,
                 source,
                 live_source,
                 label,
             } => Self::Audio {
-                #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                 device_id,
                 source: Arc::new(move |plan| {
                     let (source, state) = source(plan)?;

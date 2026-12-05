@@ -1,7 +1,10 @@
 //! One explicit input, one room lifetime. Retained Spec/factory clones cannot
 //! acquire a later room's consent. Construction and revocation are Rust-only.
 use super::{bridge::Client, session};
-use crate::{audio_source, media_recorder::Spec};
+use crate::{
+    audio_source,
+    media_recorder::{DeviceEndpoint, Spec},
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -19,6 +22,7 @@ pub(crate) struct Input {
     client: Client,
     selected: Arc<AtomicBool>,
     used: bool,
+    room_openings: Option<Arc<AtomicBool>>,
 }
 // Opaque volatile identity of this exact explicit choice, never just its UID.
 // Reselecting even the same UID must not validate an older opening's ticket.
@@ -64,6 +68,7 @@ impl Output {
         Room {
             client: self.client.clone(),
             selected: self.selected.clone(),
+            openings: Arc::new(AtomicBool::new(allowed.load(Ordering::Acquire))),
             allowed,
         }
     }
@@ -80,6 +85,7 @@ impl Input {
             client,
             selected: Arc::new(AtomicBool::new(true)),
             used: false,
+            room_openings: None,
         }
     }
     pub(crate) fn input_id(&self) -> &str {
@@ -91,7 +97,6 @@ impl Input {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Audio {
-            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_id: None,
             source: Arc::new(|_| Err(audio_source::Error::Session(session::Error::Interrupted))),
             live_source: Some(Arc::new(|_| {
@@ -108,20 +113,33 @@ impl Input {
         Room {
             client: self.client.clone(),
             selected: self.selected.clone(),
+            openings: Arc::new(AtomicBool::new(allowed.load(Ordering::Acquire))),
             allowed,
         }
+    }
+    pub(crate) fn bind_for_room(&mut self) -> Arc<Room> {
+        let room = self.bind();
+        self.room_openings = Some(room.openings.clone());
+        Arc::new(room)
     }
 }
 impl Drop for Input {
     fn drop(&mut self) {
-        self.selected.store(false, Ordering::Release);
-        self.client.revoke();
+        if let Some(openings) = &self.room_openings {
+            // The recorder must place the cutoff before stopping a running
+            // source. Close new admissions while it joins the current one.
+            openings.store(false, Ordering::Release);
+        } else {
+            self.selected.store(false, Ordering::Release);
+            self.client.revoke();
+        }
     }
 }
 pub(crate) struct Room {
     client: Client,
     selected: Arc<AtomicBool>,
     allowed: Arc<AtomicBool>,
+    openings: Arc<AtomicBool>,
 }
 #[derive(Clone)]
 struct Permit {
@@ -138,6 +156,17 @@ impl Permit {
     }
 }
 impl Room {
+    pub(crate) fn revoke(&self) {
+        self.openings.store(false, Ordering::Release);
+        self.allowed.store(false, Ordering::Release);
+        self.client.revoke();
+    }
+    pub(crate) fn scoped_spec(self: &Arc<Self>) -> Spec {
+        self.spec_with_endpoint(Some(DeviceEndpoint::scoped(
+            self.client.input_id(),
+            self.clone(),
+        )))
+    }
     pub(crate) fn accepts_output(&self, choice: &OutputChoice) -> bool {
         Arc::ptr_eq(&self.selected, &choice.0)
             && self.selected.load(Ordering::Acquire)
@@ -185,7 +214,11 @@ impl Room {
     ) -> localtake_native_core::playback::Factory {
         self.playback_factory(controls, crate::playback::ios_backend())
     }
+    #[cfg(test)]
     pub(crate) fn spec(&self) -> Spec {
+        self.spec_with_endpoint(None)
+    }
+    fn spec_with_endpoint(&self, device_id: Option<DeviceEndpoint>) -> Spec {
         let permit = Permit {
             selected: self.selected.clone(),
             allowed: self.allowed.clone(),
@@ -193,20 +226,24 @@ impl Room {
         let live_permit = permit.clone();
         let live = self.client.live_factory();
         let original = self.client.factory();
+        let (live_openings, original_openings) = (self.openings.clone(), self.openings.clone());
         Spec::Audio {
-            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
-            device_id: None,
+            device_id,
             live_source: Some(Arc::new(move |origin| {
                 live_permit.check()?;
+                check_openings(&live_openings)?;
                 let result = live(origin)?;
                 // A losing race drops/joins Source on this factory caller.
                 live_permit.check()?;
+                check_openings(&live_openings)?;
                 Ok(result)
             })),
             source: Arc::new(move |plan| {
                 permit.check()?;
+                check_openings(&original_openings)?;
                 let result = original(plan)?;
                 permit.check()?;
+                check_openings(&original_openings)?;
                 Ok(result)
             }),
             label: String::new(),
@@ -215,7 +252,13 @@ impl Room {
 }
 impl Drop for Room {
     fn drop(&mut self) {
-        self.allowed.store(false, Ordering::Release);
-        self.client.revoke();
+        self.revoke();
+    }
+}
+fn check_openings(openings: &AtomicBool) -> audio_source::Result<()> {
+    if openings.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        Err(audio_source::Error::Session(session::Error::Interrupted))
     }
 }

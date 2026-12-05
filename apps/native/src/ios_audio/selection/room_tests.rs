@@ -4,6 +4,9 @@ mod actor_tests;
 mod fixtures;
 #[path = "listen_tests.rs"]
 mod listen_tests;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "device_change_tests.rs"]
+mod device_changes;
 use fixtures::*;
 use std::{sync::atomic::Ordering, thread, time::Instant};
 

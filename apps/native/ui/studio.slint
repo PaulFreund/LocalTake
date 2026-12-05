@@ -460,6 +460,10 @@ export component StudioWindow inherits Window {
     private property <bool> room-edit-devices: root.room-devices-supported && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
     private property <bool> room-edit-ios-camera: root.ios-camera-originals && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
     private property <bool> room-edit-camera: root.room-edit-devices || root.room-edit-ios-camera;
+    in property <bool> ios-room-inputs-supported;
+    in property <bool> ios-input-changing;
+    private property <bool> room-edit-ios-input: root.ios-room-inputs-supported && !root.ios-input-changing && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
+    private property <bool> room-edit-input: root.room-edit-devices || root.room-edit-ios-input;
     in property <bool> can-prepare;
     in property <bool> can-stop;
     in property <string> recording-status;
@@ -1652,18 +1656,21 @@ export component StudioWindow inherits Window {
                                                         text: label;
                                                         show-check: true;
                                                         checked: i == root.microphone-choice;
-                                                        enabled: root.recording-phase == 0 && root.microphone-selection-supported;
+                                                        enabled: root.room-edit-input && root.microphone-selection-supported && !root.devices-busy;
                                                         clicked => { root.replace-microphone(root.microphone-source, i); }
                                                     }
-                                                    if root.microphone-labels.length == 0: Hint { text: "Gerätewechsel ist hier im Raum nicht möglich."; }
-                                                    if root.recording-phase != 0: Hint { text: "Nach der Aufnahme änderbar."; }
-                                                    if root.recording-phase == 0 && root.microphone-labels.length > 0: Hint { text: "Gilt ab der nächsten Aufnahme."; }
+                                                    if root.microphone-labels.length == 0 && root.ios-room-inputs-supported: Hint { text: "Eingangsliste in den Audioeinstellungen prüfen."; }
                                                 }
                                                 if root.microphone-source < 0: VerticalLayout {
                                                     spacing: 4px;
-                                                    Hint { text: "Für diesen Raum kein Mikrofon gewählt. Geräte werden vor dem Beitreten gewählt."; }
-                                                    MenuRow { has-icon: true; icon: @image-url("icons/log-out.svg"); text: "Raum verlassen und Geräte wählen"; clicked => { root.left-room = true; root.disconnect-room(); } }
+                                                    for label[i] in root.microphone-add-labels: MenuRow {
+                                                        text: label;
+                                                        enabled: root.room-edit-input && root.microphone-selection-supported && !root.devices-busy;
+                                                        clicked => { if i < root.microphone-add-index.length { root.authorize-microphone(root.microphone-add-index[i]); } }
+                                                    }
+                                                    if root.microphone-add-labels.length == 0 && !root.ios-input-changing: Hint { text: "Für diesen Raum ist kein Mikrofon ausgewählt."; }
                                                 }
+                                                if root.ios-input-changing: Hint { text: "Mikrofonfreigabe wird gewechselt …"; }
                                                 if root.source-error != "": Hint { text: root.source-error; color: Tone.danger; }
                                                 Rectangle { height: 1px; background: Theme.border; }
                                                 MenuRow { has-icon: true; icon: @image-url("icons/settings.svg"); text: "Alle Audioeinstellungen"; clicked => { root.open-setup(4); } }
@@ -2053,7 +2060,7 @@ export component StudioWindow inherits Window {
                                     padding: 12px;
                                     spacing: 12px;
                                     alignment: start;
-                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone lassen sich während der Aufnahme hinzufügen, wechseln und entfernen. Aufnahmeordner nach dem Verlassen änderbar." : root.ios-camera-originals ? "Die Kamera lässt sich während der Aufnahme hinzufügen, wechseln und entfernen. Mikrofon und Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
+                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported || (root.ios-camera-originals && root.ios-room-inputs-supported) ? "Kameras und Mikrofone lassen sich während der Aufnahme hinzufügen, wechseln und entfernen. Aufnahmeordner nach dem Verlassen änderbar." : root.ios-camera-originals ? "Die Kamera lässt sich während der Aufnahme hinzufügen, wechseln und entfernen. Mikrofon und Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
                                     if root.setup-section == 0: Card { title: "Aufnahmequalität"; has-icon: true; icon: @image-url("icons/circle.svg");
                             HorizontalLayout {
                                 spacing: 8px;
@@ -2113,8 +2120,9 @@ export component StudioWindow inherits Window {
                             }
                             if root.active-input-query-supported: VerticalLayout {
                                 spacing: 8px;
-                                Button { text: "Verfügbare iOS-Eingänge prüfen"; min-height: 44px; enabled: root.microphone-permission-granted && !root.microphone-permission-pending && !root.camera-permission-pending && !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.folder-picker-open && !root.connected; clicked => { root.query-active-inputs(); } }
-                                Hint { text: "Aktiviert die Audio-Session kurz, liest verfügbare Eingänge und gibt sie danach wieder frei. Kann andere Audioausgabe unterbrechen. Startet keine Aufnahme und gibt keine Quelle für einen Raum frei."; }
+                                Button { text: "Verfügbare iOS-Eingänge prüfen"; min-height: 44px; enabled: root.microphone-permission-granted && !root.microphone-permission-pending && !root.camera-permission-pending && ((!root.source-choice-locked && !root.connected) || root.room-edit-ios-input) && !root.devices-busy && !root.action-busy && !root.folder-picker-open; clicked => { root.query-active-inputs(); } }
+                                Hint { text: root.in-room ? "Liest verfügbare Eingänge. Das Aufnahmeformat wird beim Öffnen geprüft." : "Aktiviert die Audio-Session kurz, liest verfügbare Eingänge und gibt sie danach wieder frei. Kann andere Audioausgabe unterbrechen. Startet keine Aufnahme und gibt keine Quelle für einen Raum frei."; }
+                                if root.ios-input-changing: Hint { text: "Mikrofonfreigabe wird gewechselt …"; }
                             }
                             // Chosen sources: one row each with its device menu and a remove
                             // button; below them "add" menus. Paul, 24.11.: no lock buttons,
@@ -2140,7 +2148,7 @@ export component StudioWindow inherits Window {
                                     current: index < root.source-choices.length ? root.source-choices[index] : -1;
                                     chosen: true;
                                     placeholder: row;
-                                    enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-edit-devices) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                    enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-edit-input) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
                                     picked(i) => { if i >= 0 { root.replace-microphone(index, i); } }
                                 }
                                 if !(root.source-is-camera[index] && root.camera-labels.length > 0) && !(index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0): Rectangle {
@@ -2164,7 +2172,7 @@ export component StudioWindow inherits Window {
                                     alignment: center;
                                     IconButton {
                                         icon: @image-url("icons/x.svg"); label: "Entfernen";
-                                        enabled: !root.devices-busy && (!root.source-choice-locked || (root.room-edit-camera && root.source-is-camera[index]) || (root.room-edit-devices && index < root.source-is-microphone.length && root.source-is-microphone[index]));
+                                        enabled: !root.devices-busy && (!root.source-choice-locked || (root.room-edit-camera && root.source-is-camera[index]) || (root.room-edit-input && index < root.source-is-microphone.length && root.source-is-microphone[index]));
                                         clicked => {
                                             if root.source-is-camera[index] {
                                                 root.remove-camera(index);
@@ -2184,12 +2192,12 @@ export component StudioWindow inherits Window {
                                 enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-edit-camera) && !root.devices-busy;
                                 picked(i) => { if i >= 0 && i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
                             }
-                            if root.microphone-add-labels.length > 0: DeviceSelect {
+                            if root.microphone-add-labels.length > 0 && (!root.ios-room-inputs-supported || root.microphone-count == 0): DeviceSelect {
                                 icon: @image-url("icons/plus.svg");
                                 label: "Mikrofon";
                                 options: root.microphone-add-labels;
                                 placeholder: "Mikrofon hinzufügen …";
-                                enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-edit-devices) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-edit-input) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
                                 picked(i) => { if i >= 0 && i < root.microphone-add-index.length { root.authorize-microphone(root.microphone-add-index[i]); } }
                             }
                             if !root.in-room && root.microphone-source >= 0 && (root.lobby-meter || root.lobby-microphone-note != ""): LevelMeter { level: root.lobby-level; meter: root.lobby-meter; silent: root.lobby-silent; note: root.lobby-microphone-note; }

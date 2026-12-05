@@ -216,6 +216,9 @@ pub(crate) struct Access {
     generation: u64,
 }
 impl Access {
+    pub(super) fn source_pending(&self) -> bool {
+        self.signal.worker.load(Ordering::Acquire) == HELD
+    }
     /// Pure Rust revocation; never touches AVAudioSession or native objects.
     pub(crate) fn retire(&self) {
         self.signal.retire();
@@ -554,7 +557,13 @@ impl<B: Backend> Owner<B> {
             Ok(ports)
         })();
         match owner.close() {
-            Ok(Close::Closed) => result,
+            Ok(Close::Closed) => result.map(|mut ports| {
+                ports.issues.push(
+                    "Audio-Session zur Eingangsprüfung kurz aktiviert und wieder freigegeben."
+                        .into(),
+                );
+                ports
+            }),
             Ok(Close::Pending) => Err(Error::Release("iOS-Eingangsprüfung nicht abgeschlossen")),
             Err(error) => Err(error),
         }
@@ -584,7 +593,26 @@ impl<B: Backend> Owner<B> {
     /// Observes the actual Source reservation without retiring a live access.
     /// Ended status and a cancelled close future do not settle this reservation.
     pub(crate) fn source_pending(&self) -> bool {
-        self.access.signal.worker.load(Ordering::Acquire) == HELD
+        self.access.source_pending()
+    }
+    /// Read the already configured capture session on main. The input
+    /// worker's generation and the output lease do not need to be altered.
+    pub(super) fn input_inventory(&self) -> Result<Inventory> {
+        if !self.capture {
+            return Err(Error::Input);
+        }
+        let current = || {
+            self.access.signal.ready(self.access.epoch)?;
+            if self.backend.authorized() {
+                Ok(())
+            } else {
+                Err(Error::Permission)
+            }
+        };
+        current()?;
+        let ports = self.backend.inputs()?;
+        current()?;
+        Ok(ports)
     }
     pub(crate) fn close(&mut self) -> Result<Close> {
         if let Some(result) = self.closed {

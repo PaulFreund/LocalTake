@@ -505,7 +505,7 @@ async fn probe(
                         let original_owners = capture_owners.clone();
                         let live_owners = capture_owners.clone();
                         specs.push(media_recorder::Spec::Audio {
-                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                             device_id: Some(format!("fixture-microphone-{index}").into()),
                             live_source: (index == 0 && live_audio).then(|| {
                                 Arc::new(move |origin| {
@@ -710,7 +710,7 @@ async fn probe(
                         let original_owners = capture_owners.clone();
                         let live_owners = capture_owners.clone();
                         media_recorder::Spec::Audio {
-                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                             device_id: Some(format!("fixture-microphone-0{}{preparation}", if variant { "-b" } else { "" }).into()),
                             label: label.clone(),
                             source: Arc::new(move |plan| {
@@ -759,7 +759,7 @@ async fn probe(
                             else if unavailable { "Synthetic unavailable microphone" }
                             else { "Synthetic added microphone" };
                         media_recorder::Spec::Audio {
-                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                             device_id: Some(format!("fixture-{kind}").into()),
                             source: Arc::new(move |plan| {
                                 if unavailable {

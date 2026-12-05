@@ -1,9 +1,13 @@
 //! Explicit input-list admission for the iOS selection UI. Only Rust
 //! identities cross this owner; native retirement always runs outside Choices.
+#[cfg(any(target_os = "ios", test))]
+use super::super::source_choices::IosInputChange;
 use super::super::{
     devices::{Inventory, Kind, MAX_PER_KIND, MAX_TEXT},
     source_choices::Selection,
 };
+#[cfg(any(target_os = "ios", test))]
+use super::scope::{Input, Output};
 use localtake_native_core::Lifecycle;
 use std::{
     cell::{Cell, RefCell},
@@ -23,8 +27,34 @@ pub(crate) trait Owner: 'static {
     fn revoke(&self);
     /// Main-thread teardown; Pending/error must retain the original owner.
     fn retire(&self) -> Result<(), String>;
+    #[cfg(any(target_os = "ios", test))]
+    fn room_devices_supported(&self) -> bool {
+        false
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn room_inputs(&self) -> Result<Inventory, String> {
+        Err("iOS-Eingangsliste im Raum nicht verfügbar.".into())
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn retire_room_audio(&self) -> Result<bool, String> {
+        Err("iOS-Audiowechsel im Raum nicht verfügbar.".into())
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn room_input(&self, _uid: String) -> Result<Input, String> {
+        Err("iOS-Mikrofonfreigabe im Raum nicht verfügbar.".into())
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn room_output(&self) -> Result<Output, String> {
+        Err("iOS-Ausgabefreigabe im Raum nicht verfügbar.".into())
+    }
 }
 
+#[cfg(any(target_os = "ios", test))]
+struct Pending {
+    room: IosInputChange,
+    generation: u64,
+    device: Option<(String, String)>,
+}
 pub(crate) struct Choices {
     selection: Selection,
     owner: Rc<dyn Owner>,
@@ -33,6 +63,8 @@ pub(crate) struct Choices {
     inputs: RefCell<Vec<(String, String)>>,
     busy: Cell<bool>,
     closed: Cell<bool>,
+    #[cfg(any(target_os = "ios", test))]
+    pending: RefCell<Option<Pending>>,
 }
 struct Busy<'a>(&'a Cell<bool>);
 impl Drop for Busy<'_> {
@@ -54,6 +86,8 @@ impl Choices {
             inputs: RefCell::default(),
             busy: Cell::new(false),
             closed: Cell::new(false),
+            #[cfg(any(target_os = "ios", test))]
+            pending: RefCell::default(),
         })
     }
     pub(crate) fn render(&self, app: &super::super::StudioWindow) {
@@ -137,6 +171,8 @@ impl Choices {
     pub(crate) fn invalidate(&self) {
         self.generation.set(None);
         self.inputs.borrow_mut().clear();
+        #[cfg(any(target_os = "ios", test))]
+        self.pending.borrow_mut().take();
         self.owner.revoke_input();
         if let Ok(mut choices) = self.selection.lock() {
             if !choices.locked() {
@@ -298,6 +334,119 @@ impl Choices {
         }
         Ok(())
     }
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn room_devices_supported(&self) -> bool {
+        self.owner.room_devices_supported()
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn room_editable(&self) -> bool {
+        self.room_devices_supported()
+            && !self.busy.get()
+            && self.pending.borrow().is_none()
+            && self
+                .selection
+                .lock()
+                .is_ok_and(|choices| choices.ios_input_in_room())
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn room_inputs(&self) -> Result<Inventory, String> {
+        if !self.room_editable() {
+            return Err("iOS-Eingangsauswahl wird gerade geändert.".into());
+        }
+        let _busy = self.enter()?;
+        self.owner.room_inputs()
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn stage_room_input(
+        &self,
+        source: Option<i32>,
+        device: Option<i32>,
+    ) -> Result<(), String> {
+        if !self.room_editable() {
+            return Err("iOS-Eingangsauswahl wird gerade geändert.".into());
+        }
+        let _busy = self.enter()?;
+        let generation = self.lifecycle.interruption_count();
+        if !self.epoch(generation) {
+            return Err("iOS-Audiofreigabe unterbrochen.".into());
+        }
+        let source = source
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| "Aufnahmequelle nicht mehr vorhanden.")?;
+        let device = device
+            .map(|index| self.candidate(index).map(|(_, uid, label)| (uid, label)))
+            .transpose()?;
+        let room = self
+            .selection
+            .lock()
+            .map_err(|_| "Quellenfreigabe nicht verfügbar.")?
+            .begin_ios_input_change(source, device.is_some())?;
+        *self.pending.borrow_mut() = Some(Pending {
+            room,
+            generation,
+            device,
+        });
+        Ok(())
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn room_change_pending(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn pending_current(&self, pending: &Pending) -> bool {
+        self.epoch(pending.generation)
+            && (pending.device.is_none() || self.generation.get() == Some(pending.generation))
+            && self
+                .selection
+                .lock()
+                .is_ok_and(|choices| choices.ios_input_change_current(&pending.room))
+    }
+    /// Main-thread polling holds no selection or pending-state lock through
+    /// native code. Finished means both old input and output have actually joined.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn advance_room_change(&self, permitted: impl Fn() -> bool) -> Result<bool, String> {
+        let _busy = self.enter()?;
+        let Some(pending) = self.pending.borrow_mut().take() else {
+            return Ok(true);
+        };
+        if !self.pending_current(&pending) {
+            return Err("iOS-Audiowechsel unterbrochen. Eingänge erneut prüfen.".into());
+        }
+        if !self.owner.retire_room_audio()? {
+            if self.pending_current(&pending) {
+                self.pending.borrow_mut().replace(pending);
+                return Ok(false);
+            }
+            return Err("iOS-Audiowechsel unterbrochen. Eingänge erneut prüfen.".into());
+        }
+        if (pending.device.is_some() && !permitted()) || !self.pending_current(&pending) {
+            return Err("iOS-Audiowechsel unterbrochen. Eingänge erneut prüfen.".into());
+        }
+        let (input, output) = if let Some((uid, label)) = &pending.device {
+            (
+                Some((self.owner.room_input(uid.clone())?, label.clone())),
+                None,
+            )
+        } else if pending.room.keep_output {
+            (None, Some(self.owner.room_output()?))
+        } else {
+            (None, None)
+        };
+        if (input.is_some() && !permitted()) || !self.pending_current(&pending) {
+            self.owner.revoke();
+            return Err("iOS-Audiowechsel unterbrochen. Eingänge erneut prüfen.".into());
+        }
+        let result = self
+            .selection
+            .lock()
+            .map_err(|_| "Quellenfreigabe nicht verfügbar.")?
+            .finish_ios_input_change(&pending.room, input, output);
+        if result.is_err() {
+            self.owner.revoke();
+        }
+        result.map(|()| true)
+    }
     pub(crate) fn shutdown(&self) {
         let output = self.has_output();
         self.closed.set(true);
@@ -311,6 +460,25 @@ impl Choices {
 
 #[cfg(target_os = "ios")]
 impl Owner for super::scope::Native {
+    fn room_devices_supported(&self) -> bool {
+        true
+    }
+    fn room_inputs(&self) -> Result<Inventory, String> {
+        super::scope::Native::room_inputs(self)
+    }
+    fn retire_room_audio(&self) -> Result<bool, String> {
+        if self.input_released() {
+            self.try_retire()
+        } else {
+            Ok(false)
+        }
+    }
+    fn room_input(&self, uid: String) -> Result<Input, String> {
+        super::scope::Native::room_input(self, uid)
+    }
+    fn room_output(&self) -> Result<Output, String> {
+        super::scope::Native::room_output(self)
+    }
     fn choose_output(&self, selection: &Selection) -> Result<(), String> {
         super::scope::Native::choose_output(self, selection)
     }

@@ -46,6 +46,72 @@ impl Native {
     ) -> Result<(), String> {
         self.choose_with(selection, uid, label, true)
     }
+    fn input(&self, uid: String, duplex: bool) -> Result<Input, String> {
+        self.check_empty()?;
+        let (owner, client) = if duplex {
+            bridge::install_duplex(uid, self.lifecycle.clone())
+        } else {
+            bridge::install(uid, self.lifecycle.clone())
+        }
+        .map_err(|e| e.to_string())?;
+        *self.owner.borrow_mut() = Some(owner);
+        *self.client.borrow_mut() = Some(client.clone());
+        Ok(Input::new(client))
+    }
+    pub(crate) fn room_input(&self, uid: String) -> Result<Input, String> {
+        self.input(uid, true)
+    }
+    pub(crate) fn room_output(&self) -> Result<Output, String> {
+        self.check_empty()?;
+        let (owner, client) =
+            bridge::install_playback(self.lifecycle.clone()).map_err(|e| e.to_string())?;
+        let output = Output::new(client.clone())?;
+        *self.owner.borrow_mut() = Some(owner);
+        *self.client.borrow_mut() = Some(client);
+        Ok(output)
+    }
+    fn check_empty(&self) -> Result<(), String> {
+        if self.closing.get() || self.lifecycle.is_suspended() {
+            return Err(session::Error::Interrupted.to_string());
+        }
+        if self.busy.get() || self.owner.borrow().is_some() {
+            return Err(session::Error::Busy.to_string());
+        }
+        Ok(())
+    }
+    pub(crate) fn input_released(&self) -> bool {
+        self.client
+            .borrow()
+            .as_ref()
+            .is_none_or(Client::input_released)
+    }
+    pub(crate) fn room_inputs(&self) -> Result<crate::devices::Inventory, String> {
+        if self.closing.get() || self.lifecycle.is_suspended() {
+            return Err(session::Error::Interrupted.to_string());
+        }
+        let playback_only = self
+            .client
+            .borrow()
+            .as_ref()
+            .is_some_and(|client| client.input_id().is_empty());
+        let owner = self.owner.borrow().clone();
+        let existing = owner
+            .as_ref()
+            .map(|owner| owner.input_inventory())
+            .transpose()
+            .map_err(|error| {
+                if playback_only && error == session::Error::Input {
+                    "Bei reiner Wiedergabe zuerst den Raumton stummschalten und dann die Eingänge prüfen.".into()
+                } else {
+                    error.to_string()
+                }
+            })?
+            .flatten();
+        match existing {
+            Some(ports) => Ok(ports),
+            None => session::probe(self.lifecycle.clone()).map_err(|error| error.to_string()),
+        }
+    }
     fn choose_with(
         &self,
         selection: &Selection,
@@ -74,20 +140,13 @@ impl Native {
         {
             return Err(session::Error::Interrupted.to_string());
         }
-        let (owner, client) = if duplex {
-            bridge::install_duplex(uid, self.lifecycle.clone())
-        } else {
-            bridge::install(uid, self.lifecycle.clone())
-        }
-        .map_err(|e| e.to_string())?;
-        *self.owner.borrow_mut() = Some(owner);
-        *self.client.borrow_mut() = Some(client.clone());
+        let input = self.input(uid, duplex)?;
         // Recheck the current owner after preparation; a failed insertion drops
         // Input and cancels the unused bridge, without native work under mutex.
         let result = selection
             .lock()
             .map_err(|_| "Quellenfreigabe nicht verfügbar.")?
-            .add_ios_input(Input::new(client), label);
+            .add_ios_input(input, label);
         if self.closing.get()
             || self.lifecycle.is_suspended()
             || self.lifecycle.interruption_count() != generation
@@ -125,11 +184,7 @@ impl Native {
         {
             return Err(session::Error::Interrupted.to_string());
         }
-        let (owner, client) =
-            bridge::install_playback(self.lifecycle.clone()).map_err(|e| e.to_string())?;
-        *self.owner.borrow_mut() = Some(owner);
-        *self.client.borrow_mut() = Some(client.clone());
-        let output = Output::new(client)?;
+        let output = self.room_output()?;
         if self.closing.get()
             || self.lifecycle.is_suspended()
             || self.lifecycle.interruption_count() != generation
@@ -163,8 +218,15 @@ impl Native {
     /// Called only on main, outside the selection lock. Pending retains the Rc
     /// and registry; errors stay cached by Sources, never retry native teardown.
     pub(crate) fn retire(&self) -> Result<(), String> {
+        if self.try_retire()? {
+            Ok(())
+        } else {
+            Err("Mikrofonquelle oder Queue noch nicht bestätigt beendet.".into())
+        }
+    }
+    pub(crate) fn try_retire(&self) -> Result<bool, String> {
         if self.busy.replace(true) {
-            return Err("Mikrofonfreigabe wird beendet.".into());
+            return Ok(false);
         }
         struct Busy<'a>(&'a Cell<bool>);
         impl Drop for Busy<'_> {
@@ -175,14 +237,14 @@ impl Native {
         let _busy = Busy(&self.busy);
         let owner = self.owner.borrow().clone();
         let Some(owner) = owner else {
-            return Ok(());
+            return Ok(true);
         };
         match owner.close().map_err(|e| e.to_string())? {
-            Close::Pending => Err("Mikrofonquelle oder Queue noch nicht bestätigt beendet.".into()),
+            Close::Pending => Ok(false),
             Close::Closed => {
                 self.owner.borrow_mut().take();
                 self.client.borrow_mut().take();
-                Ok(())
+                Ok(true)
             }
         }
     }

@@ -73,7 +73,7 @@ pub(super) fn available(ports: Vec<Port>) -> Result<Inventory, &'static str> {
         return Err("Die iOS-Eingangsliste ist ungültig oder überschreitet die Grenze.");
     }
     let mut out = Inventory::default();
-    out.issues.push("Audio-Session zur Eingangsprüfung kurz aktiviert und danach wieder freigegeben. Keine Aufnahme gestartet; noch keine Quelle für einen Raum freigegeben.".into());
+    out.issues.push("Verfügbare iOS-Eingänge. Das Aufnahmeformat wird beim Öffnen geprüft.".into());
     if ports.is_empty() {
         out.issues
             .push("iOS meldet unter dieser Audiokonfiguration keine verfügbaren Eingänge.".into());
@@ -152,7 +152,7 @@ mod tests {
         assert!(
             list.rows()
                 .iter()
-                .any(|row| row.contains("wieder freigegeben"))
+                .any(|row| row.contains("Aufnahmeformat wird beim Öffnen geprüft"))
         );
         assert_eq!(available(Vec::new()).unwrap().devices.len(), 0);
     }

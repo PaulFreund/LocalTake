@@ -1,6 +1,5 @@
-//! One immutable output ticket for one Core room opening. Core constructs its
-//! muted playback Port before recorder::factory freezes the same selection.
-//! No native operation, worker join or Output drop occurs under choice mutex.
+//! One output ticket for one Core room opening. The port keeps its identity
+//! when an explicit input change retires and replaces the iOS audio session.
 use super::*;
 use crate::{
     ios_audio::scope::{OutputChoice, Room},
@@ -11,34 +10,81 @@ use std::sync::OnceLock;
 
 const INPUT: &str = "Für iOS-Audio vor dem Raumöffnen den Mikrofoneingang ausdrücklich freigeben.";
 const PENDING: &str = "iOS-Raumfreigabe noch nicht gebunden. Ausgabe bewusst erneut einschalten.";
-const STALE: &str = "iOS-Quellenwahl geändert. Raum trennen und den Eingang erneut freigeben.";
+const STALE: &str = "iOS-Quellenwahl gehört zu einer anderen Raumöffnung.";
 const CLOSED: &str = "iOS-Ausgabeauftrag bereits beendet.";
+const CHANGING: &str = "iOS-Audiofreigabe wird gewechselt.";
+struct Route {
+    backend: playback::Backend,
+    allowed: playback::Admission,
+}
 pub(super) struct Grant {
     audio: OnceLock<port::Audio>,
-    backend: OnceLock<playback::Result<playback::Backend>>,
+    route: Mutex<playback::Result<Route>>,
     finished: watch::Sender<Option<bool>>,
-    allowed: OnceLock<playback::Admission>,
+    output_only: AtomicBool,
+    changed: Arc<tokio::sync::Notify>,
 }
 impl Grant {
-    fn new() -> Arc<Self> {
+    fn new(changed: Arc<tokio::sync::Notify>) -> Arc<Self> {
         Arc::new(Self {
             audio: OnceLock::new(),
-            backend: OnceLock::new(),
+            route: Mutex::new(Err(PENDING)),
             finished: watch::channel(None).0,
-            allowed: OnceLock::new(),
+            output_only: AtomicBool::new(false),
+            changed,
         })
     }
     fn closed(&self) -> bool {
         self.audio.get().is_some_and(|audio| audio.state().closed)
     }
     fn reject(&self, error: &'static str) {
-        let _ = self.backend.set(Err(error));
+        *self.route.lock().unwrap() = Err(error);
+        self.changed.notify_one();
+    }
+    fn pause(&self, error: &'static str) -> bool {
+        let previous = std::mem::replace(&mut *self.route.lock().unwrap(), Err(error));
+        if let Some(audio) = self.audio.get() {
+            audio.set_enabled(false);
+        }
+        self.changed.notify_one();
+        previous.is_ok() && !self.closed()
+    }
+    fn bind(&self, room: &Room, provider: playback::Backend, output_only: bool) {
+        if self.closed() {
+            return;
+        }
+        if output_only {
+            self.output_only.store(true, Ordering::Release);
+        }
+        *self.route.lock().unwrap() = Ok(Route {
+            backend: room.playback_backend(provider),
+            allowed: room.playback_admission(),
+        });
+        self.changed.notify_one();
     }
     fn resolve(&self) -> playback::Result<playback::Backend> {
         if self.closed() {
             return Err(CLOSED);
         }
-        self.backend.get().cloned().unwrap_or(Err(PENDING))
+        self.route
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|route| route.backend.clone())
+            .map_err(|e| *e)
+    }
+    fn allowed(&self) -> bool {
+        let allowed = self
+            .route
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok()
+            .map(|route| route.allowed.clone());
+        allowed.is_some_and(|allowed| allowed())
+    }
+    pub(super) fn needs_end(&self) -> bool {
+        self.output_only.load(Ordering::Acquire)
     }
     pub(super) fn ended(&self) -> bool {
         *self.finished.borrow() == Some(true)
@@ -50,10 +96,14 @@ impl Grant {
     }
 }
 pub(super) struct Opening {
-    choice: OutputChoice,
+    choice: Option<OutputChoice>,
     grant: Arc<Grant>,
     provider: playback::Backend,
     listen: bool,
+}
+pub(super) struct Bound {
+    grant: Arc<Grant>,
+    provider: playback::Backend,
 }
 impl Choices {
     pub(crate) fn set_ios_output(
@@ -104,23 +154,18 @@ impl Choices {
         } else {
             input.and_then(|input| input.output_choice())
         };
-        match choice {
-            Some(choice) => {
-                self.ios_playback = Some(Opening {
-                    choice,
-                    grant,
-                    provider,
-                    listen,
-                })
-            }
-            None => grant.reject(INPUT),
+        if choice.is_none() && (input.is_some() || listen) {
+            grant.reject(INPUT);
+            return;
         }
+        self.ios_playback = Some(Opening {
+            choice,
+            grant,
+            provider,
+            listen,
+        });
     }
-    pub(super) fn bind_ios_playback(
-        &mut self,
-        rooms: &[Room],
-        output: Option<&Room>,
-    ) -> Option<Arc<Grant>> {
+    pub(super) fn bind_ios_playback(&mut self, rooms: &[Arc<Room>]) -> Option<Arc<Grant>> {
         let Some(opening) = self.ios_playback.take() else {
             return None;
         };
@@ -128,20 +173,47 @@ impl Choices {
             opening.grant.reject(CLOSED);
             return None;
         }
-        let Some(room) = rooms
-            .iter()
-            .chain(output)
-            .find(|room| room.accepts_output(&opening.choice))
-        else {
+        if let Some(choice) = &opening.choice {
+            let Some(room) = rooms
+                .iter()
+                .map(Arc::as_ref)
+                .chain(self.active_ios_output.as_ref())
+                .find(|room| room.accepts_output(choice))
+            else {
+                opening.grant.reject(STALE);
+                return None;
+            };
+            opening
+                .grant
+                .bind(room, opening.provider.clone(), opening.listen);
+        } else if rooms.is_empty() && self.active_ios_output.is_none() {
+            // A room may start without audio. Only its later explicit choice
+            // can bind this same port, which remains muted until enabled.
+            opening.grant.reject(INPUT);
+        } else {
             opening.grant.reject(STALE);
             return None;
-        };
-        // Pure Rust closure construction only; provider is invoked later on the
-        // already owned playback worker, outside every selection lock.
-        let backend = room.playback_backend(opening.provider);
-        let _ = opening.grant.backend.set(Ok(backend));
-        let _ = opening.grant.allowed.set(room.playback_admission());
-        opening.listen.then_some(opening.grant)
+        }
+        self.active_ios_playback = Some(Bound {
+            grant: opening.grant.clone(),
+            provider: opening.provider,
+        });
+        Some(opening.grant)
+    }
+    pub(super) fn pause_ios_room_playback(&self) -> bool {
+        self.active_ios_playback
+            .as_ref()
+            .is_some_and(|bound| bound.grant.pause(CHANGING))
+    }
+    pub(super) fn bind_changed_ios_playback(&self, room: &Room, output_only: bool) {
+        if let Some(bound) = &self.active_ios_playback {
+            bound.grant.bind(room, bound.provider.clone(), output_only);
+        }
+    }
+    pub(super) fn revoke_ios_room_playback(&mut self) {
+        if let Some(bound) = self.active_ios_playback.take() {
+            bound.grant.pause(STALE);
+        }
     }
     pub(super) fn cancel_ios_playback(&mut self) {
         if let Some(opening) = self.ios_playback.take() {
@@ -155,7 +227,7 @@ pub(crate) fn factory(
     provider: playback::Backend,
 ) -> port::Factory {
     Arc::new(move || {
-        let grant = Grant::new();
+        let grant = Grant::new(controls.change_signal());
         selection
             .lock()
             .unwrap()
@@ -166,12 +238,11 @@ pub(crate) fn factory(
         let port = playback::factory_with_end(
             controls.clone(),
             Arc::new(move |signal| {
-                // Resolved once per opening, never look up a later room's consent.
                 let backend = ticket.resolve()?;
                 backend(signal)
             }),
             Some(Arc::new(playback::End {
-                allowed: Arc::new(move || admitted.allowed.get().is_some_and(|allowed| allowed())),
+                allowed: Arc::new(move || admitted.allowed()),
                 report: Arc::new(move |joined| {
                     ended.finished.send_replace(Some(joined));
                 }),

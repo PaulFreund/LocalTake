@@ -5,8 +5,8 @@ use localtake_native_core::{
 use std::{fs, time::Duration};
 use tokio::sync::mpsc;
 
-pub(super) struct Room {
-    pub(super) commands: mpsc::Sender<recording::Input>,
+pub(crate) struct Room {
+    pub(crate) commands: mpsc::Sender<recording::Input>,
     snapshots: watch::Receiver<RecorderSnapshot>,
     shutdown: watch::Sender<bool>,
     core: mpsc::Sender<Command>,
@@ -14,7 +14,7 @@ pub(super) struct Room {
     _socket: tokio::net::TcpStream,
 }
 impl Room {
-    pub(super) async fn start(
+    pub(crate) async fn start(
         root: &std::path::Path,
         archive: Arc<Archive>,
         plan: PreparedTake,
@@ -92,7 +92,7 @@ impl Room {
             _socket: socket,
         }
     }
-    pub(super) async fn wait(
+    pub(crate) async fn wait(
         &mut self,
         ready: impl FnMut(&RecorderSnapshot) -> bool,
     ) -> RecorderSnapshot {
@@ -108,7 +108,7 @@ impl Room {
             )
         })
     }
-    pub(super) async fn close(self) {
+    pub(crate) async fn close(self) {
         self.shutdown.send_replace(true);
         self.core.send(Command::Shutdown).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), self.actor)
@@ -118,7 +118,7 @@ impl Room {
     }
 }
 
-pub(super) fn record_pcm(
+pub(crate) fn record_pcm(
     control: audio_source::Control,
     settings: crate::audio_worker::Settings,
     check: impl Fn() -> audio_source::Result<()>,

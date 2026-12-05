@@ -18,6 +18,8 @@ pub(crate) mod ios_camera;
 #[cfg(any(target_os = "ios", test))]
 mod ios_input;
 #[cfg(any(target_os = "ios", test))]
+pub(crate) use ios_input::InputChange as IosInputChange;
+#[cfg(any(target_os = "ios", test))]
 mod ios_playback;
 #[cfg(any(target_os = "ios", test))]
 mod ios_screen;
@@ -68,6 +70,8 @@ pub(crate) struct Choices {
     active_android_cameras: Vec<Weak<super::android_camera::Room>>,
     #[cfg(any(target_os = "ios", test))]
     active_ios_cameras: Vec<Weak<ios_camera::Room>>,
+    #[cfg(any(target_os = "ios", test))]
+    active_ios_inputs: Vec<Weak<super::ios_audio::scope::Room>>,
     #[cfg(any(target_os = "android", test))]
     android_screen: Option<android_screen::Choice>,
     #[cfg(any(target_os = "macos", test))]
@@ -93,13 +97,13 @@ pub(crate) struct Choices {
     #[cfg(any(target_os = "ios", test))]
     ios_output: Option<super::ios_audio::scope::Output>,
     #[cfg(any(target_os = "ios", test))]
+    active_ios_playback: Option<ios_playback::Bound>,
+    #[cfg(any(target_os = "ios", test))]
+    active_ios_output: Option<super::ios_audio::scope::Room>,
+    #[cfg(any(target_os = "ios", test))]
     ios_screen: ios_screen::Choice,
 }
 pub(crate) struct Consent {
-    #[cfg(any(target_os = "ios", test))]
-    ios_inputs: Vec<super::ios_audio::scope::Room>,
-    #[cfg(any(target_os = "ios", test))]
-    ios_output: Option<super::ios_audio::scope::Room>,
     #[cfg(any(target_os = "ios", test))]
     ios_output_end: Option<Arc<ios_playback::Grant>>,
     #[cfg(any(target_os = "ios", test))]
@@ -113,7 +117,7 @@ pub(crate) struct Consent {
 impl Consent {
     #[cfg(any(target_os = "ios", test))]
     pub(crate) async fn close_ios_playback(&self) {
-        if let Some(grant) = &self.ios_output_end {
+        if let Some(grant) = self.ios_output_end.as_ref().filter(|grant| grant.needs_end()) {
             grant.wait_ended().await;
         }
     }
@@ -144,17 +148,17 @@ impl Drop for Consent {
         // Revoke factories before unlocking/reusing this room's selection.
         // This is Rust-only cancellation, with no native calls under the lock.
         #[cfg(any(target_os = "ios", test))]
-        let output_unconfirmed = {
-            let pending = self.ios_output_end.as_ref().is_some_and(|g| !g.ended());
-            self.ios_inputs.clear();
-            self.ios_output.take();
-            pending
-        };
+        let output_unconfirmed = self.ios_output_end.as_ref().is_some_and(|g| g.needs_end() && !g.ended());
         #[cfg(not(any(target_os = "ios", test)))]
         let output_unconfirmed = false;
         let mut choices = self.selection.lock().unwrap();
         #[cfg(any(target_os = "ios", test))]
-        choices.revoke_ios_cameras();
+        {
+            choices.revoke_ios_cameras();
+            choices.revoke_ios_inputs();
+            choices.revoke_ios_room_playback();
+            choices.active_ios_output.take();
+        }
         #[cfg(any(target_os = "android", test))]
         {
             choices.revoke_android_cameras();
@@ -246,9 +250,8 @@ pub(crate) fn freeze(selection: Selection) -> Option<(Vec<Spec>, Consent)> {
         #[cfg(any(target_os = "ios", test))]
         let ios_audio = {
             let inputs = choices.bind_ios_inputs();
-            let output = choices.ios_output.as_mut().map(|output| output.bind());
-            let ended = choices.bind_ios_playback(&inputs, output.as_ref());
-            (inputs, output, ended)
+            choices.active_ios_output = choices.ios_output.as_mut().map(|output| output.bind());
+            choices.bind_ios_playback(&inputs)
         };
         #[cfg(not(any(target_os = "ios", test)))]
         let ios_audio = ();
@@ -263,11 +266,7 @@ pub(crate) fn freeze(selection: Selection) -> Option<(Vec<Spec>, Consent)> {
         specs,
         Consent {
             #[cfg(any(target_os = "ios", test))]
-            ios_inputs: ios_audio.0,
-            #[cfg(any(target_os = "ios", test))]
-            ios_output: ios_audio.1,
-            #[cfg(any(target_os = "ios", test))]
-            ios_output_end: ios_audio.2,
+            ios_output_end: ios_audio,
             #[cfg(any(target_os = "ios", test))]
             ios_screen: None,
             selection,
@@ -372,6 +371,8 @@ impl Choices {
             Kind::Input => Spec::Audio {
                 #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                 device_id: Some(id.as_str().into()),
+                #[cfg(all(target_os = "ios", not(test)))]
+                device_id: None,
                 live_source: Some(
                     Microphone::selected(id.clone())
                         .map_err(|e| e.to_string())?
@@ -558,7 +559,7 @@ impl Choices {
         #[cfg(not(any(windows, target_os = "macos", target_os = "android", test)))]
         let room_device = false;
         #[cfg(any(target_os = "ios", test))]
-        let room_device = room_device && !self.is_ios_original_camera(index);
+        let room_device = room_device && !self.is_ios_original_camera(index) && !self.is_ios_input(index);
         self.remove_entry(index, room_device)
     }
     fn remove_entry(&mut self, index: usize, room_device: bool) -> Result<(), String> {
@@ -1125,13 +1126,13 @@ impl Choices {
                         .with_original_mute(self.original_video_mute.clone())
                     }
                     Spec::Audio {
-                        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                         device_id,
                         source,
                         live_source,
                         ..
                     } => Spec::Audio {
-                        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                         device_id,
                         source,
                         live_source: live_source.filter(|_| live_microphone == Some(s.id.as_str())),

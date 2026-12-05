@@ -10,6 +10,7 @@ pub(crate) mod duplex;
 pub(crate) mod playback;
 
 struct Data {
+    selected_uid: String,
     calls: Mutex<Vec<&'static str>>,
     failures: Mutex<Vec<&'static str>>,
     authorized: AtomicBool,
@@ -23,12 +24,16 @@ struct Data {
 }
 impl Data {
     fn new() -> Arc<Self> {
+        Self::for_input("private-selected-input")
+    }
+    fn for_input(uid: &str) -> Arc<Self> {
         Arc::new(Self {
+            selected_uid: uid.to_owned(),
             calls: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
             authorized: AtomicBool::new(true),
             idle: AtomicBool::new(true),
-            route: Mutex::new(("private-selected-input".into(), 1, 48000.0, 2, true)),
+            route: Mutex::new((uid.into(), 1, 48000.0, 2, true)),
             signal: Mutex::new(None),
             category_event: Mutex::new(None),
             route_event: AtomicBool::new(false),
@@ -84,7 +89,7 @@ impl Backend for Fake {
         self.0.step("activate")
     }
     fn select(&mut self, uid: &str) -> Result<()> {
-        assert_eq!(uid, "private-selected-input");
+        assert_eq!(uid, self.0.selected_uid);
         self.0.step("select")
     }
     fn inputs(&self) -> Result<Inventory> {

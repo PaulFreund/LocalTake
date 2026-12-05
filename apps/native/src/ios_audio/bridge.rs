@@ -154,6 +154,22 @@ pub(crate) struct Client {
     run: Run,
 }
 impl Client {
+    /// A quiescent input has neither an outstanding admission nor a
+    /// reservation held by a Source that has yet to join.
+    pub(super) fn input_released(&self) -> bool {
+        let state = self.wire.state();
+        let pending = state.pending.as_ref().is_some_and(|request| {
+            matches!(
+                request.phase.load(Ordering::Acquire),
+                WAITING | PROCESSING | ANSWERED | CLAIMED
+            )
+        });
+        !pending
+            && state
+                .active
+                .as_ref()
+                .is_none_or(|(_, access)| !access.source_pending())
+    }
     /// Rust-only lifecycle/cancellation admission; never runs a native job.
     pub(super) fn current(&self) -> bool {
         self.wire.check().is_ok()
@@ -348,6 +364,12 @@ pub(crate) struct Owner<B: session::Backend> {
     wire: Arc<Wire>,
     busy: Cell<bool>,
 }
+struct Busy<'a>(&'a Cell<bool>);
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
 impl<B: session::Backend> Owner<B> {
     pub(crate) fn new(
         sources: Sources<B>,
@@ -393,17 +415,18 @@ impl<B: session::Backend> Owner<B> {
         self.wire.state().close(None);
         self.service()
     }
+    pub(super) fn input_inventory(&self) -> session::Result<Option<crate::devices::Inventory>> {
+        if self.busy.replace(true) {
+            return Err(session::Error::Busy);
+        }
+        let _busy = Busy(&self.busy);
+        self.sources.borrow().input_inventory()
+    }
     pub(crate) fn service(&self) -> Result<Close> {
         if self.busy.replace(true) {
             return Ok(Close::Pending);
         }
-        struct Guard<'a>(&'a Cell<bool>);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _guard = Guard(&self.busy);
+        let _guard = Busy(&self.busy);
         // An answered output grant must remain alive until its worker claims it
         // or cancels. Do not reap its unused session to prepare a later input.
         let output_in_flight = self

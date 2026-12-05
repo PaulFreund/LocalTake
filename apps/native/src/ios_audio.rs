@@ -3,6 +3,8 @@
 use super::{StudioWindow, device_ui::DeviceUi, devices::Inventory};
 use localtake_native_core::Lifecycle;
 use slint::ComponentHandle;
+#[cfg(any(target_os = "ios", test))]
+use std::time::Duration;
 use std::{cell::RefCell, rc::Rc};
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod bridge;
@@ -131,6 +133,8 @@ pub(crate) struct Ui<P: Backend> {
     devices: Rc<DeviceUi>,
     lifecycle: Lifecycle,
     sources: Option<Rc<selection::Choices>>,
+    #[cfg(any(target_os = "ios", test))]
+    input_change: slint::Timer,
 }
 /// Normal iOS source/receive consent UI, sharing main's selection and close owner.
 /// Binding performs no native query, permission request or audio activation.
@@ -165,12 +169,18 @@ pub(crate) fn bind_sources_with<P: Backend>(
 ) -> Rc<Ui<P>> {
     let ui = bind_inner(app, devices, lifecycle, backend, Some(sources));
     app.set_ios_audio_candidate(true);
+    #[cfg(any(target_os = "ios", test))]
+    app.set_ios_room_inputs_supported(
+        ui.sources
+            .as_ref()
+            .is_some_and(|sources| sources.room_devices_supported()),
+    );
     app.set_microphone_permission_status("iOS-Mikrofonzugriff noch nicht geprüft. Zugriff erlauben, verfügbare Eingänge prüfen und vor jedem Raumöffnen ausdrücklich auswählen. Die Auswahl startet keine Aufnahme.".into());
     let weak = Rc::downgrade(&ui);
     app.on_ios_audio_selection_changed(move || {
         if let Some(ui) = weak.upgrade() {
-            if let (Some(sources), Some(app)) = (&ui.sources, ui.window.upgrade()) {
-                sources.render(&app);
+            if let Some(app) = ui.window.upgrade() {
+                ui.render_inputs(&app);
             }
         }
     });
@@ -235,6 +245,8 @@ fn bind_inner<P: Backend>(
         devices,
         lifecycle,
         sources,
+        #[cfg(any(target_os = "ios", test))]
+        input_change: slint::Timer::default(),
     });
     app.set_devices_supported(true);
     app.set_microphone_selection_supported(false);
@@ -292,8 +304,8 @@ fn bind_inner<P: Backend>(
 }
 impl<P: Backend> Ui<P> {
     fn render_inputs(&self, app: &StudioWindow) {
-        if let Some(sources) = &self.sources {
-            sources.render(app);
+        if self.sources.is_some() {
+            self.devices.selected(app);
         }
     }
     fn reset_inputs(&self, app: &StudioWindow) -> bool {
@@ -317,14 +329,15 @@ impl<P: Backend> Ui<P> {
         }
         true
     }
-    fn choose_input(&self, source: Option<i32>, device: i32) {
+    fn choose_input(self: &Rc<Self>, source: Option<i32>, device: i32) {
         let Some(app) = self.window.upgrade() else {
             return;
         };
         let Some(sources) = &self.sources else {
             return;
         };
-        if !self.idle(&app) {
+        let in_room = self.room_editable(&app);
+        if !(self.idle(&app) || in_room) {
             return;
         }
         self.refresh();
@@ -332,6 +345,11 @@ impl<P: Backend> Ui<P> {
             app.set_source_error(
                 "Mikrofonzugriff erlauben und verfügbare iOS-Eingänge erneut prüfen.".into(),
             );
+            return;
+        }
+        #[cfg(any(target_os = "ios", test))]
+        if in_room {
+            self.stage_room_input(&app, source, Some(device));
             return;
         }
         app.set_devices_busy(true);
@@ -353,13 +371,18 @@ impl<P: Backend> Ui<P> {
         app.set_source_error(result.err().unwrap_or_default().into());
         self.refresh();
     }
-    fn remove_input(&self, index: Option<i32>) {
+    fn remove_input(self: &Rc<Self>, index: Option<i32>) {
         let Some(app) = self.window.upgrade() else {
             return;
         };
         let Some(sources) = &self.sources else {
             return;
         };
+        #[cfg(any(target_os = "ios", test))]
+        if index.is_some() && self.room_editable(&app) {
+            self.stage_room_input(&app, index, None);
+            return;
+        }
         if !self.idle(&app) {
             return;
         }
@@ -373,6 +396,59 @@ impl<P: Backend> Ui<P> {
         app.set_source_error(result.err().unwrap_or_default().into());
         self.refresh();
     }
+    #[cfg(any(target_os = "ios", test))]
+    fn stage_room_input(
+        self: &Rc<Self>,
+        app: &StudioWindow,
+        source: Option<i32>,
+        device: Option<i32>,
+    ) {
+        let sources = self.sources.as_ref().unwrap();
+        if let Err(message) = sources.stage_room_input(source, device) {
+            app.set_source_error(message.into());
+            return;
+        }
+        app.set_source_error("".into());
+        app.set_ios_input_changing(true);
+        self.render_inputs(app);
+        if self.advance_room_input() {
+            let weak = Rc::downgrade(self);
+            self.input_change.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(20),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        if !ui.advance_room_input() {
+                            ui.input_change.stop();
+                        }
+                    }
+                },
+            );
+        }
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn advance_room_input(&self) -> bool {
+        let Some(app) = self.window.upgrade() else {
+            return false;
+        };
+        let sources = self.sources.as_ref().unwrap();
+        let result = sources.advance_room_change(|| {
+            let status = self.requests.status();
+            !status.closed
+                && !status.pending
+                && !status.process_busy
+                && self.backend.snapshot().granted()
+        });
+        if matches!(result, Ok(false)) {
+            app.set_ios_input_changing(true);
+            return true;
+        }
+        app.set_ios_input_changing(false);
+        app.set_source_error(result.err().unwrap_or_default().into());
+        self.render_inputs(&app);
+        self.refresh();
+        false
+    }
     fn active_inputs(&self) {
         let status = self.requests.status();
         if status.pending || status.process_busy {
@@ -381,7 +457,8 @@ impl<P: Backend> Ui<P> {
         let Some(app) = self.window.upgrade() else {
             return;
         };
-        if !self.idle(&app) || !app.get_active_input_query_supported() {
+        let in_room = self.room_editable(&app);
+        if !(self.idle(&app) || in_room) || !app.get_active_input_query_supported() {
             return;
         }
         if !self.backend.snapshot().granted() {
@@ -390,6 +467,33 @@ impl<P: Backend> Ui<P> {
             return;
         }
         let generation = self.lifecycle.interruption_count();
+        #[cfg(any(target_os = "ios", test))]
+        if in_room {
+            let sources = self.sources.as_ref().unwrap();
+            app.set_devices_busy(true);
+            let result = sources.room_inputs();
+            app.set_devices_busy(false);
+            if self.requests.status().closed {
+                return;
+            }
+            if self.lifecycle.is_suspended()
+                || self.lifecycle.interruption_count() != generation
+                || !self.backend.snapshot().granted()
+            {
+                sources.invalidate();
+            } else {
+                match result {
+                    Ok(list) => {
+                        sources.publish(&list, generation);
+                        self.devices.present(&app, list);
+                        app.set_source_error("".into());
+                    }
+                    Err(message) => app.set_source_error(message.into()),
+                }
+            }
+            self.refresh();
+            return;
+        }
         if !self.reset_inputs(&app) {
             return;
         }
@@ -423,11 +527,26 @@ impl<P: Backend> Ui<P> {
         self.refresh();
     }
     fn idle(&self, app: &StudioWindow) -> bool {
+        self.available(app) && !app.get_connected() && !app.get_source_choice_locked()
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn room_editable(&self, app: &StudioWindow) -> bool {
+        app.get_source_choice_locked()
+            && matches!(app.get_recording_phase(), 0 | 2)
+            && self.available(app)
+            && self
+                .sources
+                .as_ref()
+                .is_some_and(|sources| sources.room_editable())
+    }
+    #[cfg(not(any(target_os = "ios", test)))]
+    fn room_editable(&self, _app: &StudioWindow) -> bool {
+        false
+    }
+    fn available(&self, app: &StudioWindow) -> bool {
         !self.requests.status().closed
             && !self.lifecycle.is_suspended()
-            && !app.get_connected()
             && !app.get_busy()
-            && !app.get_source_choice_locked()
             && !app.get_screen_handover_pending()
             && !app.get_devices_busy()
             && !app.get_export_running()
@@ -459,6 +578,8 @@ impl<P: Backend> Ui<P> {
             app.set_microphone_selection_supported(
                 !pending && snapshot.granted() && sources.current(),
             );
+            #[cfg(any(target_os = "ios", test))]
+            app.set_ios_input_changing(sources.room_change_pending());
         }
         app.set_microphone_permission_request_visible(
             snapshot.requestable() && !pending && !status.process_closed,
@@ -519,6 +640,8 @@ impl<P: Backend> Ui<P> {
         }
     }
     pub(crate) fn shutdown(&self) {
+        #[cfg(any(target_os = "ios", test))]
+        self.input_change.stop();
         self.requests.shutdown();
         if let Some(sources) = &self.sources {
             sources.shutdown();
@@ -526,6 +649,7 @@ impl<P: Backend> Ui<P> {
         if self.sources.is_some() {
             if let Some(app) = self.window.upgrade() {
                 app.set_microphone_selection_supported(false);
+                app.set_ios_input_changing(false);
             }
         }
         let handle = self.keepalive.borrow_mut().take();

@@ -451,6 +451,10 @@ impl Default for Controls {
     }
 }
 impl Controls {
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn change_signal(&self) -> Arc<Notify> {
+        self.changed.clone()
+    }
     pub(crate) fn start_on(self) -> Self {
         self.state.lock().unwrap().start_on = true;
         self

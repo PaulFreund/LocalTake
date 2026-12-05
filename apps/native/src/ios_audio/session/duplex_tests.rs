@@ -54,8 +54,11 @@ impl Backend for Duplex {
 }
 impl Fixture {
     pub(crate) fn new() -> Self {
+        Self::for_input("private-selected-input")
+    }
+    pub(crate) fn for_input(uid: &str) -> Self {
         Self {
-            data: Data::new(),
+            data: Data::for_input(uid),
             occupied: slot(),
             output: Arc::new(Mutex::new((
                 "private-system-output".into(),
@@ -69,7 +72,7 @@ impl Fixture {
     pub(crate) fn prepare(&self, life: Lifecycle) -> Result<Owner<impl Backend + use<>>> {
         let (data, output) = (self.data.clone(), self.output.clone());
         Owner::prepare_with(
-            "private-selected-input".into(),
+            self.data.selected_uid.clone(),
             life,
             self.occupied.clone(),
             move |signal| {
@@ -81,6 +84,11 @@ impl Fixture {
     }
     pub(crate) fn count(&self, step: &str) -> usize {
         self.data.count(step)
+    }
+    pub(crate) fn set_input_format(&self, sample_rate: f64, channels: isize) {
+        let mut route = self.data.route.lock().unwrap();
+        route.2 = sample_rate;
+        route.3 = channels;
     }
     pub(crate) fn occupied(&self) -> bool {
         self.occupied.load(Ordering::Acquire)

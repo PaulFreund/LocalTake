@@ -9,8 +9,11 @@ use crate::{
     devices::{Device, Inventory},
     ios_audio::{
         self, bridge,
-        scope::Input,
-        session::{self, Close, tests::duplex::Fixture},
+        scope::{Input, Output},
+        session::{
+            self, Close,
+            tests::{duplex::Fixture, playback::Fixture as OutputFixture},
+        },
         sources::Sources,
     },
     media_recorder::Spec,
@@ -32,6 +35,7 @@ use std::{
 };
 
 const UID: &str = "private-selected-input";
+const NEXT_UID: &str = "private-next-input";
 struct SoftwareOnly(Rc<Cell<usize>>);
 impl Platform for SoftwareOnly {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
@@ -44,6 +48,21 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + 'static,
 {
+    on_software_main(test, false);
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn headless_with_recorder<F, Fut>(test: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    on_software_main(test, true);
+}
+fn on_software_main<F, Fut>(test: F, threaded_recorder: bool)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
     static MAIN: Mutex<()> = Mutex::new(());
     let _main = MAIN.lock().unwrap_or_else(|e| e.into_inner());
     thread::Builder::new()
@@ -51,11 +70,14 @@ where
         .spawn(move || {
             let windows = Rc::new(Cell::new(0));
             slint::platform::set_platform(Box::new(SoftwareOnly(windows.clone()))).unwrap();
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(test());
+            let mut runtime = if threaded_recorder {
+                let mut builder = tokio::runtime::Builder::new_multi_thread();
+                builder.worker_threads(2);
+                builder
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+            };
+            runtime.enable_all().build().unwrap().block_on(test());
             assert_eq!(
                 windows.get(),
                 1,
@@ -134,7 +156,19 @@ impl<B: session::Backend> Link for Bound<B> {
 struct Record {
     link: Rc<dyn Link>,
     client: bridge::Client,
-    fixture: Fixture,
+    fixture: SessionFixture,
+}
+enum SessionFixture {
+    Duplex(Fixture),
+    Output(OutputFixture),
+}
+impl SessionFixture {
+    fn occupied(&self) -> bool {
+        match self {
+            Self::Duplex(fixture) => fixture.occupied(),
+            Self::Output(fixture) => fixture.occupied(),
+        }
+    }
 }
 pub(super) struct Driver {
     selection: Selection,
@@ -144,13 +178,23 @@ pub(super) struct Driver {
     pub(super) input_end: Arc<Gate>,
     pub(super) installs: Cell<usize>,
     live_fixture: bool,
+    room_changes: bool,
     pub(super) capture_starts: Arc<AtomicUsize>,
     pub(super) source_ends: Arc<AtomicUsize>,
     main: thread::ThreadId,
 }
 impl Driver {
     pub(super) fn fixture(&self, index: usize) -> Fixture {
-        self.records.borrow()[index].fixture.clone()
+        match &self.records.borrow()[index].fixture {
+            SessionFixture::Duplex(fixture) => fixture.clone(),
+            SessionFixture::Output(_) => panic!("expected a duplex fixture"),
+        }
+    }
+    pub(super) fn output_fixture(&self, index: usize) -> OutputFixture {
+        match &self.records.borrow()[index].fixture {
+            SessionFixture::Duplex(_) => panic!("expected an output-only fixture"),
+            SessionFixture::Output(fixture) => fixture.clone(),
+        }
     }
     pub(super) fn pump(&self) {
         let links: Vec<_> = self
@@ -180,30 +224,34 @@ impl Driver {
             "native boundary under selection mutex"
         );
     }
-}
-impl Owner for Driver {
-    fn choose(&self, selection: &Selection, uid: String, label: String) -> Result<(), String> {
+    fn install_input(&self, uid: String) -> Result<Input, String> {
         self.outside_choice_lock();
-        assert_eq!(uid, UID);
+        assert!(uid == UID || (self.room_changes && uid == NEXT_UID));
         assert!(self.current.get().is_none());
         assert!(
             self.records.borrow().iter().all(|r| !r.fixture.occupied()),
             "old actual session still owns input/output"
         );
-        let fixture = Fixture::new();
+        let fixture = Fixture::for_input(&uid);
+        if uid == NEXT_UID {
+            fixture.set_input_format(44_100.0, 1);
+        }
         let seen = fixture.clone();
-        let choices = selection.clone();
+        let choices = self.selection.clone();
+        let expected = uid.clone();
         let main = self.main;
         let sources = Sources::new(uid, self.life.clone(), move |uid, life| {
             assert_eq!(thread::current().id(), main);
             assert!(choices.try_lock().is_ok());
-            assert_eq!(uid, UID);
+            assert_eq!(uid, expected);
             seen.prepare(life)
         })
         .map_err(|e| e.to_string())?;
         let (send, receive) = mpsc::sync_channel(1);
         let ending = self.input_end.clone();
         let live_fixture = self.live_fixture;
+        #[cfg(any(windows, target_os = "macos"))]
+        let room_changes = self.room_changes;
         let starts = self.capture_starts.clone();
         let ends = self.source_ends.clone();
         let (owner, client) = bridge::Owner::new(
@@ -212,6 +260,19 @@ impl Owner for Driver {
             Arc::new(move |wake| send.try_send(wake).map_err(|_| ())),
             Arc::new(move |control: Control, access| {
                 access.check()?;
+                #[cfg(any(windows, target_os = "macos"))]
+                if room_changes && matches!(&control.plan, audio_source::Capture::Recording(_)) {
+                    let result = crate::media_recorder::device_test_room::record_pcm(
+                        control,
+                        access.settings(),
+                        || access.check(),
+                    );
+                    if !ending.wait() {
+                        return Err(audio_source::Error::Release("synthetic input end", -1));
+                    }
+                    ends.fetch_add(1, Ordering::AcqRel);
+                    return result;
+                }
                 if !control.prepared(Format::float(access.settings())?)? {
                     return Ok(());
                 }
@@ -251,18 +312,38 @@ impl Owner for Driver {
         )
         .map_err(|e| e.to_string())?;
         let link: Rc<dyn Link> = Rc::new(Bound { owner, receive });
+        self.add_record(link, client.clone(), SessionFixture::Duplex(fixture));
+        Ok(Input::new(client))
+    }
+    fn add_record(&self, link: Rc<dyn Link>, client: bridge::Client, fixture: SessionFixture) {
         let index = self.records.borrow().len();
         self.records.borrow_mut().push(Record {
             link,
-            client: client.clone(),
+            client,
             fixture,
         });
         self.current.set(Some(index));
         self.installs.set(self.installs.get() + 1);
-        selection
-            .lock()
-            .unwrap()
-            .add_ios_input(Input::new(client), label)
+    }
+    fn try_retire(&self) -> Result<bool, String> {
+        self.outside_choice_lock();
+        let Some(index) = self.current.get() else {
+            return Ok(true);
+        };
+        let link = self.records.borrow()[index].link.clone();
+        match link.close().map_err(|e| e.to_string())? {
+            Close::Pending => Ok(false),
+            Close::Closed => {
+                self.current.set(None);
+                Ok(true)
+            }
+        }
+    }
+}
+impl Owner for Driver {
+    fn choose(&self, selection: &Selection, uid: String, label: String) -> Result<(), String> {
+        let input = self.install_input(uid)?;
+        selection.lock().unwrap().add_ios_input(input, label)
     }
     fn revoke(&self) {
         self.outside_choice_lock();
@@ -271,20 +352,55 @@ impl Owner for Driver {
         }
     }
     fn retire(&self) -> Result<(), String> {
-        self.outside_choice_lock();
-        let Some(index) = self.current.get() else {
-            return Ok(());
-        };
-        let link = self.records.borrow()[index].link.clone();
-        match link.close().map_err(|e| e.to_string())? {
-            Close::Pending => {
-                Err("Originale iOS-Quelle oder Ausgabe noch nicht bestätigt beendet.".into())
-            }
-            Close::Closed => {
-                self.current.set(None);
-                Ok(())
-            }
+        if self.try_retire()? {
+            Ok(())
+        } else {
+            Err("Originale iOS-Quelle oder Ausgabe noch nicht bestätigt beendet.".into())
         }
+    }
+    fn room_devices_supported(&self) -> bool {
+        self.room_changes
+    }
+    fn room_inputs(&self) -> Result<Inventory, String> {
+        self.outside_choice_lock();
+        Ok(inventory(self.room_changes))
+    }
+    fn retire_room_audio(&self) -> Result<bool, String> {
+        self.outside_choice_lock();
+        if self
+            .current
+            .get()
+            .is_some_and(|index| !self.records.borrow()[index].client.input_released())
+        {
+            return Ok(false);
+        }
+        self.try_retire()
+    }
+    fn room_input(&self, uid: String) -> Result<Input, String> {
+        self.install_input(uid)
+    }
+    fn room_output(&self) -> Result<Output, String> {
+        self.outside_choice_lock();
+        assert!(self.current.get().is_none());
+        assert!(self.records.borrow().iter().all(|r| !r.fixture.occupied()));
+        let fixture = OutputFixture::new();
+        let seen = fixture.clone();
+        let sources = Sources::playback(self.life.clone(), move |life| seen.prepare(life)).unwrap();
+        let (send, receive) = mpsc::sync_channel(1);
+        let (owner, client) = bridge::Owner::new(
+            sources,
+            self.life.clone(),
+            Arc::new(move |wake| send.try_send(wake).map_err(|_| ())),
+            Arc::new(|_, _| panic!("receive-only has no input")),
+        )
+        .map_err(|e| e.to_string())?;
+        let output = Output::new(client.clone())?;
+        self.add_record(
+            Rc::new(Bound { owner, receive }),
+            client,
+            SessionFixture::Output(fixture),
+        );
+        Ok(output)
     }
 }
 #[derive(Clone)]
@@ -292,6 +408,7 @@ pub(super) struct PermissionSource {
     pub(super) granted: Rc<Cell<bool>>,
     pub(super) reads: Rc<Cell<usize>>,
     pub(super) queries: Rc<Cell<usize>>,
+    room_changes: bool,
 }
 impl ios_audio::Backend for PermissionSource {
     type KeepAlive = ();
@@ -314,23 +431,30 @@ impl ios_audio::Backend for PermissionSource {
         panic!("no native permission dialog");
     }
     fn inventory(&self) -> Inventory {
-        inventory()
+        inventory(self.room_changes)
     }
     fn active_inputs(&self, _: Lifecycle) -> Inventory {
         self.queries.set(self.queries.get() + 1);
-        inventory()
+        inventory(self.room_changes)
     }
 }
-fn inventory() -> Inventory {
+fn inventory(room_changes: bool) -> Inventory {
     Inventory {
-        devices: vec![Device {
-            id: UID.into(),
-            label: "Synthetic room microphone".into(),
+        devices: [
+            (UID, "Synthetic room microphone"),
+            (NEXT_UID, "Synthetic spare microphone"),
+        ]
+        .into_iter()
+        .take(if room_changes { 2 } else { 1 })
+        .map(|(uid, label)| Device {
+            id: uid.into(),
+            label: label.into(),
             kind: Kind::Input,
             is_default: false,
             audio_format: None,
             issue: None,
-        }],
+        })
+        .collect(),
         issues: vec![],
     }
 }
@@ -373,6 +497,12 @@ impl Harness {
         Self::with_lifecycle(Lifecycle::default(), false)
     }
     pub(super) fn with_lifecycle(life: Lifecycle, live_fixture: bool) -> Self {
+        Self::build(life, live_fixture, false)
+    }
+    pub(super) fn room_changes() -> Self {
+        Self::build(Lifecycle::default(), false, true)
+    }
+    fn build(life: Lifecycle, live_fixture: bool, room_changes: bool) -> Self {
         let app = StudioWindow::new().unwrap();
         let selection: Selection = Default::default();
         let driver = Rc::new(Driver {
@@ -383,6 +513,7 @@ impl Harness {
             input_end: Arc::default(),
             installs: Cell::new(0),
             live_fixture,
+            room_changes,
             capture_starts: Arc::default(),
             source_ends: Arc::default(),
             main: thread::current().id(),
@@ -391,6 +522,7 @@ impl Harness {
             granted: Rc::new(Cell::new(true)),
             reads: Rc::new(Cell::new(0)),
             queries: Rc::new(Cell::new(0)),
+            room_changes,
         };
         let controls = playback::Controls::default();
         let devices = device_ui::bind_with_playback(&app, selection.clone(), controls.clone());
