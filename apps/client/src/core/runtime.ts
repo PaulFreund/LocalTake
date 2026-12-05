@@ -462,6 +462,7 @@ export class StudioRuntime extends EventTarget {
         ) / 1000,
       ),
     );
+    const cameraTrack = this.capture.cameraTrack;
     if (
       this.room.send({
         type: "diag",
@@ -473,7 +474,7 @@ export class StudioRuntime extends EventTarget {
               ?.label,
           ),
           camera: label(
-            this.capture.sources.find((source) => source.kind === "video")
+            this.capture.sources.find((source) => source.track === cameraTrack)
               ?.label,
           ),
           output: label(this.output.device?.label ?? "Systemstandard"),
@@ -898,9 +899,13 @@ export class StudioRuntime extends EventTarget {
     this.changed();
   }
   async devicesRefresh(checkOutput = false) {
+    const selectionRevision = checkOutput
+      ? this.output.selectionRevision
+      : undefined;
     try {
       this.devices = await this.capture.devices();
-      if (checkOutput) void this.output.checkInventory(this.devices);
+      if (selectionRevision !== undefined)
+        void this.output.checkInventory(this.devices, selectionRevision);
       this.changed();
     } catch {
       /* secure context / permission shown by preflight */

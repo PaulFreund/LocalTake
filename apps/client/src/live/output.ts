@@ -6,8 +6,13 @@ export class PlaybackOutput {
   error = "";
   private readonly players = new Set<HTMLMediaElement>();
   private routing = Promise.resolve();
+  private revision = 0;
 
   constructor(private readonly changed: () => void) {}
+
+  get selectionRevision() {
+    return this.revision;
+  }
 
   get supported() {
     return (
@@ -61,6 +66,7 @@ export class PlaybackOutput {
         try {
           await this.apply(next);
           this.device = next;
+          this.revision++;
         } catch (error) {
           await this.restore(this.device, error);
         }
@@ -73,9 +79,13 @@ export class PlaybackOutput {
     }
   }
 
-  checkInventory(devices: readonly MediaDeviceInfo[]) {
+  checkInventory(
+    devices: readonly MediaDeviceInfo[],
+    revision = this.selectionRevision,
+  ) {
     const selected = this.device;
     if (
+      revision === this.selectionRevision &&
       selected &&
       !devices.some(
         (device) =>
@@ -84,7 +94,8 @@ export class PlaybackOutput {
       )
     ) {
       return this.route(async () => {
-        if (this.device !== selected) return;
+        if (this.device !== selected || revision !== this.selectionRevision)
+          return;
         await this.restore(
           null,
           new Error("Das gewählte Gerät ist nicht mehr verfügbar."),

@@ -818,21 +818,22 @@ export class RecordingSession extends EventTarget {
     };
   }
   marker(marker: TakeMarker) {
-    if (!this.timing) return Promise.resolve(false);
-    return this.event(
-      "marker",
-      {
-        formatVersion: 1,
-        localMs: this.timelineStartMs + marker.seconds * 1000,
-        recordingId: this.meta.recordingId,
-        markerId: marker.id,
-        kind: marker.kind,
-        name: marker.name ?? "",
-        seconds: marker.seconds,
-        by: marker.by,
-      },
-      marker.id,
-    );
+    if (!this.timing || this.stopping) return Promise.resolve(false);
+    const recording = this.meta;
+    const event = {
+      type: "marker",
+      formatVersion: 1,
+      localMs: this.timelineStartMs + marker.seconds * 1000,
+      recordingId: recording.recordingId,
+      markerId: marker.id,
+      kind: marker.kind,
+      name: marker.name ?? "",
+      seconds: marker.seconds,
+      by: marker.by,
+    };
+    const write = () => this.store.event(recording, event, marker.id);
+    // Keep both attempts in the metadata job awaited by the finalizer.
+    return this.writeMetadata(write().catch(write));
   }
   async event(
     type: string,

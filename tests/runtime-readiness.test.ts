@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { StudioRuntime } from "../apps/client/src/core/runtime.js";
 import { RecordingSession } from "../apps/client/src/recorder/session.js";
+import { CaptureManager } from "../apps/client/src/capture/manager.js";
+import { PlaybackOutput } from "../apps/client/src/live/output.js";
 import { LocalStore } from "../apps/client/src/storage/store.js";
 import { backgroundStorage } from "../apps/client/src/storage/activity.js";
 import type {
@@ -313,6 +315,83 @@ it("rechecks the group deadline after awaiting recorder preparation", async () =
   expect(stop).toHaveBeenCalledOnce();
 });
 
+it("keeps the Web output choice made while an older device inventory was pending", async () => {
+  const { studio } = await groupStart();
+  class Player {
+    sink = "";
+    async setSinkId(id: string) {
+      this.sink = id;
+    }
+  }
+  vi.stubGlobal("HTMLMediaElement", Player);
+  const output = new PlaybackOutput(() => {});
+  const player = new Player();
+  await output.attach(player as unknown as HTMLMediaElement).ready;
+  const old = {
+    kind: "audiooutput",
+    deviceId: "A",
+    label: "Kopfhörer A",
+  } as MediaDeviceInfo;
+  const next = {
+    kind: "audiooutput",
+    deviceId: "B",
+    label: "Kopfhörer B",
+  } as MediaDeviceInfo;
+  await output.select(old);
+  const devices = Promise.withResolvers<MediaDeviceInfo[]>();
+  Object.assign(studio, {
+    output,
+    capture: { devices: () => devices.promise },
+  });
+  const refresh = studio.devicesRefresh(true);
+  await output.select(next);
+  devices.resolve([old]);
+  await refresh;
+  const newcomer = new Player();
+  await output.attach(newcomer as unknown as HTMLMediaElement).ready;
+  expect([player.sink, newcomer.sink]).toEqual(["B", "B"]);
+  await output.checkInventory([old]);
+  expect([player.sink, newcomer.sink]).toEqual(["", ""]);
+});
+
+it("reports the selected camera label in the host diagnostics", async () => {
+  const f = await groupStart();
+  const peers = f.studio.room.state!.peers;
+  const self = peers.find((peer) => peer.id === f.own)!;
+  self.role = "guest";
+  peers.push({ ...self, id: f.other, name: "Host", role: "host" });
+  const capture = Object.create(CaptureManager.prototype);
+  Object.assign(capture, {
+    sources: ["A", "B"].map((id) => ({
+      id,
+      kind: "video",
+      label: `Kamera ${id}`,
+      track: { readyState: "live", id },
+    })),
+    selectedCamera: "B",
+  });
+  Object.assign(f.studio, {
+    capture,
+    mesh: { remotes: new Map() },
+    output: {},
+    lastPeerDiagnostics: -Infinity,
+  });
+  Object.assign(f.studio.room, {
+    connected: true,
+    diagnosticsSupported: true,
+    clock: { recentRoundTripMs: () => 1 },
+  });
+  (
+    f.studio as unknown as { sendPeerDiagnostics(): void }
+  ).sendPeerDiagnostics();
+  expect(f.send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "diag",
+      diag: expect.objectContaining({ camera: "Kamera B" }),
+    }),
+  );
+});
+
 it.each(["stop", "withdrawal"])(
   "releases an admitted writer after %s before the start timer",
   async (reason) => {
@@ -389,6 +468,61 @@ it("retries a marker after a failed write and deduplicates a committed marker", 
   persist();
   expect(marker).toHaveBeenCalledTimes(2);
   expect(marker).toHaveBeenLastCalledWith(active.markers[0]);
+});
+
+it("retries an in-flight marker with the same identity and time during group stop", async () => {
+  const f = await groupStart();
+  const active = await f.authorize([f.own]);
+  active.markers = [
+    { id: crypto.randomUUID(), kind: "B", seconds: 2, by: f.other },
+  ];
+  const pendingWrite = Promise.withResolvers<void>();
+  const store = f.studio.store!;
+  const event = vi
+    .spyOn(store, "event")
+    .mockReturnValueOnce(pendingWrite.promise)
+    .mockResolvedValue(undefined);
+  const finish = vi.spyOn(store, "finish").mockResolvedValue(undefined);
+  const writer = new RecordingSession(
+    store,
+    new EventTarget() as never,
+    {} as never,
+    [],
+    active.id,
+    f.own,
+    "Gast",
+    f.studio.quality,
+  );
+  Object.assign(writer, {
+    active: true,
+    timelineStartMs: 500,
+    timing: { startMs: 500, stopMs: 500 },
+  });
+  Object.assign(f.studio, {
+    recording: writer,
+    storedMarkers: new WeakMap(),
+    scan: async () => {},
+  });
+  (f.studio as unknown as { storeMarkers(take: RoomTake): void }).storeMarkers(
+    active,
+  );
+  f.studio.room.state!.take = { ...active, phase: "stopping" };
+  const stopping = f.studio.stopLocal();
+  await vi.waitFor(() => expect(writer.status.state).toBe("finalizing"));
+  expect(finish).not.toHaveBeenCalled();
+  pendingWrite.reject(new Error("Transient marker write failure"));
+  await stopping;
+  expect(event).toHaveBeenCalledTimes(2);
+  expect(event.mock.calls[0]).toEqual(event.mock.calls[1]);
+  expect(event.mock.calls[1][1]).toMatchObject({
+    markerId: active.markers[0].id,
+    seconds: 2,
+    localMs: 2500,
+  });
+  expect(finish).toHaveBeenCalledWith(
+    writer.meta,
+    expect.objectContaining({ issues: [] }),
+  );
 });
 
 it("starts the initial check after old originals are manually deleted, preserving their missing state", async () => {
