@@ -8,7 +8,7 @@ impl Choices {
         input: Input,
         label: String,
     ) -> Result<(), String> {
-        self.editable()?;
+        self.mac_device_editable()?;
         if !input.ready() {
             return Err("Mac-Mikrofonwahl ist nicht mehr gültig. Eingang neu auswählen.".into());
         }
@@ -16,7 +16,7 @@ impl Choices {
             if self
                 .entries
                 .get(index)
-                .is_none_or(|s| s.kind != Kind::Input)
+                .is_none_or(|s| s.kind != Kind::Input || s.mac_input.is_none())
             {
                 return Err("Nur einen vorhandenen Mikrofoneingang ersetzen.".into());
             }
@@ -34,8 +34,12 @@ impl Choices {
             );
         }
         let mut choice = Self::choice(Kind::Input, input.id().to_owned(), label)?;
+        choice.device_slot = Some(self.device_slot(Kind::Input, index));
         choice.spec = input.unbound_spec();
         choice.mac_input = Some(input);
+        if self.active_sources.is_some() {
+            Self::bind_mac_input(&mut choice, &mut self.active_mac_inputs);
+        }
         let first = index.is_none();
         if let Some(index) = index {
             self.entries[index] = choice;
@@ -43,6 +47,7 @@ impl Choices {
             self.entries.push(choice);
         }
         self.chosen_for_room(Kind::Input, first);
+        self.publish_sources();
         Ok(())
     }
     /// Local lobby level check of the chosen Mac input (see Input::preview_live).
@@ -54,6 +59,9 @@ impl Choices {
             .map(Input::preview_live)
     }
     pub(crate) fn revoke_mac_inputs(&self) {
+        for room in self.active_mac_inputs.iter().filter_map(Weak::upgrade) {
+            room.revoke();
+        }
         for input in self.entries.iter().filter_map(|s| s.mac_input.as_ref()) {
             input.revoke();
         }
@@ -64,14 +72,17 @@ impl Choices {
             .filter_map(|s| s.mac_input.as_ref())
             .all(Input::ready)
     }
-    pub(super) fn bind_mac_inputs(&mut self) -> Vec<Room> {
-        self.entries
-            .iter_mut()
-            .filter_map(|s| {
-                let room = s.mac_input.as_mut()?.bind();
-                s.spec = room.spec();
-                Some(room)
-            })
-            .collect()
+    pub(super) fn bind_mac_inputs(&mut self) {
+        for choice in &mut self.entries {
+            Self::bind_mac_input(choice, &mut self.active_mac_inputs);
+        }
+    }
+    fn bind_mac_input(choice: &mut Choice, rooms: &mut Vec<Weak<Room>>) {
+        if let Some(input) = &mut choice.mac_input {
+            let room = input.bind_for_room();
+            rooms.retain(|bound| bound.strong_count() != 0);
+            rooms.push(Arc::downgrade(&room));
+            choice.spec = room.scoped_spec();
+        }
     }
 }

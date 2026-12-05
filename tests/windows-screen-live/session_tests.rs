@@ -161,7 +161,7 @@ fn synthetic_choices() -> Selection {
     {
         let mut c = selection.lock().unwrap();
         c.entries.push(Choice {
-            windows_slot: None,
+            device_slot: None,
             android_camera: None,
             mac_input: None,
             macos_camera: None,
@@ -171,7 +171,7 @@ fn synthetic_choices() -> Selection {
             kind: Kind::Camera,
             label: "Synthetic camera".into(),
             spec: Spec::Video {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos", test))]
                 device_id: None,
                 settings: camera_settings,
                 label: String::new(),
@@ -184,7 +184,7 @@ fn synthetic_choices() -> Selection {
             },
         });
         c.entries.push(Choice {
-            windows_slot: None,
+            device_slot: None,
             android_camera: None,
             mac_input: None,
             macos_camera: None,
@@ -194,7 +194,7 @@ fn synthetic_choices() -> Selection {
             kind: Kind::Input,
             label: "Synthetic microphone".into(),
             spec: Spec::Audio {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos", test))]
                 device_id: None,
                 label: String::new(),
                 source: Arc::new(|plan| audio_source::Source::spawn(plan, microphone)),

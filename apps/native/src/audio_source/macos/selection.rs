@@ -1,6 +1,6 @@
 //! Volatile explicit Mac input and one room. No native work while selecting.
 use super::super::{Capture, Error, Result, Settings, Source, State};
-use crate::media_recorder::Spec;
+use crate::media_recorder::{DeviceEndpoint, Spec};
 use localtake_native_core::Lifecycle;
 use std::sync::{
     Arc,
@@ -48,6 +48,7 @@ pub(crate) struct Input {
     admission: Admission,
     builder: Builder,
     used: bool,
+    room_openings: Option<Arc<AtomicBool>>,
 }
 impl Input {
     pub(crate) fn new(
@@ -77,6 +78,7 @@ impl Input {
             admission,
             builder,
             used: false,
+            room_openings: None,
         })
     }
     pub(crate) fn id(&self) -> &str {
@@ -90,7 +92,7 @@ impl Input {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Audio {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", test))]
             device_id: None,
             source: Arc::new(|_| Err(Error::State)),
             live_source: Some(Arc::new(|_| Err(Error::State))),
@@ -112,7 +114,8 @@ impl Input {
         })
     }
     pub(crate) fn bind(&mut self) -> Room {
-        let allowed = Arc::new(AtomicBool::new(self.ready()));
+        let current = self.ready();
+        let allowed = Arc::new(AtomicBool::new(current));
         self.used = true;
         let mut admission = self.admission.clone();
         admission.room = Some(allowed.clone());
@@ -122,12 +125,22 @@ impl Input {
             admission,
             builder: self.builder.clone(),
             allowed,
+            openings: Arc::new(AtomicBool::new(current)),
         }
+    }
+    pub(crate) fn bind_for_room(&mut self) -> Arc<Room> {
+        let room = self.bind();
+        self.room_openings = Some(room.openings.clone());
+        Arc::new(room)
     }
 }
 impl Drop for Input {
     fn drop(&mut self) {
-        self.revoke();
+        match &self.room_openings {
+            // The recorder still owns any active capture on this admission.
+            Some(openings) => openings.store(false, Ordering::Release),
+            None => self.revoke(),
+        }
     }
 }
 pub(crate) struct Room {
@@ -136,9 +149,22 @@ pub(crate) struct Room {
     admission: Admission,
     builder: Builder,
     allowed: Arc<AtomicBool>,
+    openings: Arc<AtomicBool>,
 }
 impl Room {
+    pub(crate) fn revoke(&self) {
+        self.openings.store(false, Ordering::Release);
+        self.allowed.store(false, Ordering::Release);
+        self.admission.revoke();
+    }
+    pub(crate) fn scoped_spec(self: &Arc<Self>) -> Spec {
+        self.spec_with_endpoint(Some(DeviceEndpoint::scoped(&self.id, self.clone())))
+    }
+    #[cfg(test)]
     pub(crate) fn spec(&self) -> Spec {
+        self.spec_with_endpoint(None)
+    }
+    fn spec_with_endpoint(&self, device_id: Option<DeviceEndpoint>) -> Spec {
         let (id, settings, admission, builder) = (
             self.id.clone(),
             self.settings,
@@ -147,29 +173,31 @@ impl Room {
         );
         let (live_id, live_admission, live_builder) =
             (id.clone(), admission.clone(), builder.clone());
+        let mut opening = self.admission.clone();
+        opening.room = Some(self.openings.clone());
+        let live_opening = opening.clone();
         Spec::Audio {
-            #[cfg(windows)]
-            device_id: None,
+            device_id,
             source: Arc::new(move |plan| {
-                admission.check()?;
+                opening.check()?;
                 let result = builder(
                     id.clone(),
                     settings,
                     Capture::Recording(plan),
                     admission.clone(),
                 )?;
-                admission.check()?;
+                opening.check()?;
                 Ok(result)
             }),
             live_source: Some(Arc::new(move |origin| {
-                live_admission.check()?;
+                live_opening.check()?;
                 let result = live_builder(
                     live_id.clone(),
                     settings,
                     Capture::Live(origin),
                     live_admission.clone(),
                 )?;
-                live_admission.check()?;
+                live_opening.check()?;
                 Ok(result)
             })),
             label: String::new(),
@@ -178,8 +206,7 @@ impl Room {
 }
 impl Drop for Room {
     fn drop(&mut self) {
-        self.allowed.store(false, Ordering::Release);
-        self.admission.revoke();
+        self.revoke();
     }
 }
 

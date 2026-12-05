@@ -6,6 +6,10 @@ use crate::{
 use localtake_native_core::originals::{Archive, Completion, Recording, Report};
 use std::{fs, path::PathBuf, sync::atomic::Ordering, time::Duration};
 
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "macos_camera_tests/devices.rs"]
+mod devices;
+
 async fn until(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(4), async {
         while !ready() {
@@ -35,6 +39,7 @@ impl Fixture {
         let (plan, start, stop) = video_source::macos::original_tests::plans(600);
         let probe = Arc::new(Probe::default());
         let spec = Spec::MacCamera {
+            device_id: None,
             live_source: None,
             source: probe.factory(),
             settings: source::settings,

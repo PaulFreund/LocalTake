@@ -167,7 +167,7 @@ impl<P: Backend> PermissionUi<P> {
             return;
         };
         if app.get_busy()
-            || app.get_source_choice_locked()
+            || (app.get_source_choice_locked() && !sources.room_devices(app))
             || app.get_devices_busy()
             || app.get_screen_handover_pending()
         {

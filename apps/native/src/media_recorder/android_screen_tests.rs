@@ -66,6 +66,7 @@ impl Fixture {
             mixed.then(|| Arc::new(video_source::macos::managed_test_source::Probe::default()));
         if let Some(camera) = &camera {
             specs.push(Spec::MacCamera {
+                device_id: None,
                 source: camera.factory(),
                 live_source: None,
                 settings: video_source::macos::managed_test_source::settings,

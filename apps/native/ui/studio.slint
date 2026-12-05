@@ -455,7 +455,7 @@ export component StudioWindow inherits Window {
     callback mark(int);
     callback marker-key(string, bool, bool, bool) -> bool;
     callback save-markers(string, string, string, string, string, string, bool);
-    // Windows cameras and microphones can change during an active take.
+    // Desktop cameras and microphones can change during an active take.
     in property <bool> room-devices-supported;
     private property <bool> room-edit-devices: root.room-devices-supported && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
     in property <bool> can-prepare;

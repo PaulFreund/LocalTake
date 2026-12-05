@@ -74,6 +74,7 @@ impl Fixture {
         if let Some(p) = &companion {
             let codec = video_worker::codec::Synthetic::default();
             specs.push(Spec::MacCamera {
+                device_id: None,
                 live_source: None,
                 source: p.factory(),
                 settings: source::settings,

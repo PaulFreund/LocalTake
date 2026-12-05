@@ -8,7 +8,7 @@ impl Choices {
         camera: MacCamera,
         label: String,
     ) -> Result<(), String> {
-        self.editable()?;
+        self.mac_device_editable()?;
         if !camera.ready() {
             return Err("Mac-Kamera aus der aktuellen Liste erneut auswählen.".into());
         }
@@ -31,9 +31,9 @@ impl Choices {
         {
             return Err("Bisherige Mac-Kamera zuerst entfernen oder ersetzen.".into());
         }
-        let entry = Choice {
-            #[cfg(windows)]
-            windows_slot: None,
+        let in_room = self.active_sources.is_some();
+        let mut entry = Choice {
+            device_slot: Some(self.device_slot(Kind::Camera, index)),
             #[cfg(any(target_os = "macos", test))]
             mac_input: None,
             #[cfg(any(target_os = "android", test))]
@@ -48,13 +48,19 @@ impl Choices {
             spec: camera.unbound_spec(),
             macos_camera: Some(camera),
         };
+        if in_room {
+            Self::bind_macos_camera(&mut entry, &mut self.active_macos_cameras);
+        }
         if let Some(i) = index {
             self.entries[i] = entry;
         } else {
             self.entries.push(entry);
         }
         self.chosen_for_room(Kind::Camera, index.is_none());
-        self.original_video_mute.store(false, Ordering::Release);
+        if !in_room {
+            self.original_video_mute.store(false, Ordering::Release);
+        }
+        self.publish_sources();
         Ok(())
     }
     /// Local lobby preview of the chosen Mac camera (see MacCamera::preview_live).
@@ -66,6 +72,9 @@ impl Choices {
             .map(MacCamera::preview_live)
     }
     pub(crate) fn revoke_macos_cameras(&self) {
+        for room in self.active_macos_cameras.iter().filter_map(Weak::upgrade) {
+            room.revoke();
+        }
         for camera in self.entries.iter().filter_map(|e| e.macos_camera.as_ref()) {
             camera.revoke();
         }
@@ -76,14 +85,17 @@ impl Choices {
             .filter_map(|e| e.macos_camera.as_ref())
             .all(MacCamera::ready)
     }
-    pub(super) fn bind_macos_cameras(&mut self) -> Vec<Room> {
-        self.entries
-            .iter_mut()
-            .filter_map(|e| {
-                let room = e.macos_camera.as_mut()?.bind();
-                e.spec = room.spec();
-                Some(room)
-            })
-            .collect()
+    pub(super) fn bind_macos_cameras(&mut self) {
+        for choice in &mut self.entries {
+            Self::bind_macos_camera(choice, &mut self.active_macos_cameras);
+        }
+    }
+    fn bind_macos_camera(choice: &mut Choice, rooms: &mut Vec<Weak<Room>>) {
+        if let Some(camera) = &mut choice.macos_camera {
+            let room = camera.bind_for_room();
+            rooms.retain(|bound| bound.strong_count() != 0);
+            rooms.push(Arc::downgrade(&room));
+            choice.spec = room.scoped_spec();
+        }
     }
 }

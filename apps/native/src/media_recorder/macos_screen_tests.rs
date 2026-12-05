@@ -62,6 +62,7 @@ impl Fixture {
         let mut specs = vec![spec];
         if let Some(camera) = &camera {
             specs.push(Spec::MacCamera {
+                device_id: None,
                 live_source: None,
                 source: camera.factory(),
                 settings: video_source::macos::managed_test_source::settings,

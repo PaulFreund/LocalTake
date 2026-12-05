@@ -231,8 +231,7 @@ fn synthetic_choices() -> Selection {
                 continue;
             }
             c.entries.push(Choice {
-                #[cfg(windows)]
-                windows_slot: None,
+                                device_slot: None,
                 android_camera: None,
                 mac_input: None,
                 macos_camera: None,
@@ -243,7 +242,7 @@ fn synthetic_choices() -> Selection {
                 label: format!("Synthetic {kind:?}"),
                 spec: if kind == Kind::Camera {
                     Spec::Video {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos", test))]
                         device_id: None,
                         settings: camera_settings,
                         label: String::new(),
@@ -260,7 +259,7 @@ fn synthetic_choices() -> Selection {
                     }
                 } else {
                     Spec::Audio {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos", test))]
                         device_id: None,
                         label: String::new(),
                         source: Arc::new(|plan| audio_source::Source::spawn(plan, microphone)),

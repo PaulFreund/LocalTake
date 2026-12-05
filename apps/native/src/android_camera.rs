@@ -77,7 +77,7 @@ impl Camera {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Video {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", test))]
             device_id: None,
             source: Arc::new(|_, _, _| Err(video_source::Error::Unavailable)),
             live_source: Some(Arc::new(|_| Err(video_source::Error::Unavailable))),
@@ -119,7 +119,7 @@ impl Room {
         };
         let (a, b) = (self.admission.clone(), self.admission.clone());
         Spec::Video {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", test))]
             device_id: None,
             source: Arc::new(move |plan, settings, input| {
                 a.check()?;

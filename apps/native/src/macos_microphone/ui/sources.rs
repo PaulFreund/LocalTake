@@ -44,6 +44,9 @@ impl Sources {
     pub(super) fn camera_supported(&self) -> bool {
         self.camera_builder.is_some()
     }
+    pub(super) fn room_devices(&self, app: &StudioWindow) -> bool {
+        self.devices.room_devices(app)
+    }
     /// Source rows and the lobby's camera/microphone fields together (01.12.:
     /// on the Mac only the rows were refreshed, so the lobby kept showing
     /// "Kamera wählen …" while the preview already ran the chosen camera).

@@ -136,7 +136,7 @@ fn a_room_cannot_be_frozen_again_and_saved_specs_keep_generic_labels() {
     assert!(crate::source_choices::freeze(selection).is_some());
 }
 #[test]
-fn microphone_replacement_requires_an_unlocked_matching_slot_and_one_input() {
+fn microphone_replacement_closes_old_openings_and_checks_slots() {
     let selection: crate::source_choices::Selection = Default::default();
     let (first, _, _, _, _) = setup();
     selection
@@ -152,16 +152,22 @@ fn microphone_replacement_requires_an_unlocked_matching_slot_and_one_input() {
             .set_mac_input(None, extra, "B".into())
             .is_err()
     );
-    let (_, room) = crate::source_choices::freeze(selection.clone()).unwrap();
+    let (specs, room) = crate::source_choices::freeze(selection.clone()).unwrap();
+    let old = live(specs[0].clone());
+    let changes = room.source_updates();
     let (replace, _, _, _, _) = setup();
-    assert!(
-        selection
-            .lock()
-            .unwrap()
-            .set_mac_input(Some(0), replace, "B".into())
-            .is_err()
-    );
+    selection
+        .lock()
+        .unwrap()
+        .set_mac_input(Some(0), replace, "B".into())
+        .unwrap();
+    assert_eq!(changes.borrow()[0].label(), specs[0].label());
+    let replacement = live(changes.borrow()[0].clone());
+    assert_eq!(old(Instant::now()).err(), Some(Error::State));
+    assert_eq!(replacement(Instant::now()).err(), Some(Error::Unavailable));
     drop(room);
+    assert_eq!(old(Instant::now()).err(), Some(Error::State));
+    assert_eq!(replacement(Instant::now()).err(), Some(Error::State));
     let (missing, _, _, _, _) = setup();
     assert!(
         selection

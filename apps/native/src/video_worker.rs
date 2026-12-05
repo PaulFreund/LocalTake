@@ -703,7 +703,7 @@ impl Worker {
             localtake_native_core::originals::Kind::Video,
         )
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn spawn_pending_track(
         archive: Arc<Archive>,
         prepared: PreparedTake,
@@ -725,7 +725,24 @@ impl Worker {
         spec: Spec,
         binding: Binding,
     ) -> Result<(Self, Input, watch::Receiver<Status>)> {
-        Self::spawn_macos_camera_with(archive, prepared, spec, binding, codec::Factory::current()?)
+        Self::spawn_macos_camera_with(archive, prepared, spec, binding, false, codec::Factory::current()?)
+    }
+    #[cfg(any(target_os = "macos", all(windows, test)))]
+    pub(crate) fn spawn_pending_macos_camera_track(
+        archive: Arc<Archive>,
+        prepared: PreparedTake,
+        spec: Spec,
+        binding: Binding,
+        #[cfg(test)] codec: Option<codec::Synthetic>,
+    ) -> Result<(Self, Input, watch::Receiver<Status>)> {
+        #[cfg(test)]
+        let factory = match codec {
+            Some(codec) => codec::Factory::Synthetic(codec),
+            None => codec::Factory::current()?,
+        };
+        #[cfg(not(test))]
+        let factory = codec::Factory::current()?;
+        Self::spawn_macos_camera_with(archive, prepared, spec, binding, true, factory)
     }
     #[cfg(test)]
     pub(crate) fn spawn_synthetic_macos_camera_track(
@@ -740,6 +757,7 @@ impl Worker {
             prepared,
             spec,
             binding,
+            false,
             codec::Factory::Synthetic(codec),
         )
     }
@@ -749,6 +767,7 @@ impl Worker {
         prepared: PreparedTake,
         spec: Spec,
         binding: Binding,
+        register_later: bool,
         factory: codec::Factory,
     ) -> Result<(Self, Input, watch::Receiver<Status>)> {
         if binding.track.settings != macos_camera_metadata(&prepared, &spec).1.settings {
@@ -760,7 +779,7 @@ impl Worker {
             &binding,
             localtake_native_core::originals::Kind::Video,
         )?;
-        Self::spawn_inner_with(archive, prepared, spec, Some(binding), false, factory)
+        Self::spawn_inner_with(archive, prepared, spec, Some(binding), register_later, factory)
     }
     fn validate_binding(
         prepared: &PreparedTake,

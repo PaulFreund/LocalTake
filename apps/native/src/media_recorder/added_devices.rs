@@ -1,29 +1,29 @@
 use super::{Scope, Spec, Take};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::{
     CloseError, PreparedTake, Provider, Quality, RetiringLive, Slot, audio_source, live_audio,
     live_camera, media_take, preview, video_source,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Instant,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use tokio::sync::watch;
 
 #[derive(Default)]
 pub(super) struct Additions {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pending: Option<Addition>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     errors: Vec<(Spec, Option<String>)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Addition {
     spec: Spec,
     cancel: watch::Sender<bool>,
@@ -31,15 +31,15 @@ struct Addition {
 }
 
 pub(super) enum Outcome {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Registered(Provider, media_take::PendingTrack),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Failed(CloseError),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Cancelled,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) enum Replacement {
     RecordOnly,
     Audio(
@@ -54,19 +54,19 @@ pub(super) enum Replacement {
 
 /// A producer fixes its observer before starting. Install the replacement
 /// live feed after the original writer has accepted real media.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) struct DeferredObserver<T: ?Sized> {
     state: Mutex<ObserverState<T>>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 enum ObserverState<T: ?Sized> {
     Pending,
     Active(Arc<T>),
     Closed,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl<T: ?Sized> DeferredObserver<T> {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -95,7 +95,7 @@ impl<T: ?Sized> DeferredObserver<T> {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl audio_source::Observer for DeferredObserver<dyn audio_source::Observer> {
     fn samples(
         &self,
@@ -113,7 +113,7 @@ impl audio_source::Observer for DeferredObserver<dyn audio_source::Observer> {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl video_source::Observer for DeferredObserver<dyn video_source::Observer> {
     fn frame(
         &self,
@@ -135,7 +135,7 @@ impl video_source::Observer for DeferredObserver<dyn video_source::Observer> {
 
 impl Additions {
     pub(super) async fn changed(&mut self) -> Outcome {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(addition) = &mut self.pending {
             return addition.task.as_mut().await;
         }
@@ -143,14 +143,14 @@ impl Additions {
     }
 
     pub(super) fn cancel(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(addition) = &self.pending {
             addition.cancel.send_replace(true);
         }
     }
 
     pub(super) fn reason(&self) -> impl Iterator<Item = String> + '_ {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self
             .errors
             .iter()
@@ -159,19 +159,19 @@ impl Additions {
                 (!*addition.cancel.borrow())
                     .then(|| format!("{} wird vorbereitet …", addition.spec.label()))
             }));
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         std::iter::empty::<String>()
     }
 }
 
 impl Take {
     pub(super) fn queue_addition(&mut self, desired: &[Spec], scope: &Scope) -> bool {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (desired, scope);
             false
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             if !self.recording || self.closing.is_some() {
                 return false;
@@ -256,12 +256,12 @@ impl Take {
     }
 
     pub(super) fn complete_addition(&mut self, outcome: Outcome, scope: Option<&Scope>) {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = scope;
             match outcome {}
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let addition = self
                 .additions
@@ -330,7 +330,7 @@ impl Take {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn reject_device(&mut self, index: usize) {
         // The adopted slot already reports this error. Keep its exact request
         // here so an explicit retry can proceed after the device joins.
@@ -340,9 +340,9 @@ impl Take {
     }
 
     pub(super) fn advance_replacement(&mut self, index: usize, desired: &[Spec], scope: &Scope) {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = (index, desired, scope);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let slot = &self.slots[index];
             if slot.replacement.is_none()
@@ -372,7 +372,7 @@ impl Take {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn defer_replacement(&mut self, index: usize) -> Result<(), String> {
         let slot = &mut self.slots[index];
         match slot.provider.as_ref().unwrap() {
@@ -403,7 +403,7 @@ impl Take {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn activate_replacement(&mut self, index: usize, replacement: Replacement, scope: &Scope) {
         let slot = &mut self.slots[index];
         match replacement {
@@ -460,14 +460,14 @@ impl Take {
     }
 
     pub(super) async fn finish_addition(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.additions.pending.is_some() {
             let result = self.additions.changed().await;
             self.complete_addition(result, None);
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn bind_added_views(&mut self, index: usize, scope: &Scope) -> Result<(), String> {
         let slot = &mut self.slots[index];
         let chosen = slot.spec.live_choice();
@@ -528,7 +528,7 @@ impl Take {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 struct Candidate {
     // Both owners stay here on a cancelled readiness check. The provider
@@ -537,7 +537,7 @@ struct Candidate {
     track: Option<media_take::PendingTrack>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn prepare_device(
     spec: Spec,
     label: String,
@@ -573,7 +573,7 @@ async fn prepare_device(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Candidate {
     async fn prepare(
         &mut self,
@@ -610,6 +610,25 @@ impl Candidate {
                 let settings = settings(quality);
                 (
                     media_take::TrackSpec::Video { label, settings },
+                    Some((source, settings)),
+                )
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Spec::MacCamera {
+                source,
+                settings,
+                #[cfg(test)]
+                codec,
+                ..
+            } => {
+                let settings = settings(quality);
+                (
+                    media_take::TrackSpec::MacCamera {
+                        label,
+                        settings,
+                        #[cfg(test)]
+                        codec,
+                    },
                     Some((source, settings)),
                 )
             }

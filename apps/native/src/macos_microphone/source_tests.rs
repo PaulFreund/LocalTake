@@ -194,15 +194,17 @@ fn list_replacement_and_permission_loss_permanently_cancel_old_room_factories() 
     });
 }
 #[test]
-fn locked_room_and_short_sleep_cannot_replace_or_revive_a_choice() {
+fn preparation_blocks_device_edits_and_short_sleep_cannot_revive_a_choice() {
     headless(|| {
         let (app, owner, _, devices, selection, calls, life) = setup();
         devices.present(&app, list(true));
         app.invoke_authorize_microphone(0);
         let (specs, room) = crate::source_choices::freeze(selection.clone()).unwrap();
         app.set_source_choice_locked(true);
+        app.set_recording_phase(1);
         app.invoke_replace_microphone(0, 0);
         assert_eq!(app.get_source_count(), 1);
+        assert!(!room.source_updates().has_changed().unwrap());
         life.suspend();
         life.resume();
         assert_eq!(

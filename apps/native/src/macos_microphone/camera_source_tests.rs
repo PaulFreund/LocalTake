@@ -85,7 +85,7 @@ fn setup() -> Fixture {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let builder: macos_camera::Builder = Arc::new(move |id, a| {
-        assert_eq!(id, "private-mac-camera");
+        assert!(matches!(id.as_str(), "private-mac-camera" | "private-backup-camera"));
         let (b, c, d) = (a.clone(), count.clone(), count.clone());
         macos_camera::Routes {
             original: Arc::new(move |_, _, _| {
@@ -211,6 +211,52 @@ fn invalid_metadata_and_sleep_wake_cannot_authorize_or_restore_a_camera() {
         assert!(!h.app.get_live_can_request());
         assert!(source_choices::freeze(h.selection.clone()).is_none());
         assert_eq!(h.calls.load(Ordering::Acquire), 0);
+        assert_eq!(h.fake.asks.get(), 0);
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn recording_controls_preserve_camera_mute_and_revoke_both_choices_on_permission_loss() {
+    headless(|| {
+        let h = setup();
+        let mut inventory = list(true);
+        inventory.devices.push(Device {
+            id: "private-backup-camera".into(),
+            label: "Backup camera".into(),
+            kind: Kind::Camera,
+            is_default: false,
+            audio_format: None,
+            issue: None,
+        });
+        h.devices.present(&h.app, inventory);
+        h.app.invoke_authorize_camera(0);
+        let (original, mut room) = source_choices::freeze(h.selection.clone()).unwrap();
+        let camera = localtake_native_core::live::Camera::default();
+        room.bind_live(camera.clone());
+        h.selection.lock().unwrap().toggle_original_mute(Kind::Camera).unwrap();
+        h.app.set_source_choice_locked(true);
+        h.app.set_recording_phase(2);
+        h.app.invoke_replace_camera(0, 1);
+        let changes = room.source_updates();
+        let replacement = changes.borrow().clone();
+        assert_eq!(h.app.get_source_error(), "");
+        assert_eq!(h.app.get_camera_choice(), 1);
+        assert_eq!(original[0].label(), replacement[0].label());
+        assert!(h.selection.lock().unwrap().original_muted(Kind::Camera));
+        assert!(camera.state().enabled);
+        assert_eq!(live(&original[0])(Instant::now()).err(), Some(video_source::Error::Unavailable));
+        assert_eq!(live(&replacement[0])(Instant::now()).err(), Some(video_source::Error::Unavailable));
+        assert_eq!(h.calls.load(Ordering::Acquire), 1);
+
+        h.app.invoke_remove_source(0);
+        assert!(changes.borrow().is_empty());
+        assert!(!camera.state().enabled);
+        h.fake.camera.set(Authorization::Denied);
+        h.app.invoke_refresh_camera_permission();
+        assert!(live(&original[0])(Instant::now()).is_err());
+        assert!(live(&replacement[0])(Instant::now()).is_err());
+        assert_eq!(h.calls.load(Ordering::Acquire), 1);
         assert_eq!(h.fake.asks.get(), 0);
     });
 }
