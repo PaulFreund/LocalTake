@@ -61,57 +61,70 @@ impl Route {
         Ok(())
     }
     fn uid(&self, api: &Api, queue: *mut Queue) -> Result<()> {
-        let mut value: *const c_void = ptr::null();
-        let mut bytes = size_of::<*const c_void>() as u32;
-        let status = unsafe {
-            (api.get)(
-                queue,
-                CURRENT_DEVICE,
-                ptr::from_mut(&mut value).cast(),
-                &mut bytes,
-            )
-        };
-        struct Owned<'a>(*const c_void, &'a Api);
-        impl Drop for Owned<'_> {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe { (self.1.release)(self.0) };
-                }
+        check_uid(api, queue, &self.uid)
+    }
+}
+fn check_uid(api: &Api, queue: *mut Queue, expected: &[u16]) -> Result<()> {
+    let mut value: *const c_void = ptr::null();
+    let mut bytes = size_of::<*const c_void>() as u32;
+    let status = unsafe {
+        (api.get)(
+            queue,
+            CURRENT_DEVICE,
+            ptr::from_mut(&mut value).cast(),
+            &mut bytes,
+        )
+    };
+    struct Owned<'a>(*const c_void, &'a Api);
+    impl Drop for Owned<'_> {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { (self.1.release)(self.0) };
             }
         }
-        // Initialize output to null and adopt a returned CF reference before
-        // status/size/type/length/equality validation, including partial errors.
-        let owned = Owned(value, api);
-        status_result(status)?;
-        if bytes as usize != size_of::<*const c_void>() || owned.0.is_null() {
-            return Err(Error::Input);
-        }
-        if unsafe { (api.type_id)(owned.0) != (api.string_type_id)() } {
-            return Err(Error::Input);
-        }
-        let length = unsafe { (api.length)(owned.0) };
-        if !(1..=MAX_UID as isize).contains(&length) {
-            return Err(Error::Input);
-        }
-        if length as usize != self.uid.len() {
-            return Err(Error::Unavailable);
-        }
-        let mut units = [0u16; MAX_UID];
-        unsafe {
-            (api.characters)(
-                owned.0,
-                Range {
-                    location: 0,
-                    length,
-                },
-                units.as_mut_ptr(),
-            )
-        };
-        if units[..length as usize] != *self.uid {
-            return Err(Error::Unavailable);
-        }
-        Ok(())
     }
+    // Initialize output to null and adopt a returned CF reference before
+    // status/size/type/length/equality validation, including partial errors.
+    let owned = Owned(value, api);
+    status_result(status)?;
+    if bytes as usize != size_of::<*const c_void>() || owned.0.is_null() {
+        return Err(Error::Input);
+    }
+    if unsafe { (api.type_id)(owned.0) != (api.string_type_id)() } {
+        return Err(Error::Input);
+    }
+    let length = unsafe { (api.length)(owned.0) };
+    if !(1..=MAX_UID as isize).contains(&length) {
+        return Err(Error::Input);
+    }
+    if length as usize != expected.len() {
+        return Err(Error::Unavailable);
+    }
+    let mut units = [0u16; MAX_UID];
+    unsafe {
+        (api.characters)(
+            owned.0,
+            Range {
+                location: 0,
+                length,
+            },
+            units.as_mut_ptr(),
+        )
+    };
+    if &units[..length as usize] != expected {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
+/// Verify the actual UID of a live AudioQueue owned by the calling thread.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn verify_queue_uid(queue: *mut Queue, uid: &str) -> Result<()> {
+    let expected: Vec<_> = uid.encode_utf16().take(MAX_UID + 1).collect();
+    if queue.is_null() || expected.is_empty() || expected.len() > MAX_UID || expected.contains(&0) {
+        return Err(Error::Input);
+    }
+    check_uid(&API, queue, &expected)
 }
 fn status_result(value: i32) -> Result<()> {
     if value == 0 {

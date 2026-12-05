@@ -271,7 +271,7 @@ fn run<T>(state: Mock, test: impl FnOnce(&Reader<'_>) -> T) -> T {
 #[test]
 fn duplex_defaults_formats_and_private_identity_use_real_reader_boundary() {
     run(duplex(), |reader| {
-        let list = inventory(reader).unwrap();
+        let list = inventory(reader, false).unwrap();
         assert_eq!(
             (
                 list.count(Kind::Input),
@@ -408,14 +408,14 @@ fn returned_cf_reference_is_adopted_before_reported_size_validation() {
 #[test]
 fn cancellation_at_every_hal_boundary_suppresses_partial_results_and_releases_text() {
     let calls = run(duplex(), |reader| {
-        inventory(reader).unwrap();
+        inventory(reader, false).unwrap();
         MOCK.with(|cell| cell.borrow().calls.len())
     });
     for at in 1..=calls {
         let mut state = duplex();
         state.cancel_at = Some(at);
         run(state, |reader| {
-            let list = query_with(&API, reader.stop);
+            let list = query_with(&API, reader.stop, false);
             assert!(
                 list.devices.is_empty() && list.issues.is_empty(),
                 "call {at}"
@@ -426,7 +426,7 @@ fn cancellation_at_every_hal_boundary_suppresses_partial_results_and_releases_te
     let state = duplex();
     state.stop.store(true, Ordering::Release);
     run(state, |reader| {
-        assert!(query_with(&API, reader.stop).devices.is_empty());
+        assert!(query_with(&API, reader.stop, false).devices.is_empty());
         MOCK.with(|cell| assert!(cell.borrow().calls.is_empty()));
     });
 }
@@ -441,7 +441,7 @@ fn unplugged_devices_missing_uid_and_name_failures_do_not_invent_identity() {
         let mut state = duplex();
         value(&mut state, 10, selector, GLOBAL, replacement);
         run(state, |reader| {
-            let list = inventory(reader).unwrap();
+            let list = inventory(reader, false).unwrap();
             assert_eq!(list.devices.len(), expected);
             if selector == NAME {
                 assert!(
@@ -455,7 +455,7 @@ fn unplugged_devices_missing_uid_and_name_failures_do_not_invent_identity() {
     let mut state = duplex();
     state.statuses.insert((10, ALIVE, GLOBAL), vec![-50].into());
     run(state, |reader| {
-        let list = inventory(reader).unwrap();
+        let list = inventory(reader, false).unwrap();
         assert!(list.devices.is_empty());
         assert!(list.rows().join("\n").contains("OSStatus 0xFFFFFFCE"));
         assert!(!list.rows().join("\n").contains("private-uid"));
@@ -476,7 +476,7 @@ fn multistream_or_unknown_format_stays_unconfirmed_and_other_direction_survives(
         Value::Format(invalid),
     );
     run(state, |reader| {
-        let list = inventory(reader).unwrap();
+        let list = inventory(reader, false).unwrap();
         assert_eq!(list.devices.len(), 2);
         assert!(
             list.devices
@@ -491,7 +491,7 @@ fn multistream_or_unknown_format_stays_unconfirmed_and_other_direction_survives(
         vec![(MAX_STREAMS as u32 + 1) * 4].into(),
     );
     run(state, |reader| {
-        let list = inventory(reader).unwrap();
+        let list = inventory(reader, false).unwrap();
         assert_eq!(list.count(Kind::Input), 0);
         assert_eq!(list.count(Kind::Output), 1);
     });
@@ -506,7 +506,7 @@ fn inventory_caps_each_kind_without_unbounded_native_allocations() {
     }
     value(&mut state, 1, DEVICES, GLOBAL, Value::Ids(objects));
     run(state, |reader| {
-        let list = inventory(reader).unwrap();
+        let list = inventory(reader, false).unwrap();
         assert_eq!(
             (list.count(Kind::Input), list.count(Kind::Output)),
             (MAX_PER_KIND, MAX_PER_KIND)

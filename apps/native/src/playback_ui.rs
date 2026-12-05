@@ -35,6 +35,15 @@ pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
         app.set_playback_device_hint(controls.desktop_output_hint().into());
     }
     let state = controls.state();
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    {
+        let explicit = state.as_ref().filter(|s| s.ready).and_then(|s| {
+            controls
+                .preferred_output()
+                .map(|(_, label)| s.output_name.clone().unwrap_or(label))
+        });
+        localtake_native_core::diagnostics::set_output(explicit.as_deref());
+    }
     let available = if app.get_ios_audio_candidate() {
         #[cfg(any(target_os = "ios", test))]
         let granted = controls.ios_granted();
@@ -50,7 +59,18 @@ pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
         None => "Raum öffnen, um Audioempfang zu nutzen.".into(),
         Some(s) if !s.error.is_empty() => s.error.into(),
         Some(s) if s.ready => {
-            format!("Audioausgabe aktiv · {} Audioquellen im Raum.", s.peers).into()
+            let name = s
+                .output_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty());
+            match name {
+                Some(name) => format!(
+                    "Audioausgabe aktiv über {name} · {} Audioquellen im Raum.",
+                    s.peers
+                )
+                .into(),
+                None => format!("Audioausgabe aktiv · {} Audioquellen im Raum.", s.peers).into(),
+            }
         }
         Some(s) if s.enabled => "Audioausgabe wird geöffnet …".into(),
         _ => "Raumaudio stumm. Ausgabe wird erst nach deinem Einschalten geöffnet.".into(),

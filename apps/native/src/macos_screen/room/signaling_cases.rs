@@ -60,6 +60,69 @@ fn signaling_prepare_waits_for_explicit_picker_and_deduplicates_real_prepare_sto
     });
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn signaling_desktop_output_rebind_keeps_the_same_take_and_original_writer() {
+    use crate::playback;
+    struct Silent {
+        signal: Arc<playback::Signal>,
+        name: String,
+    }
+    impl playback::Output for Silent {
+        fn capacity(&mut self) -> playback::Result<Option<usize>> {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok((!self.signal.stopped()).then_some(240))
+        }
+        fn write(&mut self, _: &[f32]) -> playback::Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> Option<&str> {
+            Some(&self.name)
+        }
+    }
+    pump::headless(|clock| {
+        let controls = playback::Controls::default().start_on();
+        let selection = controls.clone();
+        let playback = playback::factory_with(
+            controls.clone(),
+            Arc::new(move |signal| {
+                let name = selection
+                    .preferred_output()
+                    .map_or_else(|| "Monitor".into(), |(_, label)| label);
+                Ok(Box::new(Silent { signal, name }))
+            }),
+        );
+        let room = Connected::with_media(true, Some(playback));
+        let (main, platform, lease) = room.setup(false);
+        let codec = Factory::new(settings());
+        let (_, channel) = room.arm(&main, &codec);
+        let id = room.prepare(&channel, clock);
+        platform.complete(0, Ok(()));
+        room.recording(&codec, &platform, 0, clock);
+        let before = room.state.borrow().clone();
+        let frames = codec.inputs().len();
+        controls
+            .select_desktop_output(Some(("headset", "Kopfhörer")))
+            .unwrap();
+        room.until(clock, "rebound output and new original samples", || {
+            let _ = platform.probe(0).emit([30, 20, 10, 255], Color::Srgb);
+            controls
+                .state()
+                .is_some_and(|s| s.ready && s.output_name.as_deref() == Some("Kopfhörer"))
+                && codec.inputs().len() >= frames + 3
+        });
+        let after = room.state.borrow().clone();
+        assert!(after.connected);
+        assert_eq!(after.recorder.phase, Phase::Recording);
+        assert_eq!(after.recorder.token, before.recorder.token);
+        assert_eq!(after.recorder.recording_id, Some(id));
+        room.stop(id, &channel, clock);
+        assert_eq!(room.completion(id).sources[0].state, SourceState::Saved);
+        assert_eq!(codec.creates(), 1);
+        room.close(main, lease, clock);
+    });
+}
+
 #[test]
 fn signaling_saved_original_live_original_keeps_all_first_take_bytes_and_identity() {
     pump::headless(|clock| {

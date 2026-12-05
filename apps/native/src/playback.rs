@@ -47,6 +47,13 @@ pub(crate) trait Output {
     /// The backend may wait for endpoint capacity here or in write().
     fn capacity(&mut self) -> Result<Option<usize>>;
     fn write(&mut self, mono: &[f32]) -> Result<()>;
+    fn name(&self) -> Option<&str> {
+        None
+    }
+    /// Only system-selected outputs follow a different default device.
+    fn default_route_changed(&mut self, _after_error: bool) -> Result<bool> {
+        Ok(false)
+    }
     /// Captured by capacity() in client frames, including initial priming.
     fn position(&self) -> Option<Position> {
         None
@@ -342,9 +349,14 @@ impl Worker {
                     }
                     let mut mixer = Mixer::new();
                     let mut position = position::Timeline::default();
-                    audio.ready(revision);
+                    audio.ready_on(revision, output.name().map(clean_output_label));
                     while !stopped.stopped() && audio.current(revision) {
-                        let Some(count) = output.capacity()? else {
+                        let capacity = output.capacity();
+                        if output.default_route_changed(capacity.is_err())? {
+                            audio.restart_output(revision);
+                            break;
+                        }
+                        let Some(count) = capacity? else {
                             if !stopped.stopped() && audio.current(revision) {
                                 return Err("Audioausgabe vorzeitig beendet.");
                             }
@@ -368,7 +380,13 @@ impl Worker {
                         if !audio.current(revision) || stopped.stopped() {
                             break;
                         }
-                        output.write(&values.samples)?;
+                        if let Err(message) = output.write(&values.samples) {
+                            if output.default_route_changed(true)? {
+                                audio.restart_output(revision);
+                                break;
+                            }
+                            return Err(message);
+                        }
                         let completed = std::time::Instant::now();
                         position.written_at(count, values.spans.clone(), completed);
                         audio.written(revision, count, values.spans);
@@ -427,6 +445,18 @@ struct ControlState {
     #[cfg(any(windows, target_os = "macos", test))]
     desktop_output: Option<(String, String)>,
 }
+fn clean_output_label(text: &str) -> String {
+    text.chars()
+        .take(256)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[derive(Clone)]
 pub(crate) struct Controls {
     state: Arc<Mutex<ControlState>>,
@@ -472,17 +502,7 @@ impl Controls {
         }
         state.output = choice;
         state.output_label = if id.is_some() {
-            label
-                .chars()
-                .take(256)
-                .map(|c| {
-                    if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect()
+            clean_output_label(label)
         } else {
             String::new()
         };
@@ -508,40 +528,46 @@ impl Controls {
             "Ausgang: {choice}. Route wird beim Einschalten geprüft. Ein erkannter Routenwechsel schaltet stumm."
         )
     }
-    /// Desktop output choice (None: system default). Applies when room sound
-    /// is next switched on; a running output keeps its device until then.
+    /// Keep a desktop choice while muted, and replace only the output when active.
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn select_desktop_output(&self, chosen: Option<(&str, &str)>) -> Result<()> {
-        let clean = |text: &str| -> String {
-            text.chars()
-                .take(256)
-                .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
-                .collect()
-        };
         let choice = match chosen {
             None => None,
             Some((id, _)) if id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control) => {
                 return Err("Audioausgang ungültig. Geräteliste neu laden.");
             }
-            Some((id, label)) => Some((id.to_owned(), clean(label))),
+            Some((id, label)) => Some((id.to_owned(), clean_output_label(label))),
         };
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err("Audioausgabe ist beendet.");
         }
+        let changed =
+            state.desktop_output.as_ref().map(|(id, _)| id) != choice.as_ref().map(|(id, _)| id);
         state.desktop_output = choice;
+        if changed && let Some((_, audio, _)) = &state.current {
+            audio.restart_output(audio.state().revision);
+        }
         drop(state);
         self.changed.notify_one();
         Ok(())
     }
     #[cfg(any(windows, target_os = "macos", test))]
-    fn desktop_output(&self) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap()
-            .desktop_output
-            .as_ref()
-            .map(|(id, _)| id.clone())
+    fn desktop_output(&self) -> Option<(String, String)> {
+        self.state.lock().unwrap().desktop_output.clone()
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    pub(crate) fn preferred_output(&self) -> Option<(String, String)> {
+        #[cfg(target_os = "android")]
+        {
+            let state = self.state.lock().unwrap();
+            state
+                .output
+                .requested()
+                .map(|id| (format!("android-output:{id}"), state.output_label.clone()))
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.desktop_output()
     }
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn desktop_output_hint(&self) -> String {
@@ -556,15 +582,7 @@ impl Controls {
             Some((_, label)) if label.trim().is_empty() => "Gewählter Audioausgang".to_owned(),
             Some((_, label)) => label.clone(),
         };
-        let playing = state
-            .current
-            .as_ref()
-            .is_some_and(|(_, audio, _)| audio.state().enabled);
-        if playing {
-            format!("Ausgang: {chosen}. Ein Wechsel gilt, sobald der Raumton aus- und wieder eingeschaltet wird.")
-        } else {
-            format!("Ausgang: {chosen}.")
-        }
+        format!("Ausgang: {chosen}.")
     }
     pub(crate) fn state(&self) -> Option<port::State> {
         self.state
@@ -630,7 +648,7 @@ pub(crate) fn factory(controls: Controls) -> port::Factory {
         Arc::new(move |signal| {
             #[cfg(windows)]
             {
-                windows::open(signal, route.desktop_output())
+                windows::open(signal, route.desktop_output().map(|(id, _)| id))
             }
             #[cfg(target_os = "android")]
             {
@@ -711,19 +729,14 @@ pub(crate) fn factory_with_end(
                             .await
                             .unwrap_or(false);
                     }
+                    // Closing a driver may wait while a newer choice arrives.
+                    // Read consent and revision again before any new open.
+                    continue;
                 }
                 if state.enabled && worker.is_none() {
                     match Worker::spawn(audio.clone(), state.revision, backend.clone()) {
                         Ok(w) => worker = Some(w),
                         Err(message) => audio.failed(state.revision, message),
-                    }
-                }
-                if !audio.state().enabled {
-                    if let Some(mut w) = worker.take() {
-                        w.request_close();
-                        joined &= tokio::task::spawn_blocking(move || w.join())
-                            .await
-                            .unwrap_or(false);
                     }
                 }
                 controls.changed.notify_one();

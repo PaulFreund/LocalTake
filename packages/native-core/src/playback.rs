@@ -32,6 +32,8 @@ pub struct State {
     pub revision: u64,
     pub peers: usize,
     pub error: String,
+    /// Local display name of the currently opened output, when confirmed.
+    pub output_name: Option<String>,
     pub timing: Vec<crate::media_clock::Timing>,
     /// Latest successfully written quantum only. Not a DAC/playhead reading.
     pub written: Vec<Written>,
@@ -40,6 +42,7 @@ pub struct State {
 }
 impl State {
     fn clear_output(&mut self) {
+        self.output_name = None;
         self.written.clear();
         self.head = None;
     }
@@ -141,6 +144,17 @@ impl Audio {
             return;
         }
         inner.state.enabled = enabled;
+        self.reset_output(&mut inner);
+    }
+    /// Replace the output generation while keeping the room's Opus sources and
+    /// current receive consent. Old workers can no longer publish or take PCM.
+    pub fn restart_output(&self, revision: u64) {
+        let mut inner = self.0.inner.lock().unwrap();
+        if inner.state.enabled && !inner.state.closed && inner.state.revision == revision {
+            self.reset_output(&mut inner);
+        }
+    }
+    fn reset_output(&self, inner: &mut Inner) {
         inner.state.ready = false;
         inner.state.revision += 1;
         inner.state.error.clear();
@@ -157,6 +171,9 @@ impl Audio {
         state.enabled && !state.closed && state.revision == revision
     }
     pub fn ready(&self, revision: u64) {
+        self.ready_on(revision, None);
+    }
+    pub fn ready_on(&self, revision: u64, output_name: Option<String>) {
         let mut inner = self.0.inner.lock().unwrap();
         if inner.state.enabled
             && !inner.state.closed
@@ -164,6 +181,7 @@ impl Audio {
             && !inner.state.ready
         {
             inner.state.ready = true;
+            inner.state.output_name = output_name;
             self.0.changed.notify_one();
         }
     }

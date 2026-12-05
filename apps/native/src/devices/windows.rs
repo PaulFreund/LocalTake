@@ -92,9 +92,13 @@ unsafe fn string(pointer: PWSTR) -> Result<String, String> {
     Err("Gerätezeichenkette zu lang.".into())
 }
 
-fn endpoint_id(device: &IMMDevice) -> Result<String, String> {
+pub(crate) fn endpoint_id(device: &IMMDevice) -> Result<String, String> {
     let text = ComText(unsafe { device.GetId() }.map_err(|e| failed("Audio-Gerätekennung", e))?);
     unsafe { string(text.0) }
+}
+pub(crate) fn endpoint_name(device: &IMMDevice) -> Option<String> {
+    let properties = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    friendly_name(&properties).ok()
 }
 
 fn friendly_name(properties: &IPropertyStore) -> Result<String, String> {
@@ -273,7 +277,7 @@ fn cameras(list: &mut Inventory, stop: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn query(stop: &AtomicBool) -> Inventory {
+pub(super) fn query(stop: &AtomicBool, outputs_only: bool) -> Inventory {
     if stop.load(Ordering::Acquire) {
         return Inventory::default();
     }
@@ -287,6 +291,9 @@ pub(super) fn query(stop: &AtomicBool) -> Inventory {
     match enumerator {
         Ok(enumerator) => {
             for (flow, kind) in [(eCapture, Kind::Input), (eRender, Kind::Output)] {
+                if outputs_only && kind != Kind::Output {
+                    continue;
+                }
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -297,7 +304,7 @@ pub(super) fn query(stop: &AtomicBool) -> Inventory {
         }
         Err(error) => list.issues.push(failed("Audiogeräteliste", error)),
     }
-    if !stop.load(Ordering::Acquire) {
+    if !outputs_only && !stop.load(Ordering::Acquire) {
         if let Err(error) = cameras(&mut list, stop) {
             list.issues.push(error);
         }

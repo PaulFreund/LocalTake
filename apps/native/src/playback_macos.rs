@@ -15,7 +15,10 @@ use std::{
 #[path = "playback_macos/native.rs"]
 mod native;
 #[cfg(target_os = "macos")]
-pub(super) fn open(signal: Arc<Signal>, chosen: Option<String>) -> Result<Box<dyn Output>> {
+pub(super) fn open(
+    signal: Arc<Signal>,
+    chosen: Option<(String, String)>,
+) -> Result<Box<dyn Output>> {
     native::open(signal, chosen)
 }
 #[cfg(target_os = "ios")]
@@ -171,6 +174,12 @@ trait Registration {
     fn drain(&self);
     fn stop(&mut self) -> Result<()>;
     fn dispose(&mut self) -> Result<()>;
+    fn name(&self) -> Option<&str> {
+        None
+    }
+    fn default_route_changed(&mut self, _after_error: bool) -> Result<bool> {
+        Ok(false)
+    }
     /// Report the actual stop/dispose/drain outcome before dropping or keeping
     /// the native registration. Only the iOS adapter owns a session receipt.
     fn released(&self, _confirmed: bool) {}
@@ -294,6 +303,15 @@ impl<R: Registration> Render<R> {
     }
 }
 impl<R: Registration> Output for Render<R> {
+    fn name(&self) -> Option<&str> {
+        self.registration.as_ref().and_then(Registration::name)
+    }
+    fn default_route_changed(&mut self, after_error: bool) -> Result<bool> {
+        self.registration
+            .as_mut()
+            .ok_or(INVALID)?
+            .default_route_changed(after_error)
+    }
     fn capacity(&mut self) -> Result<Option<usize>> {
         if self.pending.is_some() || self.closed.is_some() {
             return Err(INVALID);

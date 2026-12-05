@@ -6,12 +6,13 @@ use super::{DevicePosition, Output, PCM, Position, RATE, Result, Signal};
 mod clock;
 use ::windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            AUDCLNT_STREAMFLAGS_NOPERSIST, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
-            IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+            AUDCLNT_STREAMFLAGS_NOPERSIST, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE,
+            EDataFlow, ERole, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+            IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, WAVEFORMATEX,
             eConsole, eRender,
         },
         System::{
@@ -22,9 +23,17 @@ use ::windows::{
             Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, implement},
 };
-use std::{marker::PhantomData, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    marker::PhantomData,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 pub(super) struct Event(HANDLE);
 unsafe impl Send for Event {}
@@ -50,6 +59,84 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() };
     }
 }
+struct DefaultChanged {
+    pending: AtomicBool,
+    wake: Event,
+}
+#[implement(IMMNotificationClient)]
+struct Listener(Arc<DefaultChanged>);
+impl IMMNotificationClient_Impl for Listener_Impl {
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _: &PCWSTR,
+    ) -> ::windows::core::Result<()> {
+        if flow == eRender && role == eConsole {
+            self.0.pending.store(true, Ordering::Release);
+            self.0.wake.signal();
+        }
+        Ok(())
+    }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> ::windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> ::windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> ::windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> ::windows::core::Result<()> {
+        Ok(())
+    }
+}
+struct DefaultRoute {
+    enumerator: IMMDeviceEnumerator,
+    listener: IMMNotificationClient,
+    changed: Arc<DefaultChanged>,
+    endpoint: String,
+}
+impl DefaultRoute {
+    fn open(enumerator: IMMDeviceEnumerator) -> Result<(IMMDevice, Self)> {
+        let changed = Arc::new(DefaultChanged {
+            pending: false.into(),
+            wake: Event::new(false)?,
+        });
+        let listener = Listener(changed.clone()).into();
+        native(unsafe { enumerator.RegisterEndpointNotificationCallback(&listener) })?;
+        let mut route = Self {
+            enumerator,
+            listener,
+            changed,
+            endpoint: String::new(),
+        };
+        // Subscribe first so a default change during startup is observed too.
+        let device = route.device()?;
+        route.endpoint = Self::endpoint(&device)?;
+        Ok((device, route))
+    }
+    fn device(&self) -> Result<IMMDevice> {
+        native(unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
+    }
+    fn endpoint(device: &IMMDevice) -> Result<String> {
+        crate::devices::endpoint_id(device).map_err(|_| "Windows-Standardausgang nicht bestimmbar.")
+    }
+    fn changed(&self, after_error: bool) -> Result<bool> {
+        if self.changed.pending.swap(false, Ordering::AcqRel) || after_error {
+            return Ok(Self::endpoint(&self.device()?)? != self.endpoint);
+        }
+        Ok(false)
+    }
+}
+impl Drop for DefaultRoute {
+    fn drop(&mut self) {
+        let _ = unsafe {
+            self.enumerator
+                .UnregisterEndpointNotificationCallback(&self.listener)
+        };
+    }
+}
 struct Render {
     // Explicit Drop stops/resets first. COM services then drop before event/apartment.
     render: IAudioRenderClient,
@@ -62,6 +149,8 @@ struct Render {
     position: Option<Position>,
     event: Event,
     signal: Arc<Signal>,
+    name: Option<String>,
+    default: Option<DefaultRoute>,
     /// The 30 ms fill target needs this output thread on time (MMCSS).
     _pro_audio: crate::mmcss::ProAudio,
     _apartment: Apartment,
@@ -79,15 +168,20 @@ pub(super) fn open(signal: Arc<Signal>, chosen: Option<String>) -> Result<Box<dy
         native(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) })?;
     // A chosen endpoint never falls back to the default: a missing device
     // reports an error instead of playing somewhere else.
-    let device = match chosen {
+    let (device, default) = match chosen {
         Some(id) => {
             let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
-            unsafe { enumerator.GetDevice(::windows::core::PCWSTR(wide.as_ptr())) }.map_err(|_| {
+            let device = unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.map_err(|_| {
                 "Gewählter Audioausgang nicht verfügbar. Geräteliste neu laden oder Standardausgabe wählen."
-            })?
+            })?;
+            (device, None)
         }
-        None => native(unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })?,
+        None => {
+            let (device, route) = DefaultRoute::open(enumerator)?;
+            (device, Some(route))
+        }
     };
+    let name = crate::devices::endpoint_name(&device);
     let client: IAudioClient = native(unsafe { device.Activate(CLSCTX_INPROC_SERVER, None) })?;
     let format = WAVEFORMATEX {
         wFormatTag: 3,
@@ -137,16 +231,35 @@ pub(super) fn open(signal: Arc<Signal>, chosen: Option<String>) -> Result<Box<dy
         position: None,
         event,
         signal,
+        name,
+        default,
         _pro_audio: crate::mmcss::ProAudio::enter(),
         _apartment: apartment,
     }))
 }
 impl Output for Render {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn default_route_changed(&mut self, after_error: bool) -> Result<bool> {
+        self.default
+            .as_ref()
+            .map_or(Ok(false), |route| route.changed(after_error))
+    }
     fn capacity(&mut self) -> Result<Option<usize>> {
-        let event =
-            unsafe { WaitForMultipleObjects(&[self.signal.event.0, self.event.0], false, 2000) };
+        let mut events = [self.signal.event.0, self.event.0, HANDLE::default()];
+        let count = if let Some(route) = &self.default {
+            events[2] = route.changed.wake.0;
+            3
+        } else {
+            2
+        };
+        let event = unsafe { WaitForMultipleObjects(&events[..count], false, 2000) };
         if event == WAIT_OBJECT_0 || self.signal.stopped() {
             return Ok(None);
+        }
+        if count == 3 && event.0 == WAIT_OBJECT_0.0 + 2 {
+            return Ok(Some(0));
         }
         if event == WAIT_FAILED || event == WAIT_TIMEOUT || event.0 != WAIT_OBJECT_0.0 + 1 {
             return Err("Windows-Audioausgabe reagiert nicht.");
@@ -261,6 +374,38 @@ mod tests {
         core::{HRESULT, implement},
     };
     use std::{sync::Mutex, thread::ThreadId};
+    #[test]
+    fn default_change_notification_wakes_only_the_console_render_owner() {
+        use ::windows::Win32::Media::Audio::{eCapture, eCommunications};
+        let changed = Arc::new(DefaultChanged {
+            pending: false.into(),
+            wake: Event::new(false).unwrap(),
+        });
+        let listener: IMMNotificationClient = Listener(changed.clone()).into();
+        unsafe {
+            listener
+                .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
+                .unwrap();
+            listener
+                .OnDefaultDeviceChanged(eRender, eCommunications, PCWSTR::null())
+                .unwrap();
+        }
+        assert!(!changed.pending.load(Ordering::Acquire));
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&[changed.wake.0], false, 0) },
+            WAIT_TIMEOUT
+        );
+        unsafe {
+            listener
+                .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
+                .unwrap();
+        }
+        assert!(changed.pending.load(Ordering::Acquire));
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&[changed.wake.0], false, 0) },
+            WAIT_OBJECT_0
+        );
+    }
     struct State {
         bytes: Mutex<Vec<f32>>,
         borrowed: Mutex<bool>,

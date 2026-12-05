@@ -31,6 +31,8 @@ mod macos;
 pub(crate) use macos::ios::run as run_ios;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use macos::selection as macos_input;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::verify_queue_uid;
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) use macos::{
     Permit as MacQueuePermit, events as macos_queue_events, ffi as macos_queue_ffi,

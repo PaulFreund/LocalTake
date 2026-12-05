@@ -240,7 +240,6 @@ component DeviceSelect inherits Rectangle {
     in property <string> placeholder;
     in property <string> none-text;
     in property <bool> enabled: true;
-    in-out property <int> local-choice: -1;
     callback picked(int);
     min-height: 52px;
     border-radius: 10px;
@@ -585,8 +584,12 @@ export component StudioWindow inherits Window {
     in property <string> playback-status;
     in property <string> playback-device-hint;
     in property <bool> output-choice-supported;
+    in property <bool> room-output-choice-supported;
     in property <[string]> output-labels: ["Android-Systemausgabe beim Einschalten"];
+    in property <int> output-choice: 0;
+    in property <string> output-error;
     callback choose-output(int);
+    callback query-outputs();
     callback toggle-playback();
     in property <bool> remote-video-available;
     in property <bool> remote-video-enabled;
@@ -1325,12 +1328,13 @@ export component StudioWindow inherits Window {
                                         icon: @image-url("icons/volume-2.svg");
                                         label: "Lautsprecher";
                                         options: root.output-labels;
-                                        current: self.local-choice;
-                                        chosen: self.local-choice >= 0;
+                                        current: root.output-choice;
+                                        chosen: root.output-choice > 0;
                                         placeholder: "Systemausgabe";
                                         enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy;
-                                        picked(index) => { if index >= 0 { self.local-choice = index; root.choose-output(index); } }
+                                        picked(index) => { if index >= 0 { root.choose-output(index); } }
                                     }
+                                    if root.output-error != "": Paragraph { text: root.output-error; color: Tone.danger; font-size: 13px; }
                                     if root.source-error != "": Paragraph { text: root.source-error; color: Tone.danger; font-size: 13px; }
                                     // Recording folder.
                                     Rectangle {
@@ -1983,6 +1987,7 @@ export component StudioWindow inherits Window {
                             }
                             Rectangle { height: 1px; background: Theme.border; }
                             Switch { text: "Ton der anderen"; checked: root.playback-enabled; enabled: root.playback-available; toggled(on) => { if on != root.playback-enabled { root.toggle-playback(); } } }
+                            if root.room-output-choice-supported: MenuRow { has-icon: true; icon: @image-url("icons/volume-2.svg"); text: "Audioausgang"; clicked => { root.open-setup(4); } }
                             Switch { text: "Eigenes Bild in der Ansicht"; checked: root.show-self; toggled(on) => { root.show-self = on; } }
                             Switch { text: "Kamerabilder füllen"; checked: root.tile-fill; toggled(on) => { root.tile-fill = on; } }
                             MenuRow { has-icon: true; icon: @image-url("icons/layout-grid.svg"); text: "Raster"; show-check: true; checked: root.stage-mode == 0; clicked => { root.stage-mode = 0; } }
@@ -2315,11 +2320,19 @@ export component StudioWindow inherits Window {
                                 CheckBox { text: "Raumaudio ohne Mikrofon empfangen"; checked: root.ios-output-consent-selected; enabled: !root.source-choice-locked && !root.connected && !root.action-busy && !root.devices-busy && !root.folder-picker-open && !root.document-export-active && !root.microphone-permission-pending && !root.camera-permission-pending; toggled => { root.choose-ios-output(self.checked); } }
                                 Hint { text: "Vor jedem Raumöffnen ausdrücklich freigeben. Öffnet kein Mikrofon und startet noch keine Ausgabe. Im Raum zum Hören zusätzlich einschalten. Zum Wechseln auf Aufnahme zuerst Raum trennen und Empfangsfreigabe zurücknehmen."; }
                             }
-                            if root.output-choice-supported: GridLayout {
-                                spacing: 8px;
-                                output := ComboBox { row: 0; col: 0; model: root.output-labels; min-width: 0px; min-height: 44px; horizontal-stretch: 1; enabled: !root.source-choice-locked && !root.devices-busy; }
-                                Button { row: root.narrow-layout ? 1 : 0; col: root.narrow-layout ? 0 : 1; text: "Für nächsten Raum verwenden"; accessible-label: "Audioausgang für nächsten Raum verwenden"; min-height: 44px; enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy; clicked => { root.choose-output(output.current-index); } }
+                            if root.output-choice-supported: DeviceSelect {
+                                icon: @image-url("icons/volume-2.svg");
+                                label: "Audioausgang";
+                                options: root.output-labels;
+                                current: root.output-choice;
+                                chosen: root.output-choice > 0;
+                                placeholder: "Systemausgabe";
+                                enabled: !root.devices-busy && (root.room-output-choice-supported || (!root.source-choice-locked && !root.action-busy));
+                                picked(index) => { if index >= 0 { root.choose-output(index); } }
                             }
+                            if root.room-output-choice-supported: Button { text: "Audioausgänge aktualisieren"; min-height: 44px; enabled: !root.devices-busy; clicked => { root.query-outputs(); } }
+                            if root.output-error != "": Hint { text: root.output-error; color: Tone.warning; }
+                            Hint { text: root.playback-status; }
                             if !root.output-choice-supported: Hint { text: root.playback-device-hint; }
                         
                                     }

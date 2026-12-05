@@ -1351,15 +1351,20 @@ Primärquellen: [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184.html),
 [Dekoder-Workerzahl](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avdecnumworkerthreads),
 [Low-Latency-Variant-Typ](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avlowlatencymode).
 
-## Windows-Raumaudio mit ausdrücklicher Einschaltung
+## Raumaudio und Desktop-Ausgang
 
-„Raumaudio hören“ öffnet erst nach dem Einschalten die Windows-Standardausgabe
-für Kommunikation. Jeder neu geöffnete Raum beginnt stumm; die Einstellung wird
-nicht gespeichert. Originalablage, Capturefreigabe und laufende Aufnahme sind
-keine Voraussetzung. Der Audiomedienslot bietet Opus-Empfang an und wird bei
-gleichzeitig freigegebenem Mikrofon zu Sendrecv. Lokales Stummschalten verändert
-keine Mikrofonfreigabe oder Originalaufnahme. Kopfhörer werden empfohlen;
-Echo-/Rauschverarbeitung ist noch nicht implementiert.
+Windows und macOS öffnen den ausgewählten Ausgang und verwenden ohne Auswahl
+die Systemausgabe. Die Geräteliste erhält die Auswahl anhand der Gerätekennung.
+Das Menü **Audio** erlaubt auch im laufenden Raum den Wechsel und das Aktualisieren
+der Ausgänge. Beim Wechsel wird die alte Ausgabe vollständig geschlossen. Danach
+öffnet der Raum die aktuelle Auswahl und zeigt den aktiven Ausgang oder den Fehler.
+Die RTC-Quellen und die Originalaufnahme laufen weiter.
+
+Bei Systemausgabe folgt Windows einem neuen Standard nach einer Endpunktmeldung.
+macOS prüft den aktuellen Systemausgang in kurzen Abständen und bindet ihn erneut.
+Fällt ein ausdrücklich gewählter Ausgang aus, wird die Ausgabe stumm und der Fehler
+angezeigt. Der Audiomedienslot bietet Opus-Empfang an und wird bei gleichzeitig
+freigegebenem Mikrofon zu Sendrecv. [Windows-Endpunktmeldungen](https://learn.microsoft.com/en-us/windows/win32/coreaudio/stream-routing-implementation-considerations)
 
 Der RTC-Treiber leert den eingehenden Track auch bei stummer Ausgabe. Nur
 Opus mit 48-kHz-RTP-Takt und SDP-Kanalzahl 2 wird angenommen. Ein Raum hält bis

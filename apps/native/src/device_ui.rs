@@ -95,22 +95,7 @@ impl DeviceUi {
             };
         }
         #[cfg(any(target_os = "android", windows, target_os = "macos"))]
-        {
-            *self.outputs.borrow_mut() = list
-                .devices
-                .iter()
-                .filter(|d| d.kind == devices::Kind::Output)
-                .map(|d| (d.id.clone(), d.label.clone()))
-                .collect();
-            let mut labels = vec![slint::SharedString::from(system_output_label())];
-            labels.extend(
-                self.outputs
-                    .borrow()
-                    .iter()
-                    .map(|(_, label)| slint::SharedString::from(label.clone())),
-            );
-            app.set_output_labels(ModelRc::new(VecModel::from(labels)));
-        }
+        self.present_outputs(app, &list);
         if !app.get_ios_camera_originals() {
             *self.cameras.borrow_mut() = list
                 .devices
@@ -132,6 +117,74 @@ impl DeviceUi {
         #[cfg(any(target_os = "android", target_os = "macos", test))]
         self.selected(app);
         self.render_choices(app);
+    }
+    #[cfg(any(target_os = "android", windows, target_os = "macos"))]
+    fn present_outputs(&self, app: &StudioWindow, list: &Inventory) {
+        *self.outputs.borrow_mut() = list
+            .devices
+            .iter()
+            .filter(|d| d.kind == devices::Kind::Output)
+            .map(|d| (d.id.clone(), d.label.clone()))
+            .collect();
+        self.render_outputs(app);
+    }
+    #[cfg(any(target_os = "android", windows, target_os = "macos"))]
+    fn render_outputs(&self, app: &StudioWindow) {
+        let outputs = self.outputs.borrow();
+        let mut labels = vec![slint::SharedString::from(system_output_label())];
+        labels.extend(outputs.iter().map(|(_, label)| label.as_str().into()));
+        let index = match self.playback.preferred_output() {
+            None => 0,
+            Some((id, label)) => match outputs.iter().position(|(available, _)| available == &id) {
+                Some(i) => i + 1,
+                None => {
+                    labels.push(format!("{label} (nicht verfügbar)").into());
+                    outputs.len() + 1
+                }
+            },
+        };
+        app.set_output_labels(ModelRc::new(VecModel::from(labels)));
+        app.set_output_choice(index as i32);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn present_output_query(&self, app: &StudioWindow, list: Inventory) {
+        self.present_outputs(app, &list);
+        app.set_devices_busy(false);
+        let issue = if self.outputs.borrow().is_empty() {
+            list.issues
+                .first()
+                .map_or("Keine Audioausgänge gefunden.", String::as_str)
+        } else {
+            ""
+        };
+        app.set_output_error(issue.into());
+    }
+    fn poll_query(
+        self: &Rc<Self>,
+        app: &StudioWindow,
+        present: fn(&Self, &StudioWindow, Inventory),
+    ) {
+        let (weak_state, weak_app) = (Rc::downgrade(self), app.as_weak());
+        self.timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(50),
+            move || {
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                if state.closing.get() {
+                    state.timer.stop();
+                    return;
+                }
+                let result = state.worker.borrow_mut().poll();
+                if let Some(list) = result {
+                    state.timer.stop();
+                    if let Some(app) = weak_app.upgrade() {
+                        present(&state, &app, list);
+                    }
+                }
+            },
+        );
     }
     fn editable(&self, app: &StudioWindow) -> bool {
         !self.closing.get()
@@ -551,15 +604,20 @@ pub(crate) fn bind_with_playback(
         devices::Kind::Input,
     ));
     app.set_output_choice_supported(cfg!(any(target_os = "android", windows, target_os = "macos")));
+    app.set_room_output_choice_supported(cfg!(any(windows, target_os = "macos")));
     app.set_room_devices_supported(cfg!(any(windows, target_os = "macos", target_os = "android")));
     #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     {
+        state.render_outputs(app);
         let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
         app.on_choose_output(move |index| {
             let (Some(state), Some(app)) = (weak_state.upgrade(), weak_app.upgrade()) else {
                 return;
             };
-            if !state.editable(&app) {
+            if state.closing.get()
+                || app.get_devices_busy()
+                || cfg!(target_os = "android") && !state.editable(&app)
+            {
                 return;
             }
             let chosen = if index == 0 {
@@ -580,11 +638,33 @@ pub(crate) fn bind_with_playback(
             let result = state
                 .playback
                 .select_desktop_output(id.as_deref().map(|id| (id, label.as_str())));
-            if result.is_ok() {
-                localtake_native_core::diagnostics::set_output(id.is_some().then_some(label.as_str()));
-            }
-            app.set_source_error(result.err().unwrap_or_default().into());
+            app.set_output_error(result.err().unwrap_or_default().into());
+            state.render_outputs(&app);
             super::playback_ui::render(&app, &state.playback);
+        });
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
+        app.on_query_outputs(move || {
+            let (Some(state), Some(app)) = (weak_state.upgrade(), weak_app.upgrade()) else {
+                return;
+            };
+            if state.closing.get() || app.get_devices_busy() {
+                return;
+            }
+            let started = state.worker.borrow_mut().start_with(devices::query_outputs);
+            match started {
+                Ok(true) => {
+                    app.set_devices_busy(true);
+                    app.set_output_error("".into());
+                    state.poll_query(&app, DeviceUi::present_output_query);
+                }
+                Ok(false) => (),
+                Err(_) => {
+                    app.set_output_error("Audioausgänge konnten nicht abgefragt werden.".into())
+                }
+            }
         });
     }
     app.set_device_status(
@@ -610,16 +690,6 @@ pub(crate) fn bind_with_playback(
         }
         #[cfg(target_os = "macos")]
         app.invoke_refresh_microphone_permission();
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Err(message) = state.playback.select_desktop_output(None) {
-            app.set_source_error(message.into());
-            return;
-        }
-        #[cfg(target_os = "android")]
-        if let Err(message) = state.playback.select_output(None, "") {
-            app.set_source_error(message.into());
-            return;
-        }
         let started = {
             let mut choices = state.selection.lock().unwrap();
             if choices.locked() {
@@ -637,14 +707,6 @@ pub(crate) fn bind_with_playback(
                 state.retire_android_cameras();
                 #[cfg(any(target_os = "macos", test))]
                 state.retire_mac_catalog();
-                #[cfg(any(target_os = "android", windows, target_os = "macos"))]
-                {
-                    state.outputs.borrow_mut().clear();
-                    app.set_output_labels(ModelRc::new(VecModel::from(vec![
-                        slint::SharedString::from(system_output_label()),
-                    ])));
-                    super::playback_ui::render(&app, &state.playback);
-                }
                 state.cameras.borrow_mut().clear();
                 state.microphones.borrow_mut().clear();
                 state.selected(&app);
@@ -661,27 +723,7 @@ pub(crate) fn bind_with_playback(
                     Vec::<slint::SharedString>::new(),
                 )));
                 app.set_device_status("Geräteliste wird gelesen …".into());
-                let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
-                state.timer.start(
-                    slint::TimerMode::Repeated,
-                    Duration::from_millis(50),
-                    move || {
-                        let Some(state) = weak_state.upgrade() else {
-                            return;
-                        };
-                        if state.closing.get() {
-                            state.timer.stop();
-                            return;
-                        }
-                        let result = state.worker.borrow_mut().poll();
-                        if let Some(list) = result {
-                            state.timer.stop();
-                            if let Some(app) = weak_app.upgrade() {
-                                state.present(&app, list);
-                            }
-                        }
-                    },
-                );
+                state.poll_query(&app, DeviceUi::present);
             }
             Ok(false) => {}
             Err(_) => app.set_device_status(

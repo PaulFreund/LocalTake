@@ -12,11 +12,15 @@ use std::{
 #[cfg(windows)]
 #[path = "devices/windows.rs"]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{endpoint_id, endpoint_name};
 
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[path = "devices/macos.rs"]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{default_output, output_info};
 
 pub(crate) const MAX_PER_KIND: usize = 128;
 pub(crate) const MAX_TEXT: usize = 4096;
@@ -271,7 +275,7 @@ pub(crate) fn source_selection_supported(kind: Kind) -> bool {
 pub(crate) fn query(stop: &AtomicBool) -> Inventory {
     #[cfg(windows)]
     {
-        windows::query(stop)
+        windows::query(stop, false)
     }
     #[cfg(target_os = "android")]
     {
@@ -286,6 +290,14 @@ pub(crate) fn query(stop: &AtomicBool) -> Inventory {
         let _ = stop;
         Inventory::failure("Die Geräteabfrage ist auf dieser Plattform noch nicht verfügbar.")
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn query_outputs(stop: &AtomicBool) -> Inventory {
+    #[cfg(windows)]
+    return windows::query(stop, true);
+    #[cfg(target_os = "macos")]
+    return macos::query_outputs(stop);
 }
 
 struct Running {

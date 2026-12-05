@@ -15,6 +15,8 @@ pub(crate) mod ios;
 mod native;
 mod queue;
 pub(crate) use queue::Permit;
+#[cfg(target_os = "macos")]
+pub(crate) use route::verify_queue_uid;
 mod route;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod selection;

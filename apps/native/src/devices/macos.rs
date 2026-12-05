@@ -273,17 +273,22 @@ fn optional<T>(
     }
 }
 
-fn inventory(reader: &Reader<'_>) -> Result<Inventory, Failure> {
+fn inventory(reader: &Reader<'_>, outputs_only: bool) -> Result<Inventory, Failure> {
     let objects = reader.ids(1, address(DEVICES, GLOBAL), MAX_PER_KIND * 2)?;
     let mut list = Inventory::default();
-    list.issues.push(
-        "Die Liste bestätigt keine Mikrofon-Systemfreigabe oder nutzbare Aufnahmeformate.".into(),
-    );
-    let input = optional(
-        reader.scalar(1, DEFAULT_INPUT),
-        "Standard-Audioeingang",
-        &mut list.issues,
-    )?;
+    let input = if outputs_only {
+        None
+    } else {
+        list.issues.push(
+            "Die Liste bestätigt keine Mikrofon-Systemfreigabe oder nutzbare Aufnahmeformate."
+                .into(),
+        );
+        optional(
+            reader.scalar(1, DEFAULT_INPUT),
+            "Standard-Audioeingang",
+            &mut list.issues,
+        )?
+    };
     let output = optional(
         reader.scalar(1, DEFAULT_OUTPUT),
         "Standard-Audioausgang",
@@ -318,6 +323,9 @@ fn inventory(reader: &Reader<'_>) -> Result<Inventory, Failure> {
         )?;
         for (kind, scope, default) in [(Kind::Input, INPUT, input), (Kind::Output, OUTPUT, output)]
         {
+            if outputs_only && kind != Kind::Output {
+                continue;
+            }
             reader.check()?;
             let Some(streams) = optional(
                 reader.ids(object, address(STREAMS, scope), MAX_STREAMS),
@@ -363,8 +371,8 @@ fn inventory(reader: &Reader<'_>) -> Result<Inventory, Failure> {
     Ok(list)
 }
 
-fn query_with(api: &Api, stop: &AtomicBool) -> Inventory {
-    let result = inventory(&Reader { api, stop });
+fn query_with(api: &Api, stop: &AtomicBool, outputs_only: bool) -> Inventory {
+    let result = inventory(&Reader { api, stop }, outputs_only);
     if stop.load(Ordering::Acquire) {
         return Inventory::default();
     }
@@ -377,8 +385,34 @@ fn query_with(api: &Api, stop: &AtomicBool) -> Inventory {
 
 #[cfg(target_os = "macos")]
 pub(super) fn query(stop: &AtomicBool) -> Inventory {
-    let audio = query_with(&ffi::API, stop);
+    let audio = query_with(&ffi::API, stop, false);
     cameras::native::query(audio, stop)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn query_outputs(stop: &AtomicBool) -> Inventory {
+    query_with(&ffi::API, stop, true)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn default_output() -> Option<u32> {
+    let reader = Reader {
+        api: &ffi::API,
+        stop: &AtomicBool::new(false),
+    };
+    reader.scalar(1, DEFAULT_OUTPUT).ok().filter(|id| *id != 0)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn output_info(object: u32) -> Option<(String, Option<String>)> {
+    let reader = Reader {
+        api: &ffi::API,
+        stop: &AtomicBool::new(false),
+    };
+    Some((
+        reader.text(object, UID).ok()?,
+        reader.text(object, NAME).ok(),
+    ))
 }
 
 #[cfg(test)]

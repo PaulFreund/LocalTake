@@ -458,10 +458,207 @@ fn desktop_output_choice_validates_ids_and_names_the_chosen_output() {
     controls
         .select_desktop_output(Some(("{0.0.0.00000000}.{abc}", "Kopf\nhörer")))
         .unwrap();
-    assert_eq!(controls.desktop_output().as_deref(), Some("{0.0.0.00000000}.{abc}"));
+    assert_eq!(
+        controls.desktop_output().map(|(id, _)| id).as_deref(),
+        Some("{0.0.0.00000000}.{abc}")
+    );
     assert_eq!(controls.desktop_output_hint(), "Ausgang: Kopf hörer.");
     controls.select_desktop_output(None).unwrap();
     assert_eq!(controls.desktop_output(), None);
     controls.shutdown();
     assert!(controls.select_desktop_output(None).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn desktop_output_follows_default_and_keeps_two_receivers_on_the_existing_room() {
+    const NAMES: [&str; 2] = ["Monitor", "Kopfhörer"];
+    struct Routed {
+        output: Fake,
+        device: usize,
+        system: bool,
+        default: Arc<AtomicUsize>,
+        available: Arc<AtomicUsize>,
+    }
+    impl Output for Routed {
+        fn capacity(&mut self) -> Result<Option<usize>> {
+            if self.available.load(Ordering::Acquire) & (1 << self.device) == 0 {
+                return Err("synthetic selected device removed");
+            }
+            self.output.capacity()
+        }
+        fn write(&mut self, values: &[f32]) -> Result<()> {
+            self.output.write(values)
+        }
+        fn name(&self) -> Option<&str> {
+            Some(NAMES[self.device])
+        }
+        fn default_route_changed(&mut self, _: bool) -> Result<bool> {
+            Ok(self.system && self.default.load(Ordering::Acquire) != self.device)
+        }
+    }
+    let controls = Controls::default().start_on();
+    let default = Arc::new(AtomicUsize::new(0));
+    let available = Arc::new(AtomicUsize::new(0b11));
+    let selection = controls.clone();
+    let system = default.clone();
+    let devices = available.clone();
+    let make = factory_with(
+        controls.clone(),
+        Arc::new(move |signal| {
+            let choice = selection.desktop_output();
+            let device = match choice.as_ref().map(|(id, _)| id.as_str()) {
+                None => system.load(Ordering::Acquire),
+                Some("monitor") => 0,
+                Some("headset") => 1,
+                _ => return Err("synthetic output access denied"),
+            };
+            Ok(Box::new(Routed {
+                output: Fake { signal },
+                device,
+                system: choice.is_none(),
+                default: system.clone(),
+                available: devices.clone(),
+            }))
+        }),
+    );
+    let mut port = make();
+    let peers = [Uuid::new_v4(), Uuid::new_v4()];
+    let sources = peers.map(|peer| port.audio.source(peer).unwrap());
+    let bytes = encoded();
+    let feed = |first: u16| {
+        for n in first..first + 8 {
+            for source in &sources {
+                source.packet(n, u32::from(n) * 960, &bytes);
+            }
+        }
+    };
+    let ready = |name| {
+        let s = port.audio.state();
+        s.ready && s.output_name.as_deref() == Some(name) && s.peers == 2
+    };
+    let heard_both = || {
+        let s = port.audio.state();
+        peers
+            .iter()
+            .all(|peer| s.written.iter().any(|w| w.span.peer == *peer))
+    };
+
+    until(|| ready(NAMES[0])).await;
+    feed(0);
+    until(heard_both).await;
+    let original = port.audio.state().revision;
+    default.store(1, Ordering::Release);
+    until(|| ready(NAMES[1])).await;
+    assert!(port.audio.state().revision > original);
+    feed(8);
+    until(heard_both).await;
+
+    controls
+        .select_desktop_output(Some(("monitor", NAMES[0])))
+        .unwrap();
+    until(|| ready(NAMES[0])).await;
+    let selected = port.audio.state().revision;
+    default.store(0, Ordering::Release);
+    default.store(1, Ordering::Release);
+    feed(16);
+    until(heard_both).await;
+    assert_eq!(port.audio.state().revision, selected);
+    assert!(ready(NAMES[0]));
+
+    available.store(0b10, Ordering::Release);
+    until(|| port.audio.state().error == "synthetic selected device removed").await;
+    assert!(!port.audio.state().enabled);
+    assert!(port.audio.state().output_name.is_none());
+    assert_eq!(controls.desktop_output().unwrap().0, "monitor");
+    assert_eq!(port.audio.state().peers, 2);
+    controls.select_desktop_output(None).unwrap();
+    assert!(!port.audio.state().enabled);
+    controls.toggle();
+    until(|| ready(NAMES[1])).await;
+    feed(24);
+    until(heard_both).await;
+
+    controls
+        .select_desktop_output(Some(("denied", "Gesperrt")))
+        .unwrap();
+    until(|| port.audio.state().error == "synthetic output access denied").await;
+    assert!(!port.audio.state().enabled);
+    assert!(port.audio.state().output_name.is_none());
+    assert_eq!(port.audio.state().peers, 2);
+    port.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn desktop_rebind_waits_for_actual_close_and_opens_only_the_latest_choice() {
+    use std::sync::Condvar;
+    #[derive(Default)]
+    struct Hold {
+        entered: AtomicUsize,
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+    impl Hold {
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+    }
+    struct Release(Arc<Hold>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    struct Held {
+        output: Fake,
+        hold: Arc<Hold>,
+    }
+    impl Output for Held {
+        fn capacity(&mut self) -> Result<Option<usize>> {
+            self.output.capacity()
+        }
+        fn write(&mut self, values: &[f32]) -> Result<()> {
+            self.output.write(values)
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let mut released = self.hold.released.lock().unwrap();
+            self.hold.entered.fetch_add(1, Ordering::Release);
+            while !*released {
+                released = self.hold.wake.wait(released).unwrap();
+            }
+        }
+    }
+    let controls = Controls::default().start_on();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let hold = Arc::new(Hold::default());
+    let selection = controls.clone();
+    let seen = opened.clone();
+    let gate = hold.clone();
+    let make = factory_with(
+        controls.clone(),
+        Arc::new(move |signal| {
+            seen.lock()
+                .unwrap()
+                .push(selection.desktop_output().map(|(id, _)| id));
+            Ok(Box::new(Held {
+                output: Fake { signal },
+                hold: gate.clone(),
+            }))
+        }),
+    );
+    let mut port = make();
+    let _release = Release(hold.clone());
+    until(|| port.audio.state().ready).await;
+    controls.select_desktop_output(Some(("a", "A"))).unwrap();
+    until(|| hold.entered.load(Ordering::Acquire) == 1).await;
+    controls.select_desktop_output(Some(("b", "B"))).unwrap();
+    controls.toggle();
+    controls.toggle();
+    assert_eq!(*opened.lock().unwrap(), vec![None]);
+    hold.release();
+    until(|| port.audio.state().ready).await;
+    assert_eq!(*opened.lock().unwrap(), vec![None, Some("b".into())]);
+    port.close().await.unwrap();
 }
