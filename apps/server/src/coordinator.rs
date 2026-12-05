@@ -1190,35 +1190,68 @@ impl Coordinator {
             "record.status" => {
                 let status = &message["status"];
                 let previous = room.members[index].peer.recording.as_ref();
-                if room.take.as_ref().is_some_and(|take| {
-                    if take.id == status["recordingId"] {
-                        matches!(take.phase, TakePhase::Preparing | TakePhase::Cancelled)
+                let current_take = room
+                    .take
+                    .as_ref()
+                    .is_some_and(|take| take.id == status["recordingId"]);
+                if let Some(take) = &room.take {
+                    if current_take {
+                        if take.phase == TakePhase::Cancelled
                             || !take.participants.contains(&identity.participant_id)
-                    } else {
-                        matches!(
-                            take.phase,
-                            TakePhase::Preparing | TakePhase::Recording | TakePhase::Stopping
-                        ) || previous.is_some_and(|v| v["recordingId"] == take.id)
+                        {
+                            return Ok(());
+                        }
+                        if take.phase == TakePhase::Preparing {
+                            // Older clients may finish a prepared writer with
+                            // a failure before sending a take-specific decline.
+                            if status["state"] == "failed" {
+                                let reason = status["sources"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter_map(|source| source["error"].as_str())
+                                    .find(|error| !error.is_empty())
+                                    .unwrap_or("Aufnahmevorbereitung fehlgeschlagen.");
+                                room.exclude_preparing(&identity.participant_id, reason);
+                                self.resolve_preparation(room, false);
+                                self.publish(room);
+                            }
+                            return Ok(());
+                        }
+                    } else if matches!(
+                        take.phase,
+                        TakePhase::Preparing | TakePhase::Recording | TakePhase::Stopping
+                    ) || previous.is_some_and(|v| v["recordingId"] == take.id)
+                    {
+                        return Ok(());
                     }
-                }) || previous.is_some_and(|v| {
-                    v["recordingId"] == status["recordingId"]
-                        && recording_progress(&v["state"]) > recording_progress(&status["state"])
+                }
+                let previous = previous.filter(|old| old["recordingId"] == status["recordingId"]);
+                let progress = recording_progress(&status["state"]);
+                let sources = status["sources"].as_array().unwrap();
+                if previous.is_some_and(|old| {
+                    let old_progress = recording_progress(&old["state"]);
+                    old_progress > progress
+                        || (progress >= 2
+                            && old_progress == progress
+                            && sources.is_empty()
+                            && old["sources"].as_array().is_some_and(|known| !known.is_empty()))
                 }) {
                     return Ok(());
                 }
-                let terminal_update = matches!(
-                    status["state"].as_str(),
-                    Some("saved" | "partial" | "failed")
-                ) && previous.is_none_or(|v| {
-                    v["recordingId"] != status["recordingId"] || v["state"] != status["state"]
-                });
+                // The first confirmed running status is needed for resume
+                // after a crash, even before the next heartbeat checkpoint.
+                let durable_update = current_take
+                    && (status["state"] == "recording" || progress >= 2)
+                    && previous.is_none_or(|old| {
+                        old["state"] != status["state"]
+                            || (progress >= 2 && !sources.is_empty()
+                                && old["sources"].as_array().is_some_and(Vec::is_empty))
+                    });
                 let key = json!([
                     status["recordingId"],
                     status["state"],
-                    status["sources"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
+                    sources.iter()
                         .map(|s| json!([s["state"], s["error"], s["warning"]]))
                         .collect::<Vec<_>>()
                 ])
@@ -1254,7 +1287,7 @@ impl Coordinator {
                 let settled = room.settle();
                 if finished_without_stop {
                     self.checkpoint(room, CheckpointUpdate::Supersede);
-                } else if terminal_update || settled {
+                } else if durable_update || settled {
                     self.checkpoint(room, CheckpointUpdate::Change);
                 }
                 self.publish(room);

@@ -711,11 +711,13 @@ impl Session {
                     self.unstarted_resume = Some(active.prepared.token());
                     return std::mem::take(&mut self.pending);
                 }
-                if !active.acknowledged {
-                    self.reject(
-                        active.prepared.recording_id(),
-                        "Native Vorbereitung fehlgeschlagen oder unterbrochen.",
-                    );
+                if active.started.is_none() {
+                    let reason = if snapshot.reason.is_empty() {
+                        "Native Vorbereitung fehlgeschlagen oder unterbrochen."
+                    } else {
+                        &snapshot.reason
+                    };
+                    self.reject(active.prepared.recording_id(), reason);
                 }
                 if self.recent.len() == 32 {
                     self.recent.pop_front();

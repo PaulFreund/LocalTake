@@ -232,20 +232,19 @@ describe("coordinator over real WebSockets", () => {
       const started = await guest.wait((m) => m.type === "record.start");
       if (started.type !== "record.start" || started.take.startAt === undefined)
         throw new Error("Missing start");
-      const markerId = randomUUID();
       guest.send({
         type: "record.status",
         status: { recordingId, state: "recording", sources: [] },
       });
-      guest.send({
-        type: "marker",
-        recordingId,
-        markerId,
-        kind: "B",
-        at: started.take.startAt,
-      });
       await host.wait(
-        (m) => m.type === "room.state" && !!m.state.take?.markers?.length,
+        (m) =>
+          m.type === "room.state" &&
+          m.state.peers.some(
+            (p) =>
+              p.id === guestCredentials.participantId &&
+              p.recording?.recordingId === recordingId &&
+              p.recording.state === "recording",
+          ),
       );
       host.send({ type: "clock.probe", t1: 123 });
       const previousClock = await host.wait((m) => m.type === "clock.reply");
@@ -267,7 +266,7 @@ describe("coordinator over real WebSockets", () => {
             startAt: started.take.startAt,
             participants: [guestCredentials.participantId],
             excluded: { [first.host.participantId]: "Nur Archiv" },
-            markers: [{ id: markerId, seconds: 0 }],
+            markers: [],
           },
         },
       });
@@ -290,6 +289,17 @@ describe("coordinator over real WebSockets", () => {
       if (clock.type !== "clock.reply") throw new Error("Missing clock");
       expect(clock.t2).toBeGreaterThanOrEqual(previousClock.t3 - 10);
       const reconnectedHost = await second.connect(first.host, "Archiv");
+      const markerId = randomUUID();
+      continued.send({
+        type: "marker",
+        recordingId,
+        markerId,
+        kind: "B",
+        at: started.take.startAt,
+      });
+      await reconnectedHost.wait(
+        (m) => m.type === "room.state" && !!m.state.take?.markers?.length,
+      );
       const stop = {
         type: "record.stop",
         recordingId,
@@ -309,6 +319,7 @@ describe("coordinator over real WebSockets", () => {
             id: recordingId,
             phase: "stopping",
             stopAt: stopped.stopAt,
+            markers: [{ id: markerId, seconds: 0 }],
           },
         },
       });
@@ -336,6 +347,118 @@ describe("coordinator over real WebSockets", () => {
       await rm(takeStateDirectory, { recursive: true, force: true });
     }
   });
+  it("withdraws a failed prepared writer while the healthy recorder starts and settles", async () => {
+    const f = await fixture();
+    const recipient = await f.join();
+    const host = await f.connect(f.host, "Host");
+    const guest = await f.connect(recipient, "Gast");
+    host.send({ type: "ready", ready: true, archiveReady: true });
+    guest.send({ type: "ready", ready: true });
+    await host.wait(
+      (m) => m.type === "room.state" && m.state.peers.every((p) => p.ready),
+    );
+    host.send({ type: "record.prepare", commandId: randomUUID() });
+    const preparing = await guest.wait((m) => m.type === "record.prepare");
+    if (preparing.type !== "record.prepare")
+      throw new Error("Missing preparation");
+    const recordingId = preparing.take.id;
+    const ready = {
+      type: "record.ready",
+      recordingId,
+      ready: true,
+      prepared: true,
+    };
+    guest.send(ready);
+    await host.wait(
+      (m) =>
+        m.type === "room.state" &&
+        !!m.state.take?.ready.includes(recipient.participantId),
+    );
+    guest.send({
+      type: "record.status",
+      status: { recordingId, state: "failed", sources: [] },
+    });
+    await host.wait(
+      (m) =>
+        m.type === "room.state" &&
+        m.state.take?.phase === "preparing" &&
+        !!m.state.take.excluded?.[recipient.participantId],
+    );
+    guest.send(ready);
+    host.send(ready);
+    expect(await host.wait((m) => m.type === "record.start")).toMatchObject({
+      take: {
+        participants: [f.host.participantId],
+        ready: [f.host.participantId],
+      },
+    });
+    host.send({ type: "record.stop", commandId: randomUUID(), recordingId });
+    await host.wait((m) => m.type === "record.stop");
+    host.send({
+      type: "record.status",
+      status: { recordingId, state: "partial", sources: [] },
+    });
+    const done = await guest.wait(
+      (m) => m.type === "room.state" && m.state.take?.phase === "done",
+    );
+    if (done.type !== "room.state") throw new Error("Missing stopped room");
+    expect(
+      done.state.peers.find((p) => p.id === recipient.participantId)?.connected,
+    ).toBe(true);
+  });
+
+  it("preserves known partial track sizes when a later report has no inventory", async () => {
+    const f = await fixture();
+    const host = await f.connect(f.host, "Host");
+    host.send({ type: "ready", ready: true, archiveReady: true });
+    host.send({ type: "record.prepare", commandId: randomUUID() });
+    const preparing = await host.wait((m) => m.type === "record.prepare");
+    if (preparing.type !== "record.prepare")
+      throw new Error("Missing preparation");
+    const recordingId = preparing.take.id;
+    host.send({
+      type: "record.ready",
+      recordingId,
+      ready: true,
+      prepared: true,
+    });
+    await host.wait((m) => m.type === "record.start");
+    host.send({ type: "record.stop", recordingId, commandId: randomUUID() });
+    await host.wait((m) => m.type === "record.stop");
+    const source = {
+      trackId: randomUUID(),
+      label: "Mikrofon",
+      kind: "audio",
+      state: "partial",
+      savedSeconds: 1,
+      capturedSeconds: 1,
+      bytes: 1000,
+      segments: 1,
+    };
+    host.send({
+      type: "record.status",
+      status: { recordingId, state: "partial", sources: [source] },
+    });
+    await host.wait(
+      (m) =>
+        m.type === "room.state" &&
+        m.state.take?.phase === "done" &&
+        m.state.peers[0].recording?.sources[0]?.bytes === 1000,
+    );
+    host.send({
+      type: "record.status",
+      status: { recordingId, state: "partial", sources: [] },
+    });
+    host.send({ type: "clock.probe", t1: 2 });
+    await host.wait((m) => m.type === "clock.reply");
+    const observer = await f.connect(await f.join(), "Beobachter");
+    if (observer.welcome.type !== "welcome") throw new Error("Missing welcome");
+    expect(
+      observer.welcome.state.peers.find((p) => p.id === f.host.participantId)
+        ?.recording?.sources,
+    ).toEqual([source]);
+  });
+
   it("rejects missing or foreign WebSocket origins with the original close code", async () => {
     const f = await fixture();
     for (const origin of [undefined, "https://attacker.invalid"]) {

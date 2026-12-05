@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { StudioRuntime } from "../apps/client/src/core/runtime.js";
+import { RecordingSession } from "../apps/client/src/recorder/session.js";
 import { LocalStore } from "../apps/client/src/storage/store.js";
 import { backgroundStorage } from "../apps/client/src/storage/activity.js";
 import type {
@@ -174,6 +175,7 @@ async function groupStart() {
   };
   const session = {
     meta: { recordingId: take.id, trackIds: [] },
+    status: { recordingId: take.id, state: "recording", sources: [] },
     prepare: vi.fn(async () => {}),
     start: vi.fn(async (_start?: number) => {}),
     stop: vi.fn(async () => {}),
@@ -252,6 +254,63 @@ it("starts the same prepared writer once when another participant is excluded", 
   expect(f.newRecording).toHaveBeenCalledOnce();
   expect(f.session.prepare).toHaveBeenCalledOnce();
   expect(f.session.start).toHaveBeenCalledExactlyOnceWith(active.startAt);
+  expect(f.send).toHaveBeenCalledWith({
+    type: "record.status",
+    status: f.session.status,
+  });
+});
+
+it("releases a prepared group writer when a suspended timer wakes too late", async () => {
+  vi.useFakeTimers();
+  const f = await groupStart();
+  await f.prepare();
+  const timer = vi.spyOn(globalThis, "setTimeout");
+  const active = await f.authorize([f.own]);
+  const index = timer.mock.calls.findIndex(([, delay]) => delay === 100);
+  expect(index).toBeGreaterThanOrEqual(0);
+  const callback = timer.mock.calls[index][0] as () => void;
+  clearTimeout(timer.mock.results[index].value);
+  await vi.advanceTimersByTimeAsync(5100);
+  expect(performance.now() - active.startAt!).toBeGreaterThanOrEqual(5000);
+  callback();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.session.start).not.toHaveBeenCalled();
+  expect(f.session.stop).toHaveBeenCalledOnce();
+  expect(f.send).toHaveBeenCalledWith({
+    type: "record.status",
+    status: { recordingId: f.take.id, state: "failed", sources: [] },
+  });
+});
+
+it("rechecks the group deadline after awaiting recorder preparation", async () => {
+  vi.useFakeTimers();
+  const { studio } = await groupStart();
+  const session = new RecordingSession(
+    studio.store!,
+    new EventTarget() as never,
+    {} as never,
+    [],
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    "Gast",
+    studio.quality,
+  );
+  const prepare = Promise.withResolvers<void>();
+  const activate = vi.fn();
+  Object.assign(session, {
+    prepare: () => prepare.promise,
+    runners: [{ activate }],
+  });
+  const stop = vi.spyOn(session, "stop").mockResolvedValue();
+  const started = session.start(performance.now());
+  const result = expect(started).rejects.toThrow(
+    "Gemeinsamer Aufnahmestart verpasst.",
+  );
+  await vi.advanceTimersByTimeAsync(251);
+  prepare.resolve();
+  await result;
+  expect(activate).not.toHaveBeenCalled();
+  expect(stop).toHaveBeenCalledOnce();
 });
 
 it.each(["stop", "withdrawal"])(

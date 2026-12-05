@@ -690,6 +690,47 @@ async fn positive_prepare_waits_for_the_matching_worker_and_duplicate_messages_d
     f.close().await;
 }
 #[tokio::test(flavor = "current_thread")]
+async fn terminal_failure_before_start_retracts_an_acknowledged_preparation() {
+    let mut f = Fixture::new().await;
+    let mut take = take(&f.room);
+    let plan = f.prepare(&take).await;
+    f.io.updates.send_replace(f.prepared(&plan));
+    assert_eq!(f.session.flush(&f.clock)[0]["ready"], true);
+
+    let mut failed = f.prepared(&plan);
+    failed.source_ready = false;
+    failed.phase = Phase::Finished;
+    failed.reason = "Kamera vor Aufnahmestart getrennt.".into();
+    failed.status = Some(TakeStatus {
+        recording_id: take.id,
+        state: SourceState::Failed,
+        sources: vec![],
+    });
+    f.io.updates.send_replace(failed);
+    let messages = f.session.flush(&f.clock);
+    assert_eq!(
+        messages[0],
+        json!({
+            "type": "record.ready",
+            "recordingId": take.id,
+            "ready": false,
+            "reason": "Kamera vor Aufnahmestart getrennt."
+        })
+    );
+    assert!(messages.iter().any(|message| {
+        message["type"] == "record.status" && message["status"]["state"] == "failed"
+    }));
+
+    take.phase = "recording".into();
+    take.ready = take.participants.clone();
+    take.start_at = Some(f.clock.now_ms() + 1000.);
+    f.session.start(take, &f.clock);
+    assert!(f.session.flush(&f.clock).is_empty());
+    assert!(f.io.commands.try_recv().is_err());
+    f.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn same_epoch_socket_retry_preserves_the_started_take_and_reconciles_stop_once() {
     let mut f = Fixture::new().await;
     let (take, start) = f.start().await;

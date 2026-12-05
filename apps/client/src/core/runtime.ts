@@ -21,7 +21,10 @@ import {
   type StorageSelection,
   type BrowserStorageStatus,
 } from "../storage/selection.js";
-import { RecordingSession } from "../recorder/session.js";
+import {
+  GROUP_START_MAX_LATENESS_MS,
+  RecordingSession,
+} from "../recorder/session.js";
 import { takeCoverage } from "../../../../packages/protocol/src/coverage.js";
 // Keep export code with the loaded release, including in long-lived tabs.
 import { exportSession, exportScreenPreviews } from "../export/exporter.js";
@@ -2280,11 +2283,18 @@ export class StudioRuntime extends EventTarget {
             : { recordingId: take.id, state: "failed", sources: [] },
       });
     };
-    if (!Number.isFinite(delay) || delay < -250 || delay > 5000) {
+    const missedStart = () => {
       void this.stopLocal().then(
         () => fail(new Error("Gemeinsamer Aufnahmestart verpasst.")),
         fail,
       );
+    };
+    if (
+      !Number.isFinite(delay) ||
+      delay < -GROUP_START_MAX_LATENESS_MS ||
+      delay > 5000
+    ) {
+      missedStart();
       return;
     }
     this.startTimer = setTimeout(
@@ -2295,6 +2305,10 @@ export class StudioRuntime extends EventTarget {
         const activeTake = this.room.state?.take;
         if (activeTake?.id !== take.id || activeTake.phase !== "recording") {
           void this.stopLocal().catch(fail);
+          return;
+        }
+        if (performance.now() - expectedStartMs > GROUP_START_MAX_LATENESS_MS) {
+          missedStart();
           return;
         }
         this.pendingStart = false;
@@ -2550,23 +2564,28 @@ export class StudioRuntime extends EventTarget {
     this.armed = false;
     this.publishPresence();
     this.changed();
+    let started = false;
     let lastSent = 0;
+    const sendStatus = () => {
+      this.room.send({ type: "record.status", status: session.status });
+      lastSent = performance.now();
+    };
     session.addEventListener("change", () => {
       this.changed();
       if (session.resumePending) return;
       if (
-        performance.now() - lastSent >= 1000 ||
+        (started && performance.now() - lastSent >= 1000) ||
         ["saved", "partial", "failed"].includes(session.status.state)
-      ) {
-        this.room.send({ type: "record.status", status: session.status });
-        lastSent = performance.now();
-      }
+      )
+        sendStatus();
     });
     session.addEventListener("error", (event) =>
       this.report((event as CustomEvent).detail),
     );
     try {
       await session.start(expectedStartMs);
+      started = true;
+      sendStatus();
       this.storeMarkers(this.room.state?.take ?? null);
       this.diagnostics.record("recorder", "started", { recordingId });
       await this.wake();

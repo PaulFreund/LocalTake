@@ -27,6 +27,7 @@ const FINALIZE_MAX_MS = 120_000;
 const FINALIZE_METADATA_MS = 30_000;
 const CAPTURE_IDLE_MS = 8_000;
 const CAPTURE_REPLY_MS = 2_000;
+export const GROUP_START_MAX_LATENESS_MS = 250;
 const RESTART_GAP =
   "Das erneute Öffnen der Seite hat die lokale Aufnahme unterbrochen.";
 
@@ -286,6 +287,12 @@ export class RecordingSession extends EventTarget {
       await this.prepare();
       this.checkOpen();
       if (this.active) return;
+      if (
+        expectedStartMs !== undefined &&
+        (!Number.isFinite(expectedStartMs) ||
+          performance.now() - expectedStartMs > GROUP_START_MAX_LATENESS_MS)
+      )
+        throw new Error("Gemeinsamer Aufnahmestart verpasst.");
       for (const source of this.sources)
         if (source.track.readyState !== "live")
           throw new Error(`${source.label}: Gerät nicht verfügbar.`);
