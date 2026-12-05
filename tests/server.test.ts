@@ -407,7 +407,7 @@ describe("coordinator over real WebSockets", () => {
     ).toBe(true);
   });
 
-  it("preserves known partial track sizes when a later report has no inventory", async () => {
+  it("preserves known partial track sizes across empty and older reports", async () => {
     const f = await fixture();
     const host = await f.connect(f.host, "Host");
     host.send({ type: "ready", ready: true, archiveReady: true });
@@ -435,6 +435,7 @@ describe("coordinator over real WebSockets", () => {
       bytes: 1000,
       segments: 1,
     };
+    const second = { ...source, trackId: randomUUID(), bytes: 2400 };
     host.send({
       type: "record.status",
       status: { recordingId, state: "partial", sources: [source] },
@@ -447,7 +448,28 @@ describe("coordinator over real WebSockets", () => {
     );
     host.send({
       type: "record.status",
+      status: { recordingId, state: "partial", sources: [source, second] },
+    });
+    await host.wait(
+      (m) =>
+        m.type === "room.state" &&
+        m.state.peers[0].recording?.sources.length === 2,
+    );
+    host.send({
+      type: "record.status",
       status: { recordingId, state: "partial", sources: [] },
+    });
+    host.send({
+      type: "record.status",
+      status: { recordingId, state: "partial", sources: [source] },
+    });
+    host.send({
+      type: "record.status",
+      status: {
+        recordingId,
+        state: "partial",
+        sources: [source, { ...second, bytes: 1200 }],
+      },
     });
     host.send({ type: "clock.probe", t1: 2 });
     await host.wait((m) => m.type === "clock.reply");
@@ -456,7 +478,7 @@ describe("coordinator over real WebSockets", () => {
     expect(
       observer.welcome.state.peers.find((p) => p.id === f.host.participantId)
         ?.recording?.sources,
-    ).toEqual([source]);
+    ).toEqual([source, second]);
   });
 
   it("rejects missing or foreign WebSocket origins with the original close code", async () => {

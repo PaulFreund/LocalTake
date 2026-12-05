@@ -8,7 +8,7 @@ import {
   type TrackMeta,
 } from "../packages/protocol/src/index.js";
 
-async function fixture(localStartMs = 0) {
+async function fixture(localStartMs = 0, legacyUnstartedEpoch = false) {
   const root = new MemoryDirectory();
   const handle = root as unknown as FileSystemDirectoryHandle;
   const store = new LocalStore(handle);
@@ -50,13 +50,22 @@ async function fixture(localStartMs = 0) {
   };
   await store.initialize(recording);
   await store.prepareTrack(recording, track);
+  if (legacyUnstartedEpoch) {
+    const base = await store.participant(
+      recording.recordingId,
+      recording.participantId,
+    );
+    const tracks = await base.getDirectoryHandle("tracks");
+    const original = await tracks.getDirectoryHandle(trackId);
+    await original.getDirectoryHandle(crypto.randomUUID(), { create: true });
+  }
   await store.startTrack(recording, { ...track, localStartMs });
   return { root, handle, store, recording, track, mapping };
 }
 
 describe("bound periodic clock observations", () => {
   it("persists transferable bindings while retaining the original segment and worker start time", async () => {
-    const f = await fixture(123);
+    const f = await fixture(123, true);
     // The worker fills this arrival timestamp independently of the main copy.
     const segment = await f.store.commit(
       f.recording,
@@ -101,6 +110,9 @@ describe("bound periodic clock observations", () => {
     expect(inventory.tracks[0]?.localStartMs).toBe(123);
     expect(inventory.segments[0]?.clockMappingId).toBe(f.track.clock.id);
     expect(inventory.segments[0]?.sha256).toBe(segment.sha256);
+    expect(inventory.issues).toEqual([
+      "Kein gültiger Aufnahmeabschluss: gesicherter Teilbestand.",
+    ]);
   });
   it.each([
     { localMs: 5000 },

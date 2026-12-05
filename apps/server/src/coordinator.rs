@@ -529,6 +529,17 @@ fn recording_progress(state: &Value) -> u8 {
         _ => 0,
     }
 }
+fn regresses_final_inventory(previous: &Value, sources: &[Value]) -> bool {
+    previous["sources"].as_array().is_some_and(|known| {
+        known.iter().any(|old| {
+            !sources.iter().any(|source| {
+                source["trackId"] == old["trackId"]
+                    && source["bytes"].as_f64() >= old["bytes"].as_f64()
+                    && source["segments"].as_f64() >= old["segments"].as_f64()
+            })
+        })
+    })
+}
 #[derive(Clone)]
 pub struct Identity {
     pub room_id: String,
@@ -1234,8 +1245,7 @@ impl Coordinator {
                     old_progress > progress
                         || (progress >= 2
                             && old_progress == progress
-                            && sources.is_empty()
-                            && old["sources"].as_array().is_some_and(|known| !known.is_empty()))
+                            && regresses_final_inventory(old, sources))
                 }) {
                     return Ok(());
                 }
@@ -1245,8 +1255,7 @@ impl Coordinator {
                     && (status["state"] == "recording" || progress >= 2)
                     && previous.is_none_or(|old| {
                         old["state"] != status["state"]
-                            || (progress >= 2 && !sources.is_empty()
-                                && old["sources"].as_array().is_some_and(Vec::is_empty))
+                            || (progress >= 2 && old["sources"] != status["sources"])
                     });
                 let key = json!([
                     status["recordingId"],

@@ -21,7 +21,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("releases every worker and the recording lock when a later source cannot initialize", async () => {
+it("keeps a prepared source recording when another worker cannot initialize", async () => {
   const workers: FakeWorker[] = [];
   let locked = false;
   class FakeWorker {
@@ -29,6 +29,7 @@ it("releases every worker and the recording lock when a later source cannot init
     track: any;
     terminated = false;
     stopped = false;
+    capturing = false;
     constructor() {
       workers.push(this);
     }
@@ -37,7 +38,9 @@ it("releases every worker and the recording lock when a later source cannot init
         if (workers.length === 2)
           throw new DOMException("Handle cannot be cloned", "DataCloneError");
         this.track = message.track;
+        queueMicrotask(() => this.onmessage?.({ data: { type: "ready" } }));
       }
+      if (message.type === "capture") this.capturing = true;
       if (message.type === "stop") {
         this.stopped = true;
         queueMicrotask(() =>
@@ -110,8 +113,21 @@ it("releases every worker and the recording lock when a later source cannot init
     "Test",
     "720",
   );
-  await expect(session.start()).rejects.toThrow("Handle cannot be cloned");
+  await session.start();
   expect(workers).toHaveLength(2);
+  expect(workers[0].capturing).toBe(true);
+  expect(workers[0].stopped).toBe(false);
+  expect(workers[1].terminated).toBe(true);
+  expect(locked).toBe(true);
+  expect(store.finish).not.toHaveBeenCalled();
+  expect(session.status.sources).toContainEqual(
+    expect.objectContaining({
+      trackId: sources[1].id,
+      state: "failed",
+      error: "Handle cannot be cloned",
+    }),
+  );
+  await session.stop();
   expect(workers[0].stopped).toBe(true);
   expect(workers.every((worker) => worker.terminated)).toBe(true);
   expect(locked).toBe(false);

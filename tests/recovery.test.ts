@@ -3,6 +3,7 @@ import {
   interruptedActiveTake,
   lostCoordinatedTake,
   reconnectedRecordingStatus,
+  unreportedAdmittedTake,
 } from "../apps/client/src/room/recovery.js";
 import { LocalStore } from "../apps/client/src/storage/store.js";
 import type {
@@ -70,6 +71,12 @@ describe("recording status after reconnect", () => {
     expect(interruptedActiveTake(state, self)).toBeNull();
     state.peers[0].recording = { ...active, recordingId: crypto.randomUUID() };
     expect(interruptedActiveTake(state, self)).toBeNull();
+    expect(unreportedAdmittedTake(state, self)).toBe(take);
+    expect(
+      unreportedAdmittedTake({ ...state, take: { ...take, ready: [] } }, self),
+    ).toBeNull();
+    state.peers[0].recording = { ...active, state: "failed" };
+    expect(unreportedAdmittedTake(state, self)).toBeNull();
   });
   it("finalizes an orphaned room take after coordinator state loss, without affecting solo capture or an ordinary reconnect", () => {
     const roomId = crypto.randomUUID(),
@@ -165,6 +172,19 @@ it("extends only the authenticated room's unfinished originals and refuses stale
   expect(await store.reviseRecording(previous, { add: fresh })).toEqual(
     continued,
   );
+  await expect(
+    store.restoreUnstartedExtension(previous, [fresh[0]]),
+  ).rejects.toThrow();
+  expect(await store.restoreUnstartedExtension(previous, fresh)).toEqual(
+    previous,
+  );
+  expect(await store.restoreUnstartedExtension(previous, fresh)).toEqual(
+    previous,
+  );
+  expect(await store.unfinishedRecording(original)).toEqual(previous);
+  expect(await store.reviseRecording(previous, { add: fresh })).toEqual(
+    continued,
+  );
   await store.finish(continued, {
     formatVersion: 1,
     recordingId: continued.recordingId,
@@ -175,5 +195,8 @@ it("extends only the authenticated room's unfinished originals and refuses stale
   await expect(store.unfinishedRecording(original)).rejects.toThrow();
   await expect(
     store.reviseRecording(previous, { add: fresh }),
+  ).rejects.toThrow();
+  await expect(
+    store.restoreUnstartedExtension(previous, fresh),
   ).rejects.toThrow();
 });

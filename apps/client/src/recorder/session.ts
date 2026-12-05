@@ -55,7 +55,9 @@ export class RecordingSession extends EventTarget {
   private sourceChange: Promise<void> | null = null;
   private candidate: Runner | null = null;
   private readonly sourceTimes = new Map<string, Partial<CaptureWindow>>();
+  private readonly preparationFailures = new Map<string, SourceStatus>();
   private predecessor: RecordingMeta | null = null;
+  private resuming: Promise<void> | null = null;
   private resumeCommitted = false;
   private timing: CaptureWindow | null = null;
   private readonly mediaStarts = new Map<string, number>();
@@ -285,20 +287,75 @@ export class RecordingSession extends EventTarget {
     );
     this.checkOpen();
     const context = await this.capture.audioContext();
-    await context.audioWorklet.addModule(pcmWorkletUrl);
-    if (this.sources.some((source) => source.kind === "audio"))
-      await prepareAudioClock(context);
-    this.checkOpen();
-    for (const source of this.sources) {
-      if (source.track.readyState !== "live")
-        throw new Error(`${source.label}: Gerät nicht verfügbar.`);
-      this.runners.push(this.createRunner(source, context, recording));
+    let audioError: string | undefined;
+    if (
+      this.sources.some(
+        (source) =>
+          source.kind === "audio" && source.track.readyState === "live",
+      )
+    ) {
+      try {
+        await context.audioWorklet.addModule(pcmWorkletUrl);
+        await prepareAudioClock(context);
+      } catch (error) {
+        audioError = error instanceof Error ? error.message : String(error);
+      }
     }
-    this.capture.addEventListener("ended", this.ended);
-    await Promise.all(this.runners.map((r) => r.ready));
     this.checkOpen();
-    const failed = this.status.sources.find((s) => s.error);
-    if (failed) throw new Error(`${failed.label}: ${failed.error}`);
+    this.capture.addEventListener("ended", this.ended);
+    const prepared = await Promise.allSettled(
+      this.sources.map(async (source) => {
+        if (source.track.readyState !== "live")
+          throw new Error("Gerät nicht verfügbar.");
+        if (source.kind === "audio" && audioError !== undefined)
+          throw new Error(audioError);
+        const runner = this.createRunner(source, context, recording);
+        this.runners.push(runner);
+        try {
+          await runner.ready;
+          if (source.track.readyState !== "live")
+            throw new Error("Gerät nicht verfügbar.");
+        } catch (error) {
+          runner.stop(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      }),
+    );
+    this.checkOpen();
+    for (const [index, result] of prepared.entries()) {
+      if (result.status !== "rejected") continue;
+      const source = this.sources[index];
+      const error =
+        result.reason instanceof Error
+          ? result.reason.message
+          : String(result.reason);
+      const failed: SourceStatus = {
+        trackId: source.id,
+        label: source.label,
+        kind: source.kind,
+        state: "failed",
+        capturedSeconds: 0,
+        savedSeconds: 0,
+        bytes: 0,
+        segments: 0,
+        error: (
+          error || "Aufnahmequelle konnte nicht vorbereitet werden."
+        ).slice(0, 300),
+      };
+      this.preparationFailures.set(source.id, failed);
+      this.status.sources = [
+        ...this.status.sources.filter((status) => status.trackId !== source.id),
+        failed,
+      ];
+    }
+    if (
+      this.runners.every((runner) =>
+        this.status.sources.some(
+          (status) => status.trackId === runner.sourceId && status.error,
+        ),
+      )
+    )
+      throw new Error("Keine vorbereitete Aufnahmequelle ist verfügbar.");
   }
   async start(expectedStartMs?: number) {
     try {
@@ -315,6 +372,7 @@ export class RecordingSession extends EventTarget {
       for (const source of this.sources) {
         const status = this.status.sources.find((s) => s.trackId === source.id);
         const error =
+          this.preparationFailures.get(source.id)?.error ??
           status?.error ??
           (source.track.readyState === "live"
             ? undefined
@@ -324,41 +382,23 @@ export class RecordingSession extends EventTarget {
       if (this.runners.every((runner) => failures.has(runner.sourceId)))
         throw new Error("Keine vorbereitete Aufnahmequelle ist verfügbar.");
       if (this.resumeAt && this.predecessor) {
-        this.resumeAt();
-        this.meta = await this.store.reviseRecording(this.predecessor, {
-          add: this.sources.map((source) => source.id),
-        });
-        this.resumeCommitted = true;
-        this.issues.push(RESTART_GAP);
-        this.checkOpen();
-        this.timelineStartMs = this.resumeAt();
-        this.startedAtMs = performance.now();
+        const resuming = this.activateResume(
+          this.predecessor,
+          this.resumeAt,
+          failures,
+        );
+        this.resuming = resuming;
+        try {
+          await resuming;
+        } finally {
+          this.resuming = null;
+        }
       } else {
         this.startedAtMs = expectedStartMs ?? performance.now();
         this.timelineStartMs = this.startedAtMs;
+        this.activateRunners(failures);
       }
-      this.timing = { startMs: this.startedAtMs, stopMs: this.startedAtMs };
-      let activated = false;
-      for (const runner of this.runners) {
-        const failure = failures.get(runner.sourceId);
-        if (failure) {
-          this.removeSource(runner.sourceId, this.startedAtMs, failure);
-          continue;
-        }
-        try {
-          runner.activate();
-          activated = true;
-        } catch (error) {
-          this.removeSource(
-            runner.sourceId,
-            this.startedAtMs,
-            error instanceof Error ? error.message : String(error),
-          );
-        }
-      }
-      if (!activated)
-        throw new Error("Keine vorbereitete Aufnahmequelle konnte starten.");
-      this.active = true;
+      this.checkOpen();
       this.statusTimer = setInterval(() => {
         this.publish();
         if (
@@ -387,6 +427,57 @@ export class RecordingSession extends EventTarget {
       await this.stop();
       throw error;
     }
+  }
+  private async activateResume(
+    previous: RecordingMeta,
+    resumeAt: () => number,
+    failures: ReadonlyMap<string, string>,
+  ) {
+    resumeAt();
+    const additions = this.sources.map((source) => source.id);
+    try {
+      this.meta = await this.store.reviseRecording(previous, {
+        add: additions,
+      });
+      // Recheck the room after writing the extension. Until activation no new
+      // samples can exist, so a failed admission can restore the open take.
+      this.checkOpen();
+      this.timelineStartMs = resumeAt();
+      this.startedAtMs = performance.now();
+      this.activateRunners(failures);
+      this.resumeCommitted = true;
+      this.issues.push(RESTART_GAP);
+    } catch (error) {
+      this.meta = await this.store.restoreUnstartedExtension(
+        previous,
+        additions,
+      );
+      throw error;
+    }
+  }
+  private activateRunners(failures: ReadonlyMap<string, string>) {
+    this.timing = { startMs: this.startedAtMs, stopMs: this.startedAtMs };
+    let activated = false;
+    for (const runner of this.runners) {
+      const failure = failures.get(runner.sourceId);
+      if (failure) {
+        this.removeSource(runner.sourceId, this.startedAtMs, failure);
+        continue;
+      }
+      try {
+        runner.activate();
+        activated = true;
+      } catch (error) {
+        this.removeSource(
+          runner.sourceId,
+          this.startedAtMs,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    if (!activated)
+      throw new Error("Keine vorbereitete Aufnahmequelle konnte starten.");
+    this.active = true;
   }
   private createRunner(
     source: CaptureSource,
@@ -886,6 +977,7 @@ export class RecordingSession extends EventTarget {
     this.status.state = "finalizing";
     this.publish();
     await this.preparation?.catch(() => undefined);
+    await this.resuming?.catch(() => undefined);
     let sourceChangeSettled = true;
     try {
       const change = this.sourceChange;
@@ -901,6 +993,10 @@ export class RecordingSession extends EventTarget {
       this.metadataError(error);
     }
     const sources = await Promise.all(this.runners.map((r) => r.finished));
+    for (const failed of this.preparationFailures.values()) {
+      if (!sources.some((source) => source.trackId === failed.trackId))
+        sources.push(failed);
+    }
     try {
       await storageDeadline(
         () => Promise.all([...this.metadataJobs]),

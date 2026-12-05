@@ -4,24 +4,45 @@ import type {
   RoomState,
 } from "../../../../packages/protocol/src/index.js";
 
+function admittedParticipant(state: RoomState, participantId: string) {
+  const { take } = state;
+  if (
+    !take?.participants.includes(participantId) ||
+    !take.ready.includes(participantId) ||
+    take.excluded?.[participantId]
+  )
+    return undefined;
+  return state.peers.find(
+    (peer) => peer.id === participantId && peer.connected,
+  );
+}
+
 export function interruptedActiveTake(state: RoomState, participantId: string) {
   const { take } = state;
-  const peer = state.peers.find((entry) => entry.id === participantId);
+  const peer = admittedParticipant(state, participantId);
   if (
     take?.phase === "recording" &&
     take.createdAt &&
     take.startAt !== undefined &&
     Number.isFinite(take.startAt) &&
     take.stopAt === undefined &&
-    take.participants.includes(participantId) &&
-    take.ready.includes(participantId) &&
-    !take.excluded?.[participantId] &&
-    peer?.connected &&
-    peer.recording?.recordingId === take.id &&
+    peer?.recording?.recordingId === take.id &&
     peer.recording.state === "recording"
   )
     return take;
   return null;
+}
+
+// A page can reload after admission but before announcing its first status.
+// The coordinator still expects this participant to finish the take.
+export function unreportedAdmittedTake(
+  state: RoomState,
+  participantId: string,
+) {
+  const { take } = state;
+  if (take?.phase !== "recording" && take?.phase !== "stopping") return null;
+  const peer = admittedParticipant(state, participantId);
+  return peer && peer.recording?.recordingId !== take.id ? take : null;
 }
 
 // The coordinator keeps takes in RAM. After losing that state, no host command

@@ -34,6 +34,7 @@ import {
   interruptedActiveTake,
   lostCoordinatedTake,
   reconnectedRecordingStatus,
+  unreportedAdmittedTake,
 } from "../room/recovery.js";
 import { LiveMesh } from "../live/mesh.js";
 import { PlaybackOutput } from "../live/output.js";
@@ -51,6 +52,7 @@ import { TelemetryUploader } from "./telemetry.js";
 import {
   qualitySchema,
   type Inventory,
+  type RecordingStatus,
   type RoomState,
   type RoomTake,
   type TakeMarker,
@@ -2057,7 +2059,10 @@ export class StudioRuntime extends EventTarget {
     )?.recording;
     if (recordingId && previous?.recordingId !== recordingId) return;
     const status = reconnectedRecordingStatus(undefined, previous);
-    if (status && this.room.send({ type: "record.status", status })) {
+    if (status) this.publishInterrupted(status);
+  }
+  private publishInterrupted(status: RecordingStatus) {
+    if (this.room.send({ type: "record.status", status })) {
       this.notice =
         "Die lokale Aufnahme wurde unterbrochen. Gesicherte Segmente bleiben im Archiv.";
       this.diagnostics.record("recorder", "interrupted_by_reload", {
@@ -2083,7 +2088,26 @@ export class StudioRuntime extends EventTarget {
       const local = this.recording || this.lastRecording;
       if (local && !local.resumePending)
         this.room.send({ type: "record.status", status: local.status });
-      if (!interruptedActiveTake(message.state, message.participantId)) {
+      const current = this.room.state;
+      const unreported =
+        this.room.connected &&
+        this.room.credentials?.participantId === message.participantId &&
+        current?.roomId === message.state.roomId &&
+        current.take?.id === message.state.take?.id &&
+        unreportedAdmittedTake(current, message.participantId);
+      if (unreported) {
+        // A signaling reconnect in the same page still has its prepared or
+        // running owner. A fresh page needs to retire the interrupted attempt.
+        if (
+          local?.meta.recordingId !== unreported.id &&
+          this.preparation?.take.id !== unreported.id
+        )
+          this.publishInterrupted({
+            recordingId: unreported.id,
+            state: "failed",
+            sources: [],
+          });
+      } else if (!interruptedActiveTake(message.state, message.participantId)) {
         const previous = message.state.peers.find(
           (peer) => peer.id === message.participantId,
         )?.recording;

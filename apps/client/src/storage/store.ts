@@ -951,6 +951,35 @@ export class LocalStore {
         ? { ...previous, trackIds: [...previous.trackIds, ...additions] }
         : { ...previous, trackWindows: change.trackWindows },
     );
+    await this.replaceRecordingMetadata(previous, updated);
+    return updated;
+  }
+  async restoreUnstartedExtension(
+    recording: RecordingMeta,
+    added: readonly string[],
+  ) {
+    const previous = recordingMetaSchema.parse(recording);
+    const staged = recordingMetaSchema.parse({
+      ...previous,
+      trackIds: [...previous.trackIds, ...added],
+    });
+    if (
+      this.area !== "local" ||
+      previous.purpose !== "recording" ||
+      previous.trackWindows ||
+      !added.length ||
+      new Set(staged.trackIds).size !== staged.trackIds.length
+    )
+      throw new Error(
+        "Die ungestartete Spurerweiterung kann nicht zurückgenommen werden.",
+      );
+    await this.replaceRecordingMetadata(staged, previous);
+    return previous;
+  }
+  private async replaceRecordingMetadata(
+    previous: RecordingMeta,
+    updated: RecordingMeta,
+  ) {
     const dir = await this.participant(
       previous.recordingId,
       previous.participantId,
@@ -974,10 +1003,9 @@ export class LocalStore {
       await replaceJson(dir, name, updated);
       if ((await read()) !== wanted)
         throw new Error(
-          "Erweiterte Aufnahmemetadaten konnten nicht bestätigt werden.",
+          "Geänderte Aufnahmemetadaten konnten nicht bestätigt werden.",
         );
     });
-    return updated;
   }
   async prepareTrack(recording: RecordingMeta, track: TrackMeta) {
     trackMetaSchema.parse(track);
@@ -1002,7 +1030,6 @@ export class LocalStore {
       },
       this.options.onWriteProgress,
     );
-    await directory(dir, [track.epochId], true, this.writerDirectories);
     await this.clock(recording, track.clock);
   }
   async startTrack(recording: RecordingMeta, track: TrackMeta) {
@@ -1011,13 +1038,14 @@ export class LocalStore {
       recording.recordingId,
       recording.participantId,
     );
+    const dir = await directory(
+      base,
+      ["tracks", track.trackId],
+      false,
+      this.writerDirectories,
+    );
     await writeJson(
-      await directory(
-        base,
-        ["tracks", track.trackId, track.epochId],
-        false,
-        this.writerDirectories,
-      ),
+      await directory(dir, [track.epochId], true, this.writerDirectories),
       "epoch.json",
       track,
       this.options.onWriteProgress,
@@ -1620,11 +1648,25 @@ export class LocalStore {
           )
             continue;
           const epochDir = epoch as FileSystemDirectoryHandle;
-          const track = trackMetaSchema.parse(
-            await readJson(epochDir, "epoch.json"),
-          );
-          if (track.trackId !== trackId || track.epochId !== epoch.name)
-            throw new Error("Spuridentität stimmt nicht.");
+          let track: TrackMeta;
+          try {
+            track = trackMetaSchema.parse(
+              await readJson(epochDir, "epoch.json"),
+            );
+            if (track.trackId !== trackId || track.epochId !== epoch.name)
+              throw new Error("Spuridentität stimmt nicht.");
+          } catch (error) {
+            // Older recorders created empty epoch directories during preflight.
+            // Inspect the succeeding epochs even if one has no valid metadata.
+            if (
+              (error as DOMException).name !== "NotFoundError" ||
+              !(await epochDir.values().next()).done
+            )
+              result.issues.push(
+                `Spur ${trackId}/${epoch.name}: ${String(error)}`,
+              );
+            continue;
+          }
           result.tracks.push(track);
           const names = new Set<string>();
           const receipts: Segment[] = [];
