@@ -1138,10 +1138,6 @@ export class StudioRuntime extends EventTarget {
       throw new Error(
         "Dieser Browser bietet keine direkte Ordnerauswahl an. Bitte Desktop-Chrome oder Edge über HTTPS oder localhost verwenden.",
       );
-    const recoveryAtPick =
-      this.currentRecoveryTake()?.phase === "recording"
-        ? this.takeRecovery
-        : null;
     this.beginStorageChange();
     this.notice = "Aufnahmeordner im Auswahldialog wählen …";
     this.changed();
@@ -1156,13 +1152,15 @@ export class StudioRuntime extends EventTarget {
       const store = new LocalStore(root);
       stage = `Schreibtest für „${root.name}“`;
       await this.checkFolder(store);
-      const recovery =
-        this.currentRecoveryTake()?.phase === "recording"
-          ? this.takeRecovery
-          : this.takeRecovery === recoveryAtPick
-            ? recoveryAtPick
-            : null;
-      if (recovery) {
+      const { credentials, state } = this.room;
+      if (credentials && state?.roomId !== credentials.roomId) {
+        stage = "Aufnahmestatus im Raum prüfen";
+        throw new Error("Der Raum wird verbunden. Bitte danach erneut wählen.");
+      }
+      // The room client keeps its last authenticated state across a reconnect.
+      // Protect that take even while the replacement socket awaits welcome.
+      const recovery = this.takeRecovery;
+      if (recovery && this.currentRecoveryTake(true)?.phase === "recording") {
         stage = "Originalordner für die Wiederaufnahme prüfen";
         const status = await this.checkRecoveryArchive(store, recovery);
         if (status !== "open")
@@ -2145,12 +2143,12 @@ export class StudioRuntime extends EventTarget {
     const status = reconnectedRecordingStatus(undefined, previous);
     if (status) this.publishInterrupted(status);
   }
-  private currentRecoveryTake() {
+  private currentRecoveryTake(useLastRoomState = false) {
     const recovery = this.takeRecovery;
     const { connected, credentials, state } = this.room;
     if (
       !recovery ||
-      !connected ||
+      (!connected && !useLastRoomState) ||
       credentials?.roomId !== recovery.roomId ||
       credentials.participantId !== recovery.participantId ||
       state?.roomId !== recovery.roomId ||
