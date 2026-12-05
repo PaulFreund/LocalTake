@@ -2298,7 +2298,7 @@ export class StudioRuntime extends EventTarget {
         unreportedAdmittedTake(current, message.participantId);
       if (unreported) {
         if (this.preparation?.take.id === unreported.id) {
-          this.scheduleGroupRecording(unreported);
+          this.scheduleGroupRecording(unreported, true);
         } else if (local?.meta.recordingId !== unreported.id) {
           if (unreported.phase === "stopping") {
             this.finishUnreportedRecording(unreported.id, "partial");
@@ -2504,7 +2504,7 @@ export class StudioRuntime extends EventTarget {
       if (revision === this.preparationRevision) this.initializing = null;
     }
   }
-  private scheduleGroupRecording(take: RoomTake) {
+  private scheduleGroupRecording(take: RoomTake, reconnecting = false) {
     const preparation = this.preparation;
     const credentials = this.room.credentials;
     if (
@@ -2544,7 +2544,10 @@ export class StudioRuntime extends EventTarget {
         fail,
       );
     };
-    if (!this.resumeClockReady()) {
+    if (
+      (reconnecting || this.startClockTimer !== undefined) &&
+      !this.resumeClockReady()
+    ) {
       this.startClockTimer ??= setTimeout(() => {
         this.startClockTimer = undefined;
         if (this.preparation === preparation) missedStart();
