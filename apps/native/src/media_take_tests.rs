@@ -204,6 +204,51 @@ async fn provider_failure_is_persisted_per_track_while_healthy_track_keeps_a_val
     assert_eq!(completion.sources[1].state, SourceState::Saved);
 }
 #[tokio::test(flavor = "current_thread")]
+async fn start_with_a_failed_writer_still_arms_and_saves_the_healthy_track() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = Arc::new(Archive::open(root.path()).unwrap());
+    let (clock, plan, wire) = prepared_plan();
+    let mut take = Take::prepare(
+        archive,
+        plan.clone(),
+        "Synthetic pre-start writer fault".into(),
+        specs(),
+    )
+    .await
+    .unwrap();
+    let (start, stop) = start_plan(&clock, &plan, wire);
+    let inputs = take.inputs();
+    let [Input::Audio(failed), Input::Audio(healthy)] = inputs.as_slice() else {
+        unreachable!()
+    };
+    failed.fail(audio::Error::Interrupted);
+    take.start(start.clone()).unwrap();
+    feed(
+        healthy.clone(),
+        &start,
+        audio::Settings {
+            sample_rate: 48000,
+            channels: 1,
+        },
+        3,
+    )
+    .await
+    .unwrap();
+    let report = take.close(Some(stop)).await.unwrap();
+    assert!(!report.complete);
+    let statuses = take.statuses();
+    assert_eq!(statuses[0].state, SourceState::Failed);
+    assert_eq!(
+        statuses[0].error,
+        Some(audio::Error::Interrupted.to_string())
+    );
+    assert_eq!(statuses[1].state, SourceState::Saved);
+    assert!(
+        !report.segments.is_empty()
+            && report.segments.iter().all(|s| s.track_id == statuses[1].track_id)
+    );
+}
+#[tokio::test(flavor = "current_thread")]
 async fn fresh_coverage_marks_only_the_late_track_partial_in_visible_status() {
     let root = tempfile::tempdir().unwrap();
     let archive = Arc::new(Archive::open(root.path()).unwrap());

@@ -1050,214 +1050,284 @@ impl Take {
     ) -> Result<(), String> {
         let inputs = worker.inputs();
         let watches = worker.updates();
+        if self.slots.len() != inputs.len() || inputs.len() != watches.len() {
+            return Err("Quellen und Aufnahmespuren stimmen nicht überein.".into());
+        }
         self.worker = Some(worker);
+        for index in 0..self.slots.len() {
+            let worker = self.worker.as_mut().unwrap();
+            if self.slots[index].retired {
+                if let Some(reason) = &self.slots[index].error {
+                    worker.source_failed(index, reason.clone());
+                }
+            } else if let Some(reason) = worker.source_failure(index).map(str::to_owned) {
+                self.retire(index, reason);
+            }
+        }
         // The room has one live camera and one live microphone slot. Use the
         // chosen source (Paul, 25.11.), else the first, as before.
         let pick = |is: &dyn Fn(&Spec) -> bool| {
             self.slots
                 .iter()
-                .position(|s| is(&s.spec) && s.spec.live_choice())
-                .or_else(|| self.slots.iter().position(|s| is(&s.spec)))
+                .position(|s| !s.retired && is(&s.spec) && s.spec.live_choice())
+                .or_else(|| self.slots.iter().position(|s| !s.retired && is(&s.spec)))
         };
         let live_video = pick(&|s: &Spec| s.video().is_some());
-        let live_audio = pick(&|s: &Spec| matches!(s, Spec::Audio { .. }));
-        let mut preview_assigned = false;
-        let mut audio_assigned = false;
-        for (index, ((slot, input), updates)) in
-            self.slots.iter_mut().zip(inputs).zip(watches).enumerate()
-        {
-            let (video_turn, audio_turn) = (live_video == Some(index), live_audio == Some(index));
-            slot.writer = Some(updates);
-            if matches!(slot.provider, Some(Provider::SharedAudio(_))) {
-                audio_assigned = true;
-                slot.sends_live = true;
+        let shared_audio = self
+            .slots
+            .iter()
+            .any(|slot| !slot.retired && matches!(slot.provider, Some(Provider::SharedAudio(_))));
+        let live_audio = if shared_audio {
+            None
+        } else {
+            pick(&|s: &Spec| matches!(s, Spec::Audio { .. }))
+        };
+        for (index, (input, updates)) in inputs.into_iter().zip(watches).enumerate() {
+            if self.slots[index].retired {
                 continue;
             }
-            #[cfg(any(target_os = "android", test))]
-            if let Spec::AndroidScreen { source, .. } = &slot.spec {
-                let media_take::Input::AndroidScreen(input) = input else {
-                    return Err("Android-Screen-Writerformat stimmt nicht überein.".into());
-                };
-                let mut live = None;
-                // The bounded mailbox may wait without a codec. This permits
-                // an explicit first Live opt-in after Prepare/Start as well;
-                // no image/encoder is admitted while Video is disabled.
-                if let Some(screen) = self.screen_handle.as_ref() {
-                    let settings = source
-                        .settings(self.quality.unwrap())
-                        .map_err(|e| e.to_string())?;
-                    let origin = self.plan.as_ref().unwrap().origin();
-                    #[cfg(test)]
-                    let opened = match source.live_codec() {
-                        Some(codec) => live_camera::Worker::spawn_screen_test(
-                            screen.clone(),
-                            settings,
-                            origin,
-                            codec,
-                        ),
-                        None => live_camera::Worker::spawn_screen(screen.clone(), settings, origin),
-                    };
-                    #[cfg(not(test))]
-                    let opened =
-                        live_camera::Worker::spawn_screen(screen.clone(), settings, origin);
-                    match opened {
-                        Ok((worker, input)) => {
-                            self.live_screen = Some(worker);
-                            live = Some(input);
-                        }
-                        Err(reason) => {
-                            if let Some(revision) = screen.capture_revision() {
-                                screen.failed(revision, &reason);
-                            }
-                        }
-                    }
-                }
-                let (source, updates) = source
-                    .open_tapped(
-                        self.plan.as_ref().unwrap().clone(),
-                        self.quality.unwrap(),
-                        input,
-                        live,
-                    )
+            self.slots[index].writer = Some(updates);
+            if let Err(error) = self.attach_source(
+                index,
+                input,
+                (live_video == Some(index)).then_some(camera),
+                (live_audio == Some(index)).then_some(audio),
+            ) {
+                self.retire(index, error);
+            }
+        }
+        self.require_surviving_source()
+    }
+    fn attach_source(
+        &mut self,
+        index: usize,
+        input: media_take::Input,
+        camera: Option<&localtake_native_core::live::Camera>,
+        audio: Option<&localtake_native_core::live_audio::Audio>,
+    ) -> Result<(), String> {
+        let slot = &mut self.slots[index];
+        if matches!(slot.provider, Some(Provider::SharedAudio(_))) {
+            slot.sends_live = true;
+            return Ok(());
+        }
+        #[cfg(any(target_os = "android", test))]
+        if let Spec::AndroidScreen { source, .. } = &slot.spec {
+            let media_take::Input::AndroidScreen(input) = input else {
+                return Err("Android-Screen-Writerformat stimmt nicht überein.".into());
+            };
+            let mut live = None;
+            // The bounded mailbox may wait without a codec. This permits
+            // an explicit first Live opt-in after Prepare/Start as well;
+            // no image/encoder is admitted while Video is disabled.
+            if let Some(screen) = self.screen_handle.as_ref() {
+                let settings = source
+                    .settings(self.quality.unwrap())
                     .map_err(|e| e.to_string())?;
-                slot.provider = Some(Provider::AndroidScreen(source, updates));
-                continue;
-            }
-            #[cfg(any(target_os = "macos", test))]
-            if let Spec::MacScreen {
-                source, settings, ..
-            } = &slot.spec
-            {
-                let media_take::Input::MacScreen(input) = input else {
-                    return Err("Mac-Screen-Writerformat stimmt nicht überein.".into());
-                };
-                let (source, updates) = source
-                    .open(
-                        self.plan.as_ref().unwrap().clone(),
-                        settings(self.quality.unwrap()),
-                        input,
-                        self.screen_handle.clone().unwrap_or_default(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                slot.provider = Some(Provider::MacScreen(source, updates));
-                continue;
-            }
-            #[cfg(windows)]
-            if let Spec::Screen { source, .. } = &slot.spec {
-                let media_take::Input::Video(input) = input else {
-                    return Err("Screen-Writerformat stimmt nicht überein.".into());
-                };
-                let mut live = None;
-                if let Some(screen) = self.screen_handle.as_ref().filter(|s| s.state().allowed) {
-                    match live_camera::Worker::spawn_screen(
+                let origin = self.plan.as_ref().unwrap().origin();
+                #[cfg(test)]
+                let opened = match source.live_codec() {
+                    Some(codec) => live_camera::Worker::spawn_screen_test(
                         screen.clone(),
-                        source
-                            .settings(self.quality.unwrap())
-                            .map_err(|e| e.to_string())?,
-                        self.plan.as_ref().unwrap().origin(),
-                    ) {
-                        Ok((worker, input)) => {
-                            self.live_screen = Some(worker);
-                            live = Some(input);
-                        }
-                        Err(reason) => {
-                            if let Some(rev) = screen.capture_revision() {
-                                screen.failed(rev, &reason);
-                            }
+                        settings,
+                        origin,
+                        codec,
+                    ),
+                    None => live_camera::Worker::spawn_screen(screen.clone(), settings, origin),
+                };
+                #[cfg(not(test))]
+                let opened = live_camera::Worker::spawn_screen(screen.clone(), settings, origin);
+                match opened {
+                    Ok((worker, input)) => {
+                        self.live_screen = Some(worker);
+                        live = Some(input);
+                    }
+                    Err(reason) => {
+                        if let Some(revision) = screen.capture_revision() {
+                            screen.failed(revision, &reason);
                         }
                     }
                 }
-                let (source, updates) = source
-                    .open_tapped(
-                        self.plan.as_ref().unwrap().clone(),
-                        self.quality.unwrap(),
-                        input,
-                        live,
-                    )
-                    .map_err(|e| e.to_string())?;
-                slot.provider = Some(Provider::Screen(source, updates));
-                continue;
             }
-            if let Some(Provider::Audio(source, state)) = &slot.provider {
-                if !audio_assigned && audio_turn && audio.state().allowed {
-                    let audio_source::State::Prepared(format) = *state.borrow() else {
-                        return Err("Mikrofonformat vor Livebindung nicht vorbereitet.".into());
-                    };
-                    match live_audio::Worker::spawn(audio.clone(), format.settings()) {
-                        Ok((worker, observer)) => {
-                            self.live_audio = Some(worker);
-                            slot.sends_live = true;
-                            source
-                                .observe(Arc::new(observer))
-                                .map_err(|e| e.to_string())?;
-                        }
-                        Err(reason) => {
-                            if let Some(rev) = audio.capture_revision() {
-                                audio.failed(rev, &reason);
-                            }
-                        }
-                    }
-                }
-                audio_assigned |= audio_turn;
-            }
-            if let (Some((source, settings)), media_take::Input::Video(input)) =
-                (slot.spec.video(), input)
-            {
-                let (source, updates) = source(
+            let (source, updates) = source
+                .open_tapped(
+                    self.plan.as_ref().unwrap().clone(),
+                    self.quality.unwrap(),
+                    input,
+                    live,
+                )
+                .map_err(|e| e.to_string())?;
+            slot.provider = Some(Provider::AndroidScreen(source, updates));
+            return Ok(());
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if let Spec::MacScreen {
+            source, settings, ..
+        } = &slot.spec
+        {
+            let media_take::Input::MacScreen(input) = input else {
+                return Err("Mac-Screen-Writerformat stimmt nicht überein.".into());
+            };
+            let (source, updates) = source
+                .open(
                     self.plan.as_ref().unwrap().clone(),
                     settings(self.quality.unwrap()),
                     input,
+                    self.screen_handle.clone().unwrap_or_default(),
                 )
                 .map_err(|e| e.to_string())?;
-                if !preview_assigned && video_turn {
-                    let preview = self.preview.as_ref().map(|p| {
-                        p.source(slot.spec.label().into()) as Arc<dyn video_source::Observer>
-                    });
-                    let mut live = None;
-                    if camera.state().allowed {
-                        match live_camera::Worker::spawn(
-                            camera.clone(),
-                            settings(self.quality.unwrap()),
-                        ) {
-                            Ok((worker, input)) => {
-                                self.live = Some(worker);
-                                slot.sends_live = true;
-                                live = Some(input);
-                            }
-                            Err(reason) => {
-                                if let Some(revision) = camera.capture_revision() {
-                                    camera.failed(revision, &reason);
-                                }
-                            }
+            slot.provider = Some(Provider::MacScreen(source, updates));
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if let Spec::Screen { source, .. } = &slot.spec {
+            let media_take::Input::Video(input) = input else {
+                return Err("Screen-Writerformat stimmt nicht überein.".into());
+            };
+            let mut live = None;
+            if let Some(screen) = self.screen_handle.as_ref().filter(|s| s.state().allowed) {
+                match live_camera::Worker::spawn_screen(
+                    screen.clone(),
+                    source
+                        .settings(self.quality.unwrap())
+                        .map_err(|e| e.to_string())?,
+                    self.plan.as_ref().unwrap().origin(),
+                ) {
+                    Ok((worker, input)) => {
+                        self.live_screen = Some(worker);
+                        live = Some(input);
+                    }
+                    Err(reason) => {
+                        if let Some(rev) = screen.capture_revision() {
+                            screen.failed(rev, &reason);
                         }
                     }
-                    if preview.is_some() || live.is_some() {
+                }
+            }
+            let (source, updates) = source
+                .open_tapped(
+                    self.plan.as_ref().unwrap().clone(),
+                    self.quality.unwrap(),
+                    input,
+                    live,
+                )
+                .map_err(|e| e.to_string())?;
+            slot.provider = Some(Provider::Screen(source, updates));
+            return Ok(());
+        }
+        if let Some(Provider::Audio(source, state)) = &slot.provider {
+            if let Some(audio) = audio.filter(|audio| audio.state().allowed) {
+                let audio_source::State::Prepared(format) = *state.borrow() else {
+                    return Err("Mikrofonformat vor Livebindung nicht vorbereitet.".into());
+                };
+                match live_audio::Worker::spawn(audio.clone(), format.settings()) {
+                    Ok((worker, observer)) => {
+                        self.live_audio = Some(worker);
+                        slot.sends_live = true;
                         source
-                            .observe(Arc::new(live_camera::Views { preview, live }))
+                            .observe(Arc::new(observer))
                             .map_err(|e| e.to_string())?;
                     }
-                    preview_assigned = true;
-                } else {
-                    // Recorded-only cameras still show in the own source
-                    // list (display only; the original is unaffected).
-                    let _ = source.observe(Arc::new(preview::side::Sink::new(
-                        slot.spec.label().into(),
-                    )));
+                    Err(reason) => {
+                        if let Some(rev) = audio.capture_revision() {
+                            audio.failed(rev, &reason);
+                        }
+                    }
                 }
-                slot.provider = Some(Provider::Video(source, updates));
             }
+            return Ok(());
         }
-        Ok(())
+        let (Some((source, settings)), media_take::Input::Video(input)) =
+            (slot.spec.video(), input)
+        else {
+            return Err("Quellen-/Writerformat stimmt nicht überein.".into());
+        };
+        let settings = settings(self.quality.unwrap());
+        let (source, updates) = source(self.plan.as_ref().unwrap().clone(), settings, input)
+            .map_err(|e| e.to_string())?;
+        let attached = if let Some(camera) = camera {
+            let preview = self
+                .preview
+                .as_ref()
+                .map(|p| p.source(slot.spec.label().into()) as Arc<dyn video_source::Observer>);
+            let mut live = None;
+            if camera.state().allowed {
+                match live_camera::Worker::spawn(camera.clone(), settings) {
+                    Ok((worker, input)) => {
+                        self.live = Some(worker);
+                        slot.sends_live = true;
+                        live = Some(input);
+                    }
+                    Err(reason) => {
+                        if let Some(revision) = camera.capture_revision() {
+                            camera.failed(revision, &reason);
+                        }
+                    }
+                }
+            }
+            if preview.is_some() || live.is_some() {
+                source
+                    .observe(Arc::new(live_camera::Views { preview, live }))
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(())
+            }
+        } else {
+            // Recorded-only cameras still show in the own source
+            // list (display only; the original is unaffected).
+            let _ = source.observe(Arc::new(preview::side::Sink::new(slot.spec.label().into())));
+            Ok(())
+        };
+        slot.provider = Some(Provider::Video(source, updates));
+        attached
+    }
+    fn require_surviving_source(&self) -> Result<(), String> {
+        if self.slots.iter().any(|slot| !slot.retired) {
+            Ok(())
+        } else {
+            let reason = self.reason();
+            Err(if reason.is_empty() {
+                "Keine aktive Aufnahmequelle mehr.".into()
+            } else {
+                reason
+            })
+        }
     }
     fn prepared(&self) -> bool {
+        let mut active = self.slots.iter().filter(|slot| !slot.retired);
         self.worker.is_some()
-            && self.slots.iter().all(|s| {
-                !s.retired
-                    && s.provider.as_ref().is_some_and(Provider::prepared)
-                    && s.writer.as_ref().is_some_and(media_take::Updates::prepared)
+            && active.clone().next().is_some()
+            && active.all(|slot| {
+                slot.provider.as_ref().is_some_and(Provider::prepared)
+                    && slot
+                        .writer
+                        .as_ref()
+                        .is_some_and(media_take::Updates::prepared)
             })
     }
+    fn check_sources_before_start(&mut self, start: &StartedTake) -> Result<(), String> {
+        if self.plan.as_ref().map(PreparedTake::token) != Some(start.prepared().token()) {
+            return Err(media_take::Error::State.to_string());
+        }
+        // A Start command can arrive before a queued provider or writer
+        // update. Retire those sources before arming any inputs.
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.retired {
+                continue;
+            }
+            let ended = slot
+                .provider
+                .as_ref()
+                .and_then(Provider::ended)
+                .or_else(|| slot.writer.as_ref().and_then(media_take::Updates::ended));
+            if let Some(reason) = ended {
+                self.retire(index, reason);
+            }
+        }
+        self.require_surviving_source()
+    }
     fn start(&mut self, start: StartedTake) -> Result<(), String> {
+        self.check_sources_before_start(&start)?;
         let worker = self.worker.as_mut().ok_or("Aufnahmewriter fehlt.")?;
         worker.start(start.clone()).map_err(|e| e.to_string())?;
         self.start_sources(start)
@@ -1266,19 +1336,45 @@ impl Take {
         if !start.prepared().resumed() {
             return self.start(start);
         }
+        self.check_sources_before_start(&start)?;
         let worker = self.worker.as_mut().ok_or("Aufnahmewriter fehlt.")?;
-        worker.resume(start.clone()).await.map_err(|e| e.to_string())?;
+        worker
+            .resume(start.clone())
+            .await
+            .map_err(|e| e.to_string())?;
         self.start_sources(start)
     }
-    fn start_sources(&self, start: StartedTake) -> Result<(), String> {
-        let worker = self.worker.as_ref().ok_or("Aufnahmewriter fehlt.")?;
-        for (slot, input) in self.slots.iter().zip(worker.inputs()) {
-            slot.provider
+    fn start_sources(&mut self, start: StartedTake) -> Result<(), String> {
+        let inputs = self
+            .worker
+            .as_ref()
+            .ok_or("Aufnahmewriter fehlt.")?
+            .inputs();
+        for (index, input) in inputs.into_iter().enumerate() {
+            let slot = &self.slots[index];
+            if slot.retired {
+                continue;
+            }
+            if let Some(reason) = self
+                .worker
                 .as_ref()
-                .ok_or("Aufnahmequelle fehlt.")?
-                .start(start.clone(), input)?;
+                .unwrap()
+                .source_failure(index)
+                .map(str::to_owned)
+            {
+                self.retire(index, reason);
+                continue;
+            }
+            let result = slot
+                .provider
+                .as_ref()
+                .ok_or_else(|| "Aufnahmequelle fehlt.".into())
+                .and_then(|provider| provider.start(start.clone(), input));
+            if let Err(error) = result {
+                self.retire(index, error);
+            }
         }
-        Ok(())
+        self.require_surviving_source()
     }
     fn retire(&mut self, index: usize, reason: String) {
         let slot = &mut self.slots[index];
@@ -1297,9 +1393,23 @@ impl Take {
         // the actor from signalling healthy sources when Stop/Shutdown arrives.
         slot.writer = None;
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
-        if self.recording && slot.spec.is_device() && !slot.removal_requested {
+        if slot.spec.is_device() && !slot.removal_requested {
             self.reject_device(index);
-            self.request_device_close(index, std::time::Instant::now());
+            if self.recording {
+                self.request_device_close(index, std::time::Instant::now());
+            }
+        }
+    }
+    fn enter_recording(&mut self) {
+        self.recording = true;
+        if cfg!(any(windows, target_os = "macos", target_os = "android", target_os = "ios")) {
+            let at = std::time::Instant::now();
+            for index in 0..self.slots.len() {
+                let slot = &self.slots[index];
+                if slot.retired && slot.spec.is_device() && !slot.removal_requested {
+                    self.request_device_close(index, at);
+                }
+            }
         }
     }
     fn remove_absent_devices(&mut self, desired: &[Spec]) -> bool {
@@ -1523,7 +1633,7 @@ impl Take {
             available = false;
         }
         let detail = self.reason();
-        if !detail.is_empty() {
+        if !detail.is_empty() && !reason.contains(&detail) {
             if !reason.is_empty() {
                 reason.push(' ');
             }
@@ -2053,7 +2163,7 @@ pub(crate) async fn run_with_sources(
                     if !take.acknowledged || take.plan.as_ref().map(PreparedTake::token)!=Some(start.prepared().token()){break;}
                     let result=take.start_recording(start).await;
                     if let Err(e)=result {take.finish(&io.updates,None,e,false).await;continue;}
-                    take.recording=true;
+                    take.enter_recording();
                     take.remove_absent_devices(&sources.desired);
                     take.queue_addition(&sources.desired, &scope);
                     io.updates.send_replace(take.recording_snapshot());
@@ -2121,8 +2231,15 @@ pub(crate) async fn run_with_sources(
                     io.updates.send_replace(take.recording_snapshot());
                 }else if let Some(reason)=failed {
                     take.retire(index,reason.clone());
-                    if !take.recording {take.finish(&io.updates,None,reason,false).await;}
-                    else{io.updates.send_replace(take.recording_snapshot());}
+                    if take.recording {
+                        io.updates.send_replace(take.recording_snapshot());
+                    } else if (take.worker.is_none() && take.pending.is_none())
+                        || take.slots.iter().all(|slot| slot.retired)
+                    {
+                        take.finish(&io.updates,None,reason,false).await;
+                    } else {
+                        io.updates.send_modify(|snapshot| snapshot.reason = take.reason());
+                    }
                 }else if take.recording{
                     take.advance_replacement(index, &sources.desired, &scope);
                     io.updates.send_replace(take.recording_snapshot());
@@ -2131,8 +2248,9 @@ pub(crate) async fn run_with_sources(
         }
         if !take.acknowledged && take.prepared() {
             take.acknowledged = true;
-            io.updates
-                .send_replace(current(take.plan.as_ref().unwrap(), Phase::Prepared));
+            let mut snapshot = current(take.plan.as_ref().unwrap(), Phase::Prepared);
+            snapshot.reason = take.reason();
+            io.updates.send_replace(snapshot);
         }
     }
     idle_audio.request_close();

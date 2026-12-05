@@ -473,16 +473,18 @@ impl Input {
     }
     pub(crate) fn start(&self, plan: StartedTake) -> Result<()> {
         let mut queue = self.mailbox.queue.lock().unwrap();
+        if plan.prepared().token() != self.mailbox.token {
+            return Err(Error::State);
+        }
+        if let Some(error) = queue.fault {
+            return Err(error);
+        }
         #[cfg(any(target_os = "macos", test))]
         if self.mailbox.mac_screen.is_some() && (!queue.mac_screen_bound || !queue.mac_screen_open)
         {
             return Err(Error::State);
         }
-        if plan.prepared().token() != self.mailbox.token
-            || queue.admission != Admission::Prepared
-            || queue.closing
-            || queue.fault.is_some()
-        {
+        if queue.admission != Admission::Prepared || queue.closing {
             return Err(Error::State);
         }
         queue.admission = Admission::Started;

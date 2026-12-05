@@ -427,6 +427,8 @@ async fn probe(
     let recording_owners = capture_owners.clone();
     let camera_owners = Arc::new(CaptureOwners::default());
     let recording_camera_owners = camera_owners.clone();
+    let prepared_camera = Arc::new(std::sync::Mutex::new(None::<video_source::Control>));
+    let recording_prepared_camera = prepared_camera.clone();
     let original_audio_mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let original_video_mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let recording_audio_mute = original_audio_mute.clone();
@@ -457,6 +459,7 @@ async fn probe(
         let preview = recorder_preview.clone();
         let capture_owners = recording_owners.clone();
         let camera_owners = recording_camera_owners.clone();
+        let prepared_camera = recording_prepared_camera.clone();
         let original_audio_mute = recording_audio_mute.clone();
         let original_video_mute = recording_video_mute.clone();
         let source_switch = recording_switch.clone();
@@ -471,6 +474,9 @@ async fn probe(
                 if !["audio-only", "all-fault"].contains(&layout.as_str()) {
                     let live_owners = camera_owners.clone();
                     let original_owners = camera_owners.clone();
+                    let fail_open = layout == "camera-open-fault";
+                    let prepared_camera = (layout == "prestart-camera-fault")
+                        .then(|| prepared_camera.clone());
                     specs.push(media_recorder::Spec::Video {
                         #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                         device_id: Some("fixture-camera-a".into()),
@@ -488,9 +494,16 @@ async fn probe(
                             }) as video_source::LiveFactory
                         }),
                         source: Arc::new(move |plan, settings, frames| {
+                            if fail_open {
+                                return Err(video_source::Error::Unavailable);
+                            }
                             let owners = original_owners.clone();
+                            let prepared_camera = prepared_camera.clone();
                             video_source::Source::spawn(plan, settings, frames, move |control| {
                                 let _owner = owners.enter(false, variant);
+                                if let Some(prepared_camera) = prepared_camera {
+                                    *prepared_camera.lock().unwrap() = Some(control.clone());
+                                }
                                 synthetic(control, live, variant)
                             })
                         }),
@@ -658,6 +671,15 @@ async fn probe(
                     s.source_ready = false;
                     s.reason = "Synthetic source readiness failure".into();
                 });
+                continue;
+            }
+            Some("endPreparedCamera") => {
+                let control = prepared_camera
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or("no recording camera in the pre-start fixture")?;
+                control.stop();
                 continue;
             }
             Some("sourceVariant") => {
@@ -937,6 +959,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "audio-fault",
             "all-fault",
             "prepare-held",
+            "camera-open-fault",
+            "prestart-camera-fault",
         ]
         .contains(&layout.as_str())
         || server

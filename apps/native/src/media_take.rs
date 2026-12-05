@@ -1156,8 +1156,15 @@ impl Take {
                 }
             }
         }
-        for worker in &mut take.workers {
-            worker.prepared().await?;
+        let mut first_error = None;
+        for index in 0..take.workers.len() {
+            if let Err(error) = take.workers[index].prepared().await {
+                take.source_failed(index, error.to_string());
+                first_error.get_or_insert(error);
+            }
+        }
+        if take.failures.iter().all(Option::is_some) {
+            return Err(first_error.unwrap_or(Error::State));
         }
         Ok(take)
     }
@@ -1166,6 +1173,11 @@ impl Take {
     }
     pub(crate) fn updates(&self) -> Vec<Updates> {
         self.workers.iter().map(Worker::updates).collect()
+    }
+    pub(crate) fn source_failure(&self, index: usize) -> Option<&str> {
+        self.failures
+            .get(index)
+            .and_then(|reason| reason.as_deref())
     }
     pub(crate) fn source_failed(&mut self, index: usize, reason: String) {
         if self.closing || index >= self.failures.len() {
@@ -1266,6 +1278,7 @@ impl Take {
             || self.started.is_some()
             || start.prepared().token() != self.plan.token()
             || self.plan.resumed() != resumed
+            || self.failures.iter().all(Option::is_some)
         {
             return Err(Error::State);
         }
@@ -1282,10 +1295,25 @@ impl Take {
     }
     fn arm_inputs(&mut self, start: StartedTake) -> Result<()> {
         self.started = Some(start.clone());
-        for input in &self.inputs {
-            input.start(start.clone())?;
+        let mut armed = false;
+        let mut first_error = None;
+        for index in 0..self.inputs.len() {
+            if self.failures[index].is_some() {
+                continue;
+            }
+            match self.inputs[index].start(start.clone()) {
+                Ok(()) => armed = true,
+                Err(error) => {
+                    self.source_failed(index, error.to_string());
+                    first_error.get_or_insert(error);
+                }
+            }
         }
-        Ok(())
+        if armed {
+            Ok(())
+        } else {
+            Err(first_error.unwrap_or(Error::State))
+        }
     }
     pub(crate) fn observe_clock(&self, sample: MeasuredClock) -> bool {
         if self.closing
@@ -1386,7 +1414,7 @@ impl Take {
             });
             for (index, input) in self.inputs.iter().enumerate() {
                 let timing = &self.source_timing[index];
-                if timing.stop_ms.is_none() {
+                if timing.stop_ms.is_none() && self.failures[index].is_none() {
                     let source_stop = match &timing.start {
                         Some(start) => stop.for_source(start).map_err(|_| Error::State),
                         None => Ok(stop.clone()),

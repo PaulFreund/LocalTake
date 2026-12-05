@@ -33,6 +33,8 @@ await mkdir(browser.profile);
 let coordinator,
   native,
   dropStop = false,
+  holdReady = false,
+  releaseReady,
   stoppedMessages = 0,
   connections = 0;
 const recordMessages = { prepare: 0, start: 0, stop: 0 };
@@ -142,6 +144,18 @@ proxy.on("upgrade", (request, socket, head) =>
     connections++;
     const pending = [];
     front.on("message", (data, binary) => {
+      if (holdReady && !binary) {
+        const message = JSON.parse(data.toString());
+        if (
+          message.type === "record.ready" &&
+          message.ready &&
+          message.prepared
+        ) {
+          holdReady = false;
+          releaseReady = () => back.send(data, { binary });
+          return;
+        }
+      }
       if (back.readyState === WebSocket.OPEN) back.send(data, { binary });
       else if (pending.length < 8) pending.push([data, binary]);
       else front.terminate();
@@ -288,11 +302,12 @@ const ready = (s) =>
   s.connected &&
   s.clock.synchronized &&
   s.participants.find((p) => p.id === s.participantId)?.ready;
-async function begin() {
+async function begin(beforeStart) {
   await native.wait(ready, "native source/clock readiness");
   if (native.lastTake) native.lastTake.previewTo = native.previewEvents.length;
   const commandId = randomUUID(),
     before = native.send({ type: "prepare", commandId });
+  if (beforeStart) await beforeStart(before);
   const started = await native.wait(
     (s) =>
       s.recorder?.phase === "recording" &&
@@ -840,6 +855,86 @@ async function restartActiveRecording() {
   }
 }
 
+async function cameraFailureBeforeStart() {
+  for (const layout of ["camera-open-fault", "prestart-camera-fault"]) {
+    native = new Native(join(root, layout), layout);
+    const starts = recordMessages.start;
+    const take = await begin(
+      layout === "prestart-camera-fault"
+        ? async (before) => {
+            holdReady = true;
+            const prepared = await native.wait(
+              (s) => s.recorder.phase === "prepared" && releaseReady,
+              "native camera and microphones prepared while the coordinator waits",
+              before,
+            );
+            const after = native.send({ type: "endPreparedCamera" });
+            await native.wait(
+              (s) =>
+                s.recorder.recordingId === prepared.recorder.recordingId &&
+                s.recorder.phase === "prepared" &&
+                s.recorder.sourceReady &&
+                s.recorder.reason.includes("Synthetic room gray NV12"),
+              "camera ends and the prepared microphones stay eligible",
+              after,
+            );
+            assert.equal(recordMessages.start, starts);
+            releaseReady();
+            releaseReady = undefined;
+          }
+        : undefined,
+    );
+    const recording = await native.wait(
+      (s) =>
+        s.recorder.recordingId === take.id &&
+        s.recorder.status?.sources.some(
+          (source) =>
+            source.kind === "video" &&
+            source.state === "failed" &&
+            source.error,
+        ) &&
+        s.recorder.status.sources.filter(
+          (source) => source.kind === "audio" && source.segments > 0,
+        ).length === 2,
+      "both microphones save originals while the camera failure is reported",
+    );
+    assert.equal(recording.recorder.phase, "recording");
+    assert.equal(recordMessages.start, starts + 1);
+    assert.equal(await finish(take), "partial");
+    const summary = native.latest.recorder.status.sources;
+    assert.equal(
+      summary.filter((s) => s.kind === "audio" && s.state === "saved").length,
+      2,
+    );
+    assert.equal(
+      summary.filter((s) => s.kind === "video" && s.state === "failed").length,
+      1,
+    );
+    await native.close();
+    const report = await inventory(take.directory, take);
+    assert.equal(report.complete, false);
+    const video = report.tracks.find((track) => track.kind === "video");
+    const recordings = report.tracks.filter((track) => track.kind === "audio");
+    assert.equal(recordings.length, 2);
+    assert(video);
+    assert(
+      !report.segments.some((segment) => segment.trackId === video.trackId),
+    );
+    for (const audio of recordings) {
+      assert(
+        report.segments.some((segment) => segment.trackId === audio.trackId),
+      );
+    }
+    cases.push({
+      case: layout,
+      take: take.id,
+      microphoneTracks: recordings.length,
+      verifiedSegments: report.segments.length,
+      partial: true,
+    });
+  }
+}
+
 async function standardRecordingCases() {
   native = new Native(join(root, "native"));
   await native.wait(ready, "initial real-clock native readiness");
@@ -1062,6 +1157,8 @@ try {
   coordinator = launch(serverBinary, [], false, environment);
   await serverReady();
   if (process.argv[2] === "active-restart") await restartActiveRecording();
+  else if (process.argv[2] === "prestart-source-fault")
+    await cameraFailureBeforeStart();
   else await standardRecordingCases();
 } finally {
   let shutdownError;

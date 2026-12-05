@@ -384,10 +384,13 @@ impl Input {
     }
     pub(crate) fn start(&self, start: StartedTake) -> Result<()> {
         let mut q = self.mailbox.queue.lock().unwrap();
-        if q.admission != Admission::Prepared
-            || q.closing
-            || start.prepared().token() != self.mailbox.token
-        {
+        if start.prepared().token() != self.mailbox.token {
+            return Err(Error::State);
+        }
+        if let Some(error) = q.fault {
+            return Err(error);
+        }
+        if q.admission != Admission::Prepared || q.closing {
             return Err(Error::State);
         }
         q.admission = Admission::Started;
