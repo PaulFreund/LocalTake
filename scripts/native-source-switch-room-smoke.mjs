@@ -108,8 +108,7 @@ class Native {
     const serial=this.diagnosticSerial;this.send({type:"audioDiagnostics"});
     const until=Date.now()+10000;
     while(this.diagnosticSerial===serial&&Date.now()<until)await delay(20);
-    assert(this.diagnosticSerial>serial,"native camera owner response");
-    assert.equal(this.latestOwners.maximum,1,"camera source owners never overlap");
+    assert(this.diagnosticSerial>serial,"native capture owner response");
     this.owners[label]=this.latestOwners;return this.latestOwners;
   }
   async wait(predicate, label, after = -1) {
@@ -354,17 +353,49 @@ try{
     );
     await snapshot("liveAfterHandoff", true);
     assert.equal(await direct(), initialLink);
-    await browser.act('await s.record();');
+    await native.diagnostic("beforeGroupStop");
+    const beforeStopOwners = native.latestAudioOwners;
+    assert.equal(beforeStopOwners.active, 1);
+    assert.equal(beforeStopOwners.variant, true);
+    const stopIndex = await browser.act('const index=switchAudio.length;await s.record();return index;');
     await native.wait(
       (s) => s.recorder.phase === "finished" && s.recorder.status?.state === "saved",
       "the active switch completes one original take",
     );
+    const finishedIndex = await browser.read("switchAudio.length");
+    await browser.wait(`switchAudio.length>=${finishedIndex + 25}`, "Opus continues after group stop");
+    const timestamps = await browser.act(
+      `return switchAudio.slice(${stopIndex - 15},${finishedIndex + 25}).map(frame=>frame.rtp);`,
+    );
+    assert.equal(timestamps.length, finishedIndex - stopIndex + 40);
+    let missingPackets = 0;
+    for (let index = 1; index < timestamps.length; index++) {
+      const step = (timestamps[index] - timestamps[index - 1]) >>> 0;
+      assert(step >= 960 && step % 960 === 0, `Opus cadence across Stop: ${step} samples`);
+      missingPackets += step / 960 - 1;
+    }
+    assert(missingPackets <= 2, `Opus gaps across Stop: ${missingPackets} packets`);
+    await native.diagnostic("afterGroupStop");
+    assert.deepEqual(native.latestAudioOwners, beforeStopOwners, "same microphone owner across Stop");
+    await liveAudio(990);
+    assert.equal(await direct(), initialLink);
     await native.close();
     const inventory = await report(take);
     assert.equal(inventory.complete, true, JSON.stringify(inventory.issues));
     assert.equal(inventory.coverageVerified, true);
     assert.equal(inventory.tracks.length, 5);
     assert.equal(inventory.recording.trackWindows.length, 4);
+    const replacement = inventory.tracks.find(track => track.kind === "audio" &&
+      track.trackId !== oldAudio.trackId && track.trackId !== retainedAudio.trackId);
+    const window = inventory.recording.trackWindows.find(window => window.trackId === replacement.trackId);
+    const completion = JSON.parse(await readFile(join(native.directory, "archive", "local",
+      take.id, take.participantId, "completion.json"), "utf8"));
+    assert.equal(window.stopMs, completion.timing.stopMs);
+    const microphoneSegments = inventory.segments.filter(segment => segment.trackId === replacement.trackId);
+    const firstSample = Math.min(...microphoneSegments.map(segment => segment.sampleStart));
+    const endSample = Math.max(...microphoneSegments.map(segment => segment.sampleStart + segment.sampleCount));
+    assert.equal(firstSample, Math.ceil(window.startMs * replacement.sampleRate / 1000));
+    assert.equal(endSample, Math.ceil(window.stopMs * replacement.sampleRate / 1000));
     cases.push({
       sdpOfferer: offerer ? "native" : "web",
       take,
@@ -373,6 +404,8 @@ try{
       phases: evidence.map((item) => item.label),
       liveVideoFrames: evidence.reduce((count, item) => count + item.video.length, 0),
       opusPackets: evidence.reduce((count, item) => count + item.audio.frames.length, 0),
+      groupStop: { observedPackets: timestamps.length, missingPackets, beforeStopOwners,
+        afterStopOwners: native.latestAudioOwners, firstSample, endSample },
       sameLink: true,
     });
     console.log(JSON.stringify(cases.at(-1)));

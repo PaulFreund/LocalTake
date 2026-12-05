@@ -19,6 +19,22 @@ fn format() -> audio_source::Format {
     audio_source::Format::parse(&[3, 0, 1, 0, 128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 32, 0, 0, 0])
         .unwrap()
 }
+
+#[test]
+fn live_microphone_keeps_its_choice_when_original_mute_is_bound_again() {
+    let make_spec = || {
+        let mut selected = spec(Some(Arc::new(|_| Err(audio_source::Error::Unavailable))));
+        if let Spec::Audio { device_id, .. } = &mut selected {
+            *device_id = Some("synthetic microphone".into());
+        }
+        selected
+    };
+    let mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let selected = make_spec();
+    let owner = IdleAudio::new(&[selected.clone().with_original_mute(mute.clone())]);
+    assert!(owner.matches_selection(&[selected.with_original_mute(mute.clone())]));
+    assert!(!owner.matches_selection(&[make_spec().with_original_mute(mute)]));
+}
 #[tokio::test(flavor = "current_thread")]
 async fn paused_input_closes_after_the_original_reservation_retires() {
     let factory: audio_source::LiveFactory = Arc::new(|origin| {
@@ -165,7 +181,7 @@ async fn idle_audio_consent_errors_and_first_microphone_have_no_automatic_open_o
     // ever opened, also when it is not the first; without one, nothing.
     let mut unsupported = IdleAudio::new(&[spec(None), spec(None)]);
     unsupported.reconcile(origin, &audio, || true).await;
-    assert!(unsupported.source.is_none() && unsupported.factory.is_none());
+    assert!(unsupported.source.is_none() && unsupported.selection.is_none());
     let opened = Arc::new(AtomicUsize::new(0));
     let o = opened.clone();
     let chosen: audio_source::LiveFactory = Arc::new(move |_| {

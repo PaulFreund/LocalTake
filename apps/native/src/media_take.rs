@@ -1376,6 +1376,13 @@ impl Take {
     fn source_start(&self, index: usize) -> Option<&StartedTake> {
         self.source_timing.get(index)?.start.as_ref().or(self.started.as_ref())
     }
+    pub(crate) fn group_stop_for_source(&self, index: usize, stop: &StoppedTake) -> Result<StoppedTake> {
+        if !Self::matches_stop(self.started.as_ref(), stop) {
+            return Err(Error::State);
+        }
+        stop.for_source(self.source_start(index).ok_or(Error::State)?)
+            .map_err(|_| Error::State)
+    }
     pub(crate) fn source_cutoff(&self, index: usize, at: std::time::Instant) -> Result<StoppedTake> {
         self.source_start(index)
             .ok_or(Error::State)?
@@ -1426,10 +1433,7 @@ impl Take {
             for (index, input) in self.inputs.iter().enumerate() {
                 let timing = &self.source_timing[index];
                 if timing.stop_ms.is_none() && self.failures[index].is_none() {
-                    let source_stop = match &timing.start {
-                        Some(start) => stop.for_source(start).map_err(|_| Error::State),
-                        None => Ok(stop.clone()),
-                    };
+                    let source_stop = self.group_stop_for_source(index, &stop);
                     if let Err(error) = source_stop.and_then(|stop| input.stop(stop)) {
                         self.issues.push(error.to_string());
                     }

@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 #[path = "idle_audio/capture.rs"]
 pub(crate) mod capture;
-use capture::Feed;
+use capture::{Feed, Original};
 
 struct Preparation {
     observer: Arc<dyn audio_source::Observer>,
@@ -19,7 +19,7 @@ struct Preparation {
     result: Option<Result<(), String>>,
 }
 pub(crate) struct IdleAudio {
-    factory: Option<audio_source::LiveFactory>,
+    selection: Option<Spec>,
     source: Option<(audio_source::Source, watch::Receiver<audio_source::State>)>,
     feed: Arc<Feed>,
     format: Option<audio_source::Format>,
@@ -31,7 +31,7 @@ pub(crate) struct IdleAudio {
 impl IdleAudio {
     pub(crate) fn new(specs: &[Spec]) -> Self {
         Self {
-            factory: Self::factory(specs).cloned(),
+            selection: Self::selection(specs).cloned(),
             source: None,
             feed: Arc::default(),
             format: None,
@@ -41,26 +41,28 @@ impl IdleAudio {
             release_error: None,
         }
     }
-    fn factory(specs: &[Spec]) -> Option<&audio_source::LiveFactory> {
+    fn selection(specs: &[Spec]) -> Option<&Spec> {
         // The chosen live microphone carries the only live factory.
-        specs.iter().find_map(|s| match s {
-            Spec::Audio {
-                live_source: Some(live),
-                ..
-            } => Some(live),
-            _ => None,
+        specs.iter().find(|spec| {
+            matches!(spec, Spec::Audio { live_source: Some(_), .. })
         })
     }
     pub(crate) fn same_selection(left: &[Spec], right: &[Spec]) -> bool {
-        match (Self::factory(left), Self::factory(right)) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        Self::same_choice(Self::selection(left), Self::selection(right))
+    }
+    fn same_choice(left: Option<&Spec>, right: Option<&Spec>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => left.same_live_microphone(right),
             (None, None) => true,
             _ => false,
         }
     }
+    pub(crate) fn matches_selection(&self, specs: &[Spec]) -> bool {
+        Self::same_choice(self.selection.as_ref(), Self::selection(specs))
+    }
     pub(crate) fn reconfigure(&mut self, specs: &[Spec]) {
         debug_assert!(self.source.is_none() && self.worker.is_none() && self.preparing.is_none());
-        self.factory = Self::factory(specs).cloned();
+        self.selection = Self::selection(specs).cloned();
         self.attempted = None;
         // A choice change cannot acknowledge native disposal or clear this.
     }
@@ -82,15 +84,92 @@ impl IdleAudio {
         if self.attempted != Some(revision) || !audio.state().active {
             return None;
         }
-        let current = self.factory.as_ref()?;
-        let index = specs.iter().position(|spec| {
-            matches!(spec, Spec::Audio { live_source: Some(factory), .. } if Arc::ptr_eq(current, factory))
-        })?;
+        let current = self.selection.as_ref()?;
+        let index = specs
+            .iter()
+            .position(|spec| current.same_live_microphone(spec))?;
+        Some((index, self.reserve(plan)?))
+    }
+    fn reserve(&self, plan: &PreparedTake) -> Option<Original> {
         let (source, state) = self.source.as_ref()?;
-        let original =
-            self.feed
-                .reserve(plan, self.format?, state.clone(), source.original_mute())?;
-        Some((index, original))
+        self.feed
+            .reserve(plan, self.format?, state.clone(), source.original_mute())
+    }
+    fn open(&mut self, origin: Instant) -> audio_source::Result<()> {
+        let Some(Spec::Audio { live_source: Some(factory), .. }) = &self.selection else {
+            return Err(audio_source::Error::State);
+        };
+        let source = factory(origin)?;
+        self.feed = Arc::default();
+        self.format = None;
+        self.source = Some(source);
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub(crate) async fn prepare_original(
+        &mut self,
+        plan: &PreparedTake,
+    ) -> audio_source::Result<Original> {
+        use audio_source::{Error, State};
+        self.open(plan.origin())?;
+        let (source, state) = self.source.as_mut().unwrap();
+        let prepared = *state
+            .wait_for(|s| matches!(s, State::Prepared(_) | State::Ended(_)))
+            .await
+            .map_err(|_| Error::Thread)?;
+        let format = match prepared {
+            State::Prepared(format) => format,
+            State::Ended(result) => return Err(result.err().unwrap_or(Error::Unavailable)),
+            _ => unreachable!(),
+        };
+        self.format = Some(format);
+        // The authorized original can capture while the replacement's live
+        // observer is still detached. The WAV reservation starts separately.
+        source.start_live(self.feed.clone())?;
+        let running = *state
+            .wait_for(|s| matches!(s, State::Running | State::Ended(_)))
+            .await
+            .map_err(|_| Error::Thread)?;
+        if let State::Ended(result) = running {
+            return Err(result.err().unwrap_or(Error::Unavailable));
+        }
+        self.reserve(plan).ok_or(Error::Unavailable)
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub(crate) fn attach_live(&mut self, audio: &Audio) -> bool {
+        if !audio.state().allowed {
+            return false;
+        }
+        let revision = audio.capture_revision();
+        let settings = self
+            .format
+            .expect("prepared microphone has a format")
+            .settings();
+        match live_audio::Worker::spawn(audio.clone(), settings) {
+            Ok((worker, input)) => {
+                self.feed.set_live(Some(Arc::new(input)));
+                self.worker = Some(worker);
+                self.attempted = revision;
+                true
+            }
+            Err(error) => {
+                if let Some(revision) = revision {
+                    audio.failed(revision, &error);
+                }
+                false
+            }
+        }
+    }
+    pub(crate) fn can_keep_live(&self, specs: &[Spec]) -> bool {
+        self.worker.is_some()
+            && self.matches_selection(specs)
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|(_, state)| *state.borrow() == audio_source::State::Running)
+    }
+    pub(crate) fn keep_live_at(&mut self, revision: u64) {
+        self.attempted = Some(revision);
     }
     pub(crate) async fn reconcile(
         &mut self,
@@ -123,25 +202,18 @@ impl IdleAudio {
             return;
         }
         self.attempted = revision;
-        if self.factory.is_some() {
+        if self.selection.is_some() {
             if let Some(error) = self.release_error {
                 audio.failed(revision.unwrap(), &error.to_string());
                 return;
             }
         }
-        let Some(factory) = &self.factory else {
+        if self.selection.is_none() {
             return;
-        };
-        match factory(origin) {
-            Ok(source) => {
-                self.feed = Arc::default();
-                self.format = None;
-                self.source = Some(source);
-            }
-            Err(reason) => {
-                self.block_reuse(reason);
-                audio.failed(revision.unwrap(), &reason.to_string());
-            }
+        }
+        if let Err(reason) = self.open(origin) {
+            self.block_reuse(reason);
+            audio.failed(revision.unwrap(), &reason.to_string());
         }
     }
     pub(crate) async fn changed(&mut self) -> bool {
@@ -267,6 +339,9 @@ impl IdleAudio {
         if let Some((source, _)) = &self.source {
             source.request_close();
         }
+        self.request_live_close();
+    }
+    pub(crate) fn request_live_close(&self) {
         if let Some(worker) = &self.worker {
             worker.request_close();
         }

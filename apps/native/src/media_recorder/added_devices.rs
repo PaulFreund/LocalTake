@@ -2,8 +2,8 @@ use super::{Scope, Spec, Take};
 
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 use super::{
-    CloseError, PreparedTake, Provider, Quality, RetiringLive, Slot, audio_source, live_audio,
-    live_camera, media_take, preview, video_source,
+    CloseError, IdleAudio, PreparedTake, Provider, Quality, RetiringLive, Slot, audio_source,
+    live_audio, live_camera, media_take, preview, video_source,
 };
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 use std::{
@@ -59,6 +59,7 @@ pub(super) enum Outcome {
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(super) enum Replacement {
     RecordOnly,
+    SharedAudio,
     Audio(
         Arc<DeferredObserver<dyn audio_source::Observer>>,
         super::super::audio_worker::Settings,
@@ -278,6 +279,7 @@ impl Take {
                             setup,
                             plan.clone(),
                             quality,
+                            scope.audio.state().allowed,
                             cancelled,
                             opening,
                         ));
@@ -472,6 +474,9 @@ impl Take {
                     .map_err(|error| error.to_string())?;
                 slot.replacement = Some(Replacement::Audio(observer, format.settings()));
             }
+            Provider::SharedAudio(_, Some(_)) => {
+                slot.replacement = Some(Replacement::SharedAudio);
+            }
             Provider::Video(source, _) if slot.spec.live_choice() => {
                 let observer = DeferredObserver::<dyn video_source::Observer>::new();
                 source
@@ -493,6 +498,11 @@ impl Take {
     fn activate_replacement(&mut self, index: usize, replacement: Replacement, scope: &Scope) {
         let slot = &mut self.slots[index];
         match replacement {
+            Replacement::SharedAudio => {
+                if let Some(Provider::SharedAudio(_, Some(owner))) = &mut slot.provider {
+                    slot.sends_live = owner.attach_live(&scope.audio);
+                }
+            }
             Replacement::Audio(observer, settings)
                 if self.live_audio.is_none() && scope.audio.state().allowed =>
             {
@@ -557,7 +567,10 @@ impl Take {
     fn bind_added_views(&mut self, index: usize, scope: &Scope) -> Result<(), String> {
         let slot = &mut self.slots[index];
         let chosen = slot.spec.live_choice();
-        match slot.provider.as_ref().unwrap() {
+        match slot.provider.as_mut().unwrap() {
+            Provider::SharedAudio(_, Some(owner)) => {
+                slot.sends_live = owner.attach_live(&scope.audio);
+            }
             Provider::Audio(source, state)
                 if chosen && self.live_audio.is_none() && scope.audio.state().allowed =>
             {
@@ -617,9 +630,10 @@ impl Take {
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 #[derive(Default)]
 struct Candidate {
-    // Both owners stay here on a cancelled readiness check. The provider
+    // The owners stay here on a cancelled readiness check. The provider
     // retires before the provisional writer on both async cleanup and Drop.
     provider: Option<Provider>,
+    microphone: Option<Box<IdleAudio>>,
     track: Option<media_take::PendingTrack>,
 }
 
@@ -630,13 +644,14 @@ async fn prepare_device(
     setup: media_take::TrackPreparation,
     plan: PreparedTake,
     quality: Quality,
+    allow_live_audio: bool,
     mut cancelled: watch::Receiver<bool>,
     opening: Option<CameraOpening>,
 ) -> Outcome {
     let mut device = Candidate::default();
     let prepared = tokio::select! { biased;
         _ = cancelled.wait_for(|requested| *requested) => Ok(false),
-        ready = device.prepare(spec, label, &setup, plan, quality, opening) => ready.map(|()| true),
+        ready = device.prepare(spec, label, &setup, plan, quality, allow_live_audio, opening) => ready.map(|()| true),
     };
     let admitted = match prepared {
         Ok(true) => setup
@@ -669,9 +684,22 @@ impl Candidate {
         setup: &media_take::TrackPreparation,
         plan: PreparedTake,
         quality: Quality,
+        allow_live_audio: bool,
         opening: Option<CameraOpening>,
     ) -> Result<(), CloseError> {
         let (track_spec, open_video) = match spec {
+            spec @ Spec::Audio { live_source: Some(_), .. } if allow_live_audio => {
+                let microphone = self
+                    .microphone
+                    .insert(Box::new(IdleAudio::new(std::slice::from_ref(&spec))));
+                let original = microphone
+                    .prepare_original(&plan)
+                    .await
+                    .map_err(CloseError::Audio)?;
+                let settings = original.format().settings();
+                self.provider = Some(Provider::SharedAudio(original, self.microphone.take()));
+                (media_take::TrackSpec::Audio { label, settings }, None)
+            }
             Spec::Audio { source, .. } => {
                 let (source, updates) = source(plan.clone()).map_err(CloseError::Audio)?;
                 self.provider = Some(Provider::Audio(source, updates));
@@ -795,12 +823,23 @@ impl Candidate {
         if let Some(provider) = &self.provider {
             provider.request_close();
         }
+        if let Some(microphone) = &self.microphone {
+            microphone.request_close();
+        }
         if let Some(track) = &self.track {
             track.request_close();
         }
         let result = match &mut self.provider {
             Some(provider) => provider.close().await,
             None => Ok(()),
+        };
+        let result = if let Some(microphone) = &mut self.microphone {
+            microphone.close().await;
+            microphone
+                .reuse_error()
+                .map_or(result, |error| Err(CloseError::Audio(error)))
+        } else {
+            result
         };
         if let Some(track) = &mut self.track {
             track.close().await;

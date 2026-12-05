@@ -775,9 +775,16 @@ async fn probe(
                                 })
                             }),
                             live_source: live_source.as_ref().map(|_| Arc::new(move |origin| {
+                                if failed {
+                                    return Err(audio_source::Error::Timeout);
+                                }
                                 let owners = live_owners.clone();
                                 audio_source::Source::spawn_live(origin, move |control| {
                                     let _owner = owners.enter(true, variant);
+                                    if held {
+                                        control.wait_until(std::time::Instant::now() + Duration::from_secs(3600));
+                                        return Ok(());
+                                    }
                                     synthetic_idle_audio(control, tone)
                                 })
                             }) as audio_source::LiveFactory),

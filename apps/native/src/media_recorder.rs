@@ -268,6 +268,23 @@ impl Spec {
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && self.label() == other.label()
     }
+    pub(crate) fn same_live_microphone(&self, other: &Self) -> bool {
+        let (
+            Self::Audio { live_source: Some(left), .. },
+            Self::Audio { live_source: Some(right), .. },
+        ) = (self, other) else {
+            return false;
+        };
+        // The layout can wrap a live factory again to bind original mute.
+        // The selected endpoint allocation survives that wrap and changes on retry.
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
+        match (self.device_id(), other.device_id()) {
+            (Some(left), Some(right)) => return Arc::ptr_eq(&left.id, &right.id),
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+        Arc::ptr_eq(left, right)
+    }
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     fn device_id(&self) -> Option<&DeviceEndpoint> {
         match self {
@@ -569,7 +586,7 @@ enum Provider {
     ),
     Video(video_source::Source, watch::Receiver<video_source::State>),
     Audio(audio_source::Source, watch::Receiver<audio_source::State>),
-    SharedAudio(super::idle_audio::capture::Original),
+    SharedAudio(super::idle_audio::capture::Original, Option<Box<IdleAudio>>),
 }
 enum CloseError {
     Audio(audio_source::Error),
@@ -602,7 +619,7 @@ impl Provider {
             Self::Screen(_, s) => *s.borrow() == super::screen_source::State::Prepared,
             Self::Video(_, s) => *s.borrow() == video_source::State::Prepared,
             Self::Audio(_, s) => matches!(*s.borrow(), audio_source::State::Prepared(_)),
-            Self::SharedAudio(s) => s.state() == audio_source::State::Running,
+            Self::SharedAudio(s, _) => s.state() == audio_source::State::Running,
         }
     }
     async fn changed(&mut self) -> bool {
@@ -615,7 +632,7 @@ impl Provider {
             Self::Screen(_, s) => s.changed().await.is_ok(),
             Self::Video(_, s) => s.changed().await.is_ok(),
             Self::Audio(_, s) => s.changed().await.is_ok(),
-            Self::SharedAudio(s) => s.changed().await,
+            Self::SharedAudio(s, _) => s.changed().await,
         }
     }
     fn ended(&self) -> Option<String> {
@@ -656,7 +673,7 @@ impl Provider {
                 _ => None,
             },
             Self::Audio(_, s) => Self::audio_ended(*s.borrow()),
-            Self::SharedAudio(s) => Self::audio_ended(s.state()),
+            Self::SharedAudio(s, _) => Self::audio_ended(s.state()),
         }
     }
     fn audio_ended(state: audio_source::State) -> Option<String> {
@@ -672,7 +689,7 @@ impl Provider {
     fn audio_release_error(&self) -> Option<audio_source::Error> {
         let state = match self {
             Self::Audio(_, updates) => *updates.borrow(),
-            Self::SharedAudio(source) => source.state(),
+            Self::SharedAudio(source, _) => source.state(),
             _ => return None,
         };
         match state {
@@ -690,7 +707,12 @@ impl Provider {
             Self::Screen(s, _) => s.request_close(),
             Self::Video(s, _) => s.request_close(),
             Self::Audio(s, _) => s.request_close(),
-            Self::SharedAudio(s) => s.request_close(),
+            Self::SharedAudio(s, owner) => {
+                s.request_close();
+                if let Some(owner) = owner {
+                    owner.request_close();
+                }
+            }
         }
     }
     fn start(&self, start: StartedTake, input: media_take::Input) -> Result<(), String> {
@@ -713,7 +735,7 @@ impl Provider {
             (Self::Audio(s, _), media_take::Input::Audio(i)) => {
                 s.start(start, i).map_err(|e| e.to_string())
             }
-            (Self::SharedAudio(s), media_take::Input::Audio(i)) => {
+            (Self::SharedAudio(s, _), media_take::Input::Audio(i)) => {
                 s.start(start, i).map_err(|e| e.to_string())
             }
             _ => Err("Quellen-/Writerformat stimmt nicht überein.".into()),
@@ -743,11 +765,23 @@ impl Provider {
                 .await
                 .map_err(|e| CloseError::Other(e.to_string())),
             Self::Audio(s, _) => s.close().await.map_err(CloseError::Audio),
-            Self::SharedAudio(s) => s.close().await.map_err(CloseError::Audio),
+            Self::SharedAudio(s, owner) => {
+                let result = s.close().await;
+                if let Some(owner) = owner {
+                    owner.close().await;
+                    if let Some(error) = owner.reuse_error() {
+                        return Err(CloseError::Audio(error));
+                    }
+                }
+                result.map_err(CloseError::Audio)
+            }
         }
     }
     fn finish(&self, stop: Option<StoppedTake>) -> Result<(), String> {
-        if let (Self::SharedAudio(s), Some(stop)) = (self, &stop) {
+        if let (Self::SharedAudio(s, owner), Some(stop)) = (self, &stop) {
+            if let Some(owner) = owner {
+                owner.request_live_close();
+            }
             return s.stop(stop).map_err(|e| e.to_string());
         }
         #[cfg(any(target_os = "android", test))]
@@ -914,7 +948,7 @@ impl Take {
             let slot = &mut self.slots[index];
             if shared_audio.as_ref().is_some_and(|(slot, _)| *slot == index) {
                 let (_, original) = shared_audio.take().unwrap();
-                slot.provider = Some(Provider::SharedAudio(original));
+                slot.provider = Some(Provider::SharedAudio(original, None));
                 continue;
             }
             if let Spec::Audio { source, .. } = &slot.spec {
@@ -1074,7 +1108,7 @@ impl Take {
                         settings: format.settings(),
                     }
                 }
-                (Spec::Audio { label, .. }, Some(Provider::SharedAudio(source))) => {
+                (Spec::Audio { label, .. }, Some(Provider::SharedAudio(source, _))) => {
                     media_take::TrackSpec::Audio {
                         label: label.clone(),
                         settings: source.format().settings(),
@@ -1119,7 +1153,7 @@ impl Take {
         let shared_audio = self
             .slots
             .iter()
-            .any(|slot| !slot.retired && matches!(slot.provider, Some(Provider::SharedAudio(_))));
+            .any(|slot| !slot.retired && matches!(slot.provider, Some(Provider::SharedAudio(..))));
         let live_audio = if shared_audio {
             None
         } else {
@@ -1149,7 +1183,7 @@ impl Take {
         audio: Option<&localtake_native_core::live_audio::Audio>,
     ) -> Result<(), String> {
         let slot = &mut self.slots[index];
-        if matches!(slot.provider, Some(Provider::SharedAudio(_))) {
+        if matches!(slot.provider, Some(Provider::SharedAudio(..))) {
             slot.sends_live = true;
             return Ok(());
         }
@@ -1500,6 +1534,9 @@ impl Take {
         let Some(provider) = slot.provider.take() else {
             return false;
         };
+        if matches!(provider, Provider::SharedAudio(..)) {
+            slot.sends_live = false;
+        }
         slot.removal_requested = true;
         slot.removal_pending = true;
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -1529,9 +1566,14 @@ impl Take {
         mut provider: Provider,
         cutoff: Option<StoppedTake>,
     ) -> Removal {
-        let room_audio = matches!(provider, Provider::SharedAudio(_));
+        let room_audio = matches!(provider, Provider::SharedAudio(_, None));
         let stop_result = match (&provider, &cutoff) {
-            (Provider::SharedAudio(source), Some(cutoff)) => source.stop(cutoff),
+            (Provider::SharedAudio(source, owner), Some(cutoff)) => {
+                if let Some(owner) = owner {
+                    owner.request_live_close();
+                }
+                source.stop(cutoff)
+            }
             _ => {
                 provider.request_close();
                 Ok(())
@@ -1539,7 +1581,10 @@ impl Take {
         };
         Box::pin(async move {
             let closed = provider.close().await;
-            let result = stop_result.map_err(CloseError::Audio).and(closed);
+            let result = match closed {
+                Err(error) if error.audio_blocker().is_some() => Err(error),
+                closed => stop_result.map_err(CloseError::Audio).and(closed),
+            };
             RemovedSource {
                 slot,
                 cutoff,
@@ -1621,6 +1666,30 @@ impl Take {
         });
         snapshot
     }
+    fn take_live_microphone(
+        &mut self,
+        stop: &StoppedTake,
+        desired: &[Spec],
+    ) -> Option<Box<IdleAudio>> {
+        if self.closing.is_some() || self.audio_release_error.is_some() {
+            return None;
+        }
+        let worker = self.worker.as_ref()?;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.retired || slot.removal_requested || !slot.sends_live {
+                continue;
+            }
+            if let Some(Provider::SharedAudio(_, owner)) = &mut slot.provider
+                && owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.can_keep_live(desired))
+                && worker.group_stop_for_source(index, stop).is_ok()
+            {
+                return owner.take();
+            }
+        }
+        None
+    }
     async fn finish(
         &mut self,
         updates: &watch::Sender<RecorderSnapshot>,
@@ -1652,8 +1721,20 @@ impl Take {
             if let Some(s) = &slot.provider {
                 if slot.retired {
                     s.request_close();
-                } else if let Err(e) = s.finish(stop.clone()) {
-                    stop_errors.push((index, e));
+                } else {
+                    let result = if let (Provider::SharedAudio(..), Some(stop)) = (s, &stop) {
+                        self.worker
+                            .as_ref()
+                            .ok_or(media_take::Error::State)
+                            .and_then(|worker| worker.group_stop_for_source(index, stop))
+                            .map_err(|error| error.to_string())
+                            .and_then(|stop| s.finish(Some(stop)))
+                    } else {
+                        s.finish(stop.clone())
+                    };
+                    if let Err(error) = result {
+                        stop_errors.push((index, error));
+                    }
                 }
             }
             if slot.provider.is_none() {
@@ -2012,12 +2093,12 @@ impl SourcePlan {
         let Some(desired) = self.pin() else {
             return false;
         };
-        if Arc::ptr_eq(&desired, &self.applied) {
+        if Arc::ptr_eq(&desired, &self.applied) && audio.matches_selection(&desired) {
             return true;
         }
         // Retire changed inputs before joining them. A camera-only update
         // keeps the selected microphone and its live encoder open.
-        let mut audio_closed = !IdleAudio::same_selection(&self.applied, &desired);
+        let mut audio_closed = !audio.matches_selection(&desired);
         if audio_closed {
             audio.request_close();
         }
@@ -2038,7 +2119,7 @@ impl SourcePlan {
         let Some(mut latest) = self.pin() else {
             return false;
         };
-        if !audio_closed && !IdleAudio::same_selection(&self.applied, &latest) {
+        if !audio_closed && !audio.matches_selection(&latest) {
             // The microphone choice can change while the video owner joins.
             audio.close().await;
             audio_closed = true;
@@ -2265,7 +2346,29 @@ pub(crate) async fn run_with_sources(
                     take.queue_addition(&sources.desired, &scope);
                     io.updates.send_replace(take.recording_snapshot());
                 }
-                Some(recording::Input::Stop(stop))=>take.finish(&io.updates,Some(stop),String::new(),true).await,
+                Some(recording::Input::Stop(stop))=>{
+                    let revision = scope.audio.capture_revision();
+                    let microphone = revision.and_then(|_| {
+                        sources.pin().and_then(|desired| take.take_live_microphone(&stop, &desired))
+                    });
+                    take.finish(&io.updates,Some(stop),String::new(),true).await;
+                    if let (Some(mut microphone), Some(revision)) = (microphone, revision) {
+                        idle_audio.close().await;
+                        let blocker = idle_audio.reuse_error().or(take.audio_release_error);
+                        if blocker.is_none() && !*io.shutdown.borrow() && !io.commands.is_closed()
+                            && scope.audio.capture_revision() == Some(revision)
+                            && sources.pin().is_some_and(|desired| microphone.can_keep_live(&desired))
+                        {
+                            microphone.keep_live_at(revision);
+                            idle_audio = *microphone;
+                        } else {
+                            microphone.close().await;
+                            if let Some(error) = microphone.reuse_error() {
+                                idle_audio.block_reuse(error);
+                            }
+                        }
+                    }
+                }
                 Some(recording::Input::Clock(sample))=>{
                     if take.recording && take.closing.is_none() {
                         if let Some(worker)=&take.worker { let _=worker.observe_clock(sample); }
