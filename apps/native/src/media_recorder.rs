@@ -54,6 +54,8 @@ pub(crate) enum Spec {
         label: String,
     },
     Video {
+        #[cfg(windows)]
+        device_id: Option<Arc<str>>,
         source: video_source::Factory,
         live_source: Option<video_source::LiveFactory>,
         settings: fn(Quality) -> Settings,
@@ -90,6 +92,8 @@ pub(crate) enum Spec {
         codec: Option<super::video_encoder::macos::screen::session_fixture::Factory>,
     },
     Audio {
+        #[cfg(windows)]
+        device_id: Option<Arc<str>>,
         source: audio_source::Factory,
         live_source: Option<audio_source::LiveFactory>,
         label: String,
@@ -196,6 +200,45 @@ impl Spec {
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && self.label() == other.label()
     }
+    #[cfg(windows)]
+    fn device_id(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Audio { device_id, .. } | Self::Video { device_id, .. } => device_id.as_ref(),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    fn same_endpoint(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self
+                .device_id()
+                .zip(other.device_id())
+                .is_some_and(|(a, b)| a == b)
+    }
+    #[cfg(windows)]
+    fn same_device_choice(&self, other: &Self) -> bool {
+        self.same_device_slot(other) && self.device_id() == other.device_id()
+    }
+    #[cfg(windows)]
+    fn same_device_request(&self, other: &Self) -> bool {
+        self.same_device_slot(other)
+            && match (self.device_id(), other.device_id()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+    #[cfg(windows)]
+    pub(crate) fn retry_device(&mut self) {
+        // A fresh allocation distinguishes confirmation from cloned snapshots
+        // of the request that already failed.
+        match self {
+            Self::Audio { device_id: Some(id), .. } | Self::Video { device_id: Some(id), .. } => {
+                *id = Arc::from(id.as_ref());
+            }
+            _ => {}
+        }
+    }
     fn video(&self) -> Option<(&video_source::Factory, fn(Quality) -> Settings)> {
         match self {
             Self::Video {
@@ -265,11 +308,15 @@ impl Spec {
             #[cfg(any(target_os = "android", test))]
             screen @ Self::AndroidScreen { .. } => screen,
             Self::Video {
+                #[cfg(windows)]
+                device_id,
                 source,
                 live_source,
                 settings,
                 label,
             } => Self::Video {
+                #[cfg(windows)]
+                device_id,
                 source: Arc::new(move |plan, settings, frames| {
                     frames.bind_original_mute(mute.clone())?;
                     source(plan, settings, frames)
@@ -279,10 +326,14 @@ impl Spec {
                 label,
             },
             Self::Audio {
+                #[cfg(windows)]
+                device_id,
                 source,
                 live_source,
                 label,
             } => Self::Audio {
+                #[cfg(windows)]
+                device_id,
                 source: Arc::new(move |plan| {
                     let (source, state) = source(plan)?;
                     Ok((source.with_original_mute(mute.clone()), state))
@@ -620,15 +671,36 @@ struct Slot {
     sends_live: bool,
     retired: bool,
     removal_requested: bool,
+    removal_pending: bool,
+    #[cfg(windows)]
+    replacement: Option<added_devices::Replacement>,
     error: Option<String>,
 }
 type Preparation = Pin<Box<dyn Future<Output = media_take::Result<media_take::Take>> + Send>>;
 struct RemovedSource {
     index: usize,
-    cutoff: StoppedTake,
+    cutoff: Option<StoppedTake>,
     result: Result<(), CloseError>,
 }
 type Removal = Pin<Box<dyn Future<Output = RemovedSource> + Send>>;
+enum RetiringLive {
+    Camera(live_camera::Worker),
+    Audio(live_audio::Worker),
+}
+impl RetiringLive {
+    fn request_close(&self) {
+        match self {
+            Self::Camera(worker) => worker.request_close(),
+            Self::Audio(worker) => worker.request_close(),
+        }
+    }
+    async fn close(&mut self) {
+        match self {
+            Self::Camera(worker) => worker.close().await,
+            Self::Audio(worker) => worker.close().await,
+        }
+    }
+}
 struct Finish {
     stop: Option<StoppedTake>,
     reason: String,
@@ -639,6 +711,7 @@ struct Take {
     preview: Option<preview::Hub>,
     live: Option<live_camera::Worker>,
     live_audio: Option<live_audio::Worker>,
+    retiring_live: Vec<RetiringLive>,
     live_screen: Option<live_camera::Worker>,
     screen_handle: Option<localtake_native_core::live::Screen>,
     plan: Option<PreparedTake>,
@@ -702,6 +775,9 @@ impl Take {
                 sends_live: false,
                 retired: false,
                 removal_requested: false,
+                removal_pending: false,
+                #[cfg(windows)]
+                replacement: None,
                 error: None,
             })
             .collect();
@@ -1079,80 +1155,101 @@ impl Take {
         // Keep the actual source owner. A stuck failed driver must not prevent
         // the actor from signalling healthy sources when Stop/Shutdown arrives.
         slot.writer = None;
+        #[cfg(windows)]
+        if self.recording && slot.spec.is_device() && !slot.removal_requested {
+            self.reject_device(index);
+            self.request_device_close(index, std::time::Instant::now());
+        }
     }
     fn remove_absent_devices(&mut self, desired: &[Spec]) -> bool {
         if !cfg!(windows) || !self.recording || self.closing.is_some() {
             return false;
         }
-        // Windows choices keep a unique label per slot, including when a
-        // replacement factory is staged. Omission revokes the pinned slot.
-        let Some(worker) = &self.worker else {
+        // Omission revokes the slot. A newer choice also revokes a replacement
+        // that is still starting, while the established source stays open.
+        let at = std::time::Instant::now();
+        let mut changed = false;
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            let selected = desired.iter().find(|spec| slot.spec.same_device_slot(spec));
+            let revoked = selected.is_none();
+            #[cfg(windows)]
+            let revoked = revoked
+                || slot.replacement.is_some()
+                    && selected.is_some_and(|spec| !slot.spec.same_device_choice(spec));
+            if slot.spec.is_device() && !slot.retired && revoked {
+                changed |= self.request_device_close(index, at);
+            }
+        }
+        changed
+    }
+    fn request_device_close(&mut self, index: usize, at: std::time::Instant) -> bool {
+        let slot = &mut self.slots[index];
+        let cutoff = if slot.retired {
+            None
+        } else {
+            let Some(cutoff) = self
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.source_cutoff(index, at).ok())
+            else {
+                return false;
+            };
+            Some(cutoff)
+        };
+        let Some(mut provider) = slot.provider.take() else {
             return false;
         };
-        let at = std::time::Instant::now();
-        let before = self.removals.len();
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if slot.retired
-                || slot.removal_requested
-                || !slot.spec.is_device()
-                || desired.iter().any(|spec| slot.spec.same_device_slot(spec))
-            {
-                continue;
-            }
-            let Ok(cutoff) = worker.source_cutoff(index, at) else {
-                continue;
+        slot.removal_requested = true;
+        slot.removal_pending = true;
+        #[cfg(windows)]
+        slot.replacement.take();
+        provider.request_close();
+        if slot.sends_live {
+            slot.sends_live = false;
+            let live = match slot.spec {
+                Spec::Audio { .. } => self.live_audio.take().map(RetiringLive::Audio),
+                Spec::Video { .. } => self.live.take().map(RetiringLive::Camera),
+                _ => None,
             };
-            let Some(mut provider) = slot.provider.take() else {
-                continue;
-            };
-            slot.removal_requested = true;
-            provider.request_close();
-            if slot.sends_live {
-                match slot.spec {
-                    Spec::Audio { .. } => {
-                        if let Some(live) = &self.live_audio {
-                            live.request_close();
-                        }
-                    }
-                    Spec::Video { .. } => {
-                        if let Some(live) = &self.live {
-                            live.request_close();
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(live) = live {
+                live.request_close();
+                self.retiring_live.push(live);
             }
-            self.removals.push(Box::pin(async move {
-                let result = provider.close().await;
-                RemovedSource {
-                    index,
-                    cutoff,
-                    result,
-                }
-            }));
         }
-        self.removals.len() > before
+        self.removals.push(Box::pin(async move {
+            let result = provider.close().await;
+            RemovedSource { index, cutoff, result }
+        }));
+        true
     }
     fn complete_removal(&mut self, removed: RemovedSource) {
         let index = removed.index;
+        self.slots[index].removal_pending = false;
         if let Err(error) = removed.result {
             if let Some(blocker) = error.audio_blocker() {
                 self.audio_release_error.get_or_insert(blocker);
             }
             self.retire(index, error.message());
-        } else if let Some(worker) = &mut self.worker
-            && let Err(error) = worker.stop_source(index, removed.cutoff)
+        } else if let Some(cutoff) = removed.cutoff
+            && let Some(worker) = &mut self.worker
+            && let Err(error) = worker.stop_source(index, cutoff)
         {
             self.retire(index, error.to_string());
         }
     }
     fn reason(&self) -> String {
-        self.slots
+        let reasons = self.slots
             .iter()
             .filter_map(|s| s.error.as_ref().map(|e| format!("{}: {e}", s.spec.label())))
-            .chain(self.additions.reason())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .chain(self.additions.reason());
+        #[cfg(windows)]
+        let reasons = reasons.chain(self.slots.iter().filter_map(|slot| {
+            slot.replacement
+                .as_ref()
+                .map(|_| format!("{}: Ersatzgerät läuft an …", slot.spec.label()))
+        }));
+        reasons.collect::<Vec<_>>().join(" ")
     }
     fn recording_snapshot(&self) -> RecorderSnapshot {
         let plan = self.plan.as_ref().unwrap();
@@ -1324,6 +1421,10 @@ impl Take {
         }
         self.live_audio.take();
         self.live_screen.take();
+        for live in &mut self.retiring_live {
+            live.close().await;
+        }
+        self.retiring_live.clear();
         let complete = report.as_ref().is_some_and(|r| r.complete);
         let state = if complete {
             SourceState::Saved
@@ -1778,6 +1879,7 @@ pub(crate) async fn run_with_sources(
             (index, removed)=removed_source(&mut take.removals)=>{
                 drop(take.removals.swap_remove(index));
                 take.complete_removal(removed);
+                take.queue_addition(&sources.desired, &scope);
                 io.updates.send_replace(take.recording_snapshot());
             }
             outcome=take.additions.changed()=>{
@@ -1796,7 +1898,10 @@ pub(crate) async fn run_with_sources(
                     take.retire(index,reason.clone());
                     if !take.recording {take.finish(&io.updates,None,reason,false).await;}
                     else{io.updates.send_replace(take.recording_snapshot());}
-                }else if take.recording{io.updates.send_replace(take.recording_snapshot());}
+                }else if take.recording{
+                    take.advance_replacement(index, &sources.desired, &scope);
+                    io.updates.send_replace(take.recording_snapshot());
+                }
             }
         }
         if !take.acknowledged && take.prepared() {

@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { TestBrowser } from "./browser-test-driver.mjs";
 
 assert.equal(process.platform, "win32");
+const duringTake = process.argv[2] === "active";
 await mkdir(resolve("work"), { recursive: true });
 const root = await mkdtemp(resolve("work/source-switch-room-"));
 const children = new Set(),
@@ -308,7 +309,7 @@ try{
  await browser.act(`globalThis.switchAudio=[];globalThis.switchAborts=[];globalThis.switchPipelines=[];globalThis.switchErrors=[];const Original=globalThis.RTCPeerConnection;globalThis.RTCPeerConnection=class extends Original{constructor(config){super({...config,encodedInsertableStreams:true});this.addEventListener('track',event=>{const streams=event.receiver.createEncodedStreams(),abort=new AbortController();switchAborts.push(abort);switchPipelines.push(streams.readable.pipeThrough(new TransformStream({transform(frame,c){if(event.track.kind==='audio'&&switchAudio.length<2000)switchAudio.push({rtp:frame.timestamp,data:Array.from(new Uint8Array(frame.data))});c.enqueue(frame);}})).pipeTo(streams.writable,{signal:abort.signal}).catch(e=>{if(e.name!=='AbortError')switchErrors.push(e.name);}));});}};s.setName('Synthetic source switch');await s.diagnosticStorage();await s.capture.synthetic();await s.mesh.pause(true);await s.setQuality('720');s.invalidate();`);
  await browser.wait('s.probePassed&&!s.probing&&(s.armed||(s.arm(true),s.armed))','web synthetic readiness');await browser.act("s.roomName='Synthetic source switch';await s.createRoom();s.exportAll=async()=>{};");await browser.wait('s.room.connected','web host');
  const webId=await browser.read('s.room.credentials.participantId'),link=await browser.read('s.invitation()');
- for(const withLive of [false,true])for(const offerer of [true,false]){
+ for(const withLive of duringTake ? [true] : [false,true])for(const offerer of [true,false]){
   native=new Native(join(root,(withLive?'av-':'local-')+(offerer?'native-offerer':'web-offerer')),withLive);
   await native.wait(s=>s.archive.available&&!s.busy,'fresh archive');
   const response=await fetch(origin+'/api/rooms/join',{method:'POST',headers:{'Content-Type':'application/json',Origin:origin},body:JSON.stringify({name:'Synthetic source switch',inviteToken:new URLSearchParams(new URL(link).hash.slice(1)).get('invite')})});assert(response.ok);const credentials=await response.json();credentials.participantId=offerer?'00000000-0000-4000-8000-000000000001':'ffffffff-ffff-4fff-bfff-ffffffffffff';assert.equal(credentials.participantId<webId,offerer);
@@ -318,6 +319,66 @@ try{
   async function owners(label,variant,originalOpens,minLive=0,active=1){const until=Date.now()+15000;do{const c=await native.diagnostic(label),a=native.latestAudioOwners;assert.equal(c.maximum,1);assert.equal(a.maximum,withLive?1:0);if(c.active===active&&c.originalOpens===originalOpens&&c.liveOpens>=minLive&&(active===0||c.variant===variant)&&(!withLive||a.active===active&&(active===0||a.variant===variant)&&a.originalOpens===originalOpens)){const value={label,selected:native.selectedVariant,camera:c,audio:a};ownership.push(value);return value;}await delay(20);}while(Date.now()<until);throw Error('source owners '+label);}
   async function view(label,variant){const until=Date.now()+15000;do{const p=native.preview;if(p?.active&&p.atUs>lastPreview&&p.pixel.slice(0,3).every(v=>variant?v>=245:v>=7&&v<=237)){lastPreview=p.atUs;return p;}await delay(20);}while(Date.now()<until);throw Error('preview source '+label+': '+JSON.stringify({lastPreview,active:native.preview?.active,atUs:native.preview?.atUs,pixel:native.preview?.pixel}));}
   async function snapshot(label,variant){const preview=await view(label,variant),value={label,variant,preview};if(withLive){await native.wait(s=>s.liveCamera.active&&s.liveAudio.active,'new live encoders');value.audio=await liveAudio(variant?990:660);value.video=await liveVideo(variant);}else{const n=await browser.act("const r=[...s.mesh.remotes.values()][0],all=[...await r.pc.getStats()].map(([,v])=>v);return all.filter(x=>x.type==='inbound-rtp'&&(x.kind==='audio'||x.kind==='video')).reduce((n,x)=>n+(x.packetsReceived||0),0);");assert.equal(n,0);assert.equal(native.latest.liveCamera.allowed,false);assert.equal(native.latest.liveAudio.allowed,false);}evidence.push(value);await writeFile(join(native.directory,'source-evidence-progress.json'),JSON.stringify({evidence,ownership})+'\n');return value;}
+  if (duringTake) {
+    native.send({type: "idlePreview", enabled: true});
+    await browser.wait('!s.startBlocked&&!s.groupActive&&!s.recording', 'host and guest ready');
+    await browser.act('await s.record();');
+    const initial = await native.wait(
+      (s) => s.recorder.phase === "recording" && s.recorder.status?.sources.length === 3 &&
+        s.recorder.status.sources.every((track) => track.segments > 0),
+      "initial native tracks have saved media",
+    );
+    const take = {id: initial.recorder.recordingId, participantId: initial.participantId};
+    const [oldCamera, oldAudio, retainedAudio] = initial.recorder.status.sources;
+    const held = native.send({type: "replaceSource", index: 0, variant: true, preparation: "hold"});
+    await native.wait(
+      (s) => s.recorder.reason.includes(`${oldCamera.label} wird vorbereitet`) &&
+        s.recorder.status?.sources[0]?.trackId === oldCamera.trackId,
+      "replacement camera is preparing while the old one records",
+      held,
+    );
+    await snapshot("liveDuringPreparation", false);
+
+    native.send({type: "replaceSource", index: 0, variant: true});
+    const switchAudio = native.send({type: "replaceSource", index: 1, variant: true});
+    await native.wait(
+      (s) => {
+        const tracks = s.recorder.status?.sources ?? [];
+        const state = (id) => tracks.find((track) => track.trackId === id)?.state;
+        return s.recorder.phase === "recording" && s.recorder.recordingId === take.id &&
+          tracks.length === 5 && state(oldCamera.trackId) === "saved" &&
+          state(oldAudio.trackId) === "saved" && state(retainedAudio.trackId) === "recording";
+      },
+      "the original camera and microphone retire after their replacements record",
+      switchAudio,
+    );
+    await snapshot("liveAfterHandoff", true);
+    assert.equal(await direct(), initialLink);
+    await browser.act('await s.record();');
+    await native.wait(
+      (s) => s.recorder.phase === "finished" && s.recorder.status?.state === "saved",
+      "the active switch completes one original take",
+    );
+    await native.close();
+    const inventory = await report(take);
+    assert.equal(inventory.complete, true, JSON.stringify(inventory.issues));
+    assert.equal(inventory.coverageVerified, true);
+    assert.equal(inventory.tracks.length, 5);
+    assert.equal(inventory.recording.trackWindows.length, 4);
+    cases.push({
+      sdpOfferer: offerer ? "native" : "web",
+      take,
+      tracks: inventory.tracks.length,
+      segments: inventory.segments.length,
+      phases: evidence.map((item) => item.label),
+      liveVideoFrames: evidence.reduce((count, item) => count + item.video.length, 0),
+      opusPackets: evidence.reduce((count, item) => count + item.audio.frames.length, 0),
+      sameLink: true,
+    });
+    console.log(JSON.stringify(cases.at(-1)));
+    await browser.wait('s.mesh.remotes.size===0', 'native peer retired');
+    continue;
+  }
   native.send({type:'idlePreview',enabled:true});let current=await owners('initialA',false,0);await snapshot('idleA',false);
   assert.deepEqual((await readdir(join(native.directory,'archive'),{recursive:true})).filter(p=>!p.endsWith('.lock')),[]);
   native.send({type:'sourceVariant',variant:true});current=await owners('idleB',true,0,current.camera.liveOpens+1);await snapshot('idleB',true);assert.equal(await direct(),initialLink);
@@ -355,4 +416,4 @@ try{
  }
  await browser.act('for(const a of switchAborts)a.abort();await Promise.all(switchPipelines);');assert.deepEqual(await browser.read('switchErrors'),[]);assert.deepEqual(browser.failures,[]);
 }finally{let failure;try{await native?.close();}catch(e){failure=e;}const done=await Promise.allSettled([browser.stop(),...[...children].map(stop)]);for(const r of done)if(r.status==='rejected')throw r.reason;assert.equal(children.size,0);console.log('Disposable synthetic profiles retained: '+root);if(failure)throw failure;}
-const result={root,browser:browser.version,cases,unhandledOrCsp:browser.failures.length,remainingOwnedChildren:children.size,devicesOpened:false,scope:'Explicit same-kind source replacement between takes, two pinned original takes, local-only/mixed AV and both SDP roles. Independent original PCM/video content; actual decoded live source changes, preview, true joins/one endpoint owner, pause/new room/reopen identity and file retention. No physical endpoints or seamless in-take switch claim.'};await writeFile(join(root,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));
+const result={root,browser:browser.version,cases,unhandledOrCsp:browser.failures.length,remainingOwnedChildren:children.size,devicesOpened:false,scope:duringTake ? 'Synthetic Windows camera and microphone replacement within a recording. Decoded live video and Opus before and after the writer handoff, same RTC link, verified originals and both SDP roles.' : 'Explicit same-kind source replacement between takes, two pinned original takes, local-only/mixed AV and both SDP roles. Independent original PCM/video content; actual decoded live source changes, preview, true joins/one endpoint owner, pause/new room/reopen identity and file retention. No physical endpoints or seamless in-take switch claim.'};await writeFile(join(root,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));

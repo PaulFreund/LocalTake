@@ -243,6 +243,8 @@ fn synthetic_choices() -> Selection {
                 label: format!("Synthetic {kind:?}"),
                 spec: if kind == Kind::Camera {
                     Spec::Video {
+                        #[cfg(windows)]
+                        device_id: None,
                         settings: camera_settings,
                         label: String::new(),
                         source: Arc::new(|plan, settings, input| {
@@ -258,6 +260,8 @@ fn synthetic_choices() -> Selection {
                     }
                 } else {
                     Spec::Audio {
+                        #[cfg(windows)]
+                        device_id: None,
                         label: String::new(),
                         source: Arc::new(|plan| audio_source::Source::spawn(plan, microphone)),
                         live_source: Some(Arc::new(|origin| {

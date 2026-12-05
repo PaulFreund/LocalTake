@@ -4,6 +4,8 @@ use localtake_native_core::originals::{Archive, Kind, Report};
 use std::time::{Duration, Instant};
 pub(crate) fn audio(stop_ms: f64) -> Spec {
     Spec::Audio {
+        #[cfg(windows)]
+        device_id: None,
         label: "Synthetic independent microphone".into(),
         live_source: None,
         source: Arc::new(move |plan| {

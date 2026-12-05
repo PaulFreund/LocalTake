@@ -468,6 +468,8 @@ async fn probe(
                     let live_owners = camera_owners.clone();
                     let original_owners = camera_owners.clone();
                     specs.push(media_recorder::Spec::Video {
+                        #[cfg(windows)]
+                        device_id: Some("fixture-camera-a".into()),
                         live_source: Some({
                             Arc::new(move |origin| {
                                 let owners = live_owners.clone();
@@ -503,6 +505,8 @@ async fn probe(
                         let original_owners = capture_owners.clone();
                         let live_owners = capture_owners.clone();
                         specs.push(media_recorder::Spec::Audio {
+                            #[cfg(windows)]
+                            device_id: Some(format!("fixture-microphone-{index}").into()),
                             live_source: (index == 0 && live_audio).then(|| {
                                 Arc::new(move |origin| {
                                     let owners = live_owners.clone();
@@ -582,6 +586,8 @@ async fn probe(
     let output_audio_mute = original_audio_mute.clone();
     let output_video_mute = original_video_mute.clone();
     let output_variant = selected_variant.clone();
+    let output_audio_owners = capture_owners.clone();
+    let output_camera_owners = camera_owners.clone();
     let (diagnostic_requests, mut diagnostic_events) = mpsc::channel::<()>(4);
     let output = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -593,7 +599,7 @@ async fn probe(
             let (value, done) = tokio::select! {
                 Some(())=diagnostic_events.recv()=>{
                     let counters=output_audio.lock().unwrap().as_ref().map(|audio|audio.diagnostics());
-                    (serde_json::json!({"event":"audioDiagnostics","counters":counters,"captureOwners":capture_owners.snapshot(),"cameraOwners":camera_owners.snapshot(),"selectedVariant":output_variant.load(std::sync::atomic::Ordering::Acquire),"originalMasks":{"audio":output_audio_mute.load(std::sync::atomic::Ordering::Acquire),"video":output_video_mute.load(std::sync::atomic::Ordering::Acquire)}}),false)
+                    (serde_json::json!({"event":"audioDiagnostics","counters":counters,"captureOwners":output_audio_owners.snapshot(),"cameraOwners":output_camera_owners.snapshot(),"selectedVariant":output_variant.load(std::sync::atomic::Ordering::Acquire),"originalMasks":{"audio":output_audio_mute.load(std::sync::atomic::Ordering::Acquire),"video":output_video_mute.load(std::sync::atomic::Ordering::Acquire)}}),false)
                 },
                 changed=snapshots.changed()=>if changed.is_ok(){(serde_json::to_value(&*snapshots.borrow_and_update()).unwrap(),false)}else{(preview_value(output_preview.snapshot()),true)},
                 _=output_preview.changed()=>(preview_value(output_preview.snapshot()),false),
@@ -655,10 +661,88 @@ async fn probe(
                 }
                 continue;
             }
+            Some("replaceSource") => {
+                let index = value["index"].as_u64().ok_or("source index required")? as usize;
+                let variant = value["variant"].as_bool().ok_or("source variant required")?;
+                let mode = value["preparation"].as_str().unwrap_or("ready");
+                let failed = mode == "fail";
+                let held = mode == "hold";
+                let sources = source_switch.lock().unwrap();
+                let (sender, _) = sources.as_ref().ok_or("no active recorder fixture")?;
+                let mut next = (**sender.borrow()).clone();
+                let old = next.get_mut(index).ok_or("source index outside the fixture layout")?;
+                #[cfg(windows)]
+                let preparation = if held { "-held" } else { "" };
+                let tone = if variant { tone_hz + 330 } else { tone_hz };
+                *old = match old {
+                    media_recorder::Spec::Video { label, live_source, settings, .. } => {
+                        let original_owners = camera_owners.clone();
+                        let live_owners = camera_owners.clone();
+                        media_recorder::Spec::Video {
+                            #[cfg(windows)]
+                            device_id: Some(format!("fixture-camera-{}{preparation}", if variant { "b" } else { "a" }).into()),
+                            label: label.clone(),
+                            settings: *settings,
+                            source: Arc::new(move |plan, settings, frames| {
+                                if failed {
+                                    return Err(video_source::Error::Unavailable);
+                                }
+                                let owners = original_owners.clone();
+                                video_source::Source::spawn(plan, settings, frames, move |control| {
+                                    let _owner = owners.enter(false, variant);
+                                    if held {
+                                        control.wait_until(std::time::Instant::now() + Duration::from_secs(3600));
+                                        return Ok(());
+                                    }
+                                    synthetic(control, live, variant)
+                                })
+                            }),
+                            live_source: live_source.as_ref().map(|_| Arc::new(move |origin| {
+                                let owners = live_owners.clone();
+                                video_source::Source::spawn_live(origin, video_source::live_settings(), move |control| {
+                                    let _owner = owners.enter(true, variant);
+                                    synthetic_idle_video(control, variant)
+                                })
+                            }) as video_source::LiveFactory),
+                        }.with_original_mute(original_video_mute.clone())
+                    }
+                    media_recorder::Spec::Audio { label, live_source, .. } => {
+                        let original_owners = capture_owners.clone();
+                        let live_owners = capture_owners.clone();
+                        media_recorder::Spec::Audio {
+                            #[cfg(windows)]
+                            device_id: Some(format!("fixture-microphone-0{}{preparation}", if variant { "-b" } else { "" }).into()),
+                            label: label.clone(),
+                            source: Arc::new(move |plan| {
+                                if failed {
+                                    return Err(audio_source::Error::Timeout);
+                                }
+                                let owners = original_owners.clone();
+                                audio_source::Source::spawn(plan, move |control| {
+                                    let _owner = owners.enter(false, variant);
+                                    synthetic_audio(control, 0, false, held, live_audio, tone)
+                                })
+                            }),
+                            live_source: live_source.as_ref().map(|_| Arc::new(move |origin| {
+                                let owners = live_owners.clone();
+                                audio_source::Source::spawn_live(origin, move |control| {
+                                    let _owner = owners.enter(true, variant);
+                                    synthetic_idle_audio(control, tone)
+                                })
+                            }) as audio_source::LiveFactory),
+                        }.with_original_mute(original_audio_mute.clone())
+                    }
+                    _ => return Err("fixture can replace a camera or microphone".into()),
+                };
+                sender.send_replace(Arc::new(next));
+                continue;
+            }
             Some("addSource") => {
                 let kind = text("kind")?;
                 let spec = match kind.as_str() {
                     "camera" => media_recorder::Spec::Video {
+                        #[cfg(windows)]
+                        device_id: Some("fixture-added-camera".into()),
                         source: Arc::new(|plan, settings, frames| {
                             video_source::Source::spawn(plan, settings, frames, |control| {
                                 synthetic(control, false, false)
@@ -675,6 +759,8 @@ async fn probe(
                             else if unavailable { "Synthetic unavailable microphone" }
                             else { "Synthetic added microphone" };
                         media_recorder::Spec::Audio {
+                            #[cfg(windows)]
+                            device_id: Some(format!("fixture-{kind}").into()),
                             source: Arc::new(move |plan| {
                                 if unavailable {
                                     return Err(audio_source::Error::Timeout);

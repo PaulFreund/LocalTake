@@ -91,6 +91,8 @@ impl Input {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(|_| Err(audio_source::Error::Session(session::Error::Interrupted))),
             live_source: Some(Arc::new(|_| {
                 Err(audio_source::Error::Session(session::Error::Interrupted))
@@ -192,6 +194,8 @@ impl Room {
         let live = self.client.live_factory();
         let original = self.client.factory();
         Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             live_source: Some(Arc::new(move |origin| {
                 live_permit.check()?;
                 let result = live(origin)?;

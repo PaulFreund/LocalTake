@@ -271,7 +271,8 @@ impl DeviceUi {
             || app.get_devices_busy()
             || app.get_screen_handover_pending()
             || !devices::source_selection_supported(kind)
-            || (app.get_recording_phase() != 0 && self.selection.lock().unwrap().devices_in_room())
+            || (!matches!(app.get_recording_phase(), 0 | 2)
+                && self.selection.lock().unwrap().devices_in_room())
         {
             return;
         }

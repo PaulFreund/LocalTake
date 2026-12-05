@@ -22,6 +22,8 @@ fn replacement_specs(
     let video_gate = gate.clone();
     Arc::new(vec![
         Spec::Video {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(|_, _, _| Err(video_source::Error::Unavailable)),
             live_source: Some(Arc::new(move |origin| {
                 let counts = video_counts.clone();
@@ -46,6 +48,8 @@ fn replacement_specs(
             label: label.into(),
         },
         Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(|_| Err(audio_source::Error::Unavailable)),
             live_source: Some(Arc::new(move |origin| {
                 let counts = counts.clone();
@@ -280,6 +284,8 @@ async fn held_take(
             let gate = gate.clone();
             let second = second.clone();
             Spec::Audio {
+                #[cfg(windows)]
+                device_id: None,
                 label: format!("Synthetic {index}"),
                 live_source: None,
                 source: Arc::new(move |plan| {
@@ -600,6 +606,8 @@ async fn room_without_archive_starts_only_consented_live_and_joins_replacement_a
     let specs = |name: &'static str, gate: Arc<(Mutex<bool>, Condvar)>| {
         let events = events.clone();
         Arc::new(vec![Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(|_| panic!("no original source without an archive")),
             live_source: Some(Arc::new(move |origin| {
                 let events = events.clone();
@@ -821,6 +829,8 @@ mod handoff {
         fn specs(self: &Arc<Self>, label: &str) -> Arc<Vec<Spec>> {
             let (a, b) = (self.clone(), self.clone());
             Arc::new(vec![Spec::Audio {
+                #[cfg(windows)]
+                device_id: None,
                 source: Arc::new(move |plan| {
                     let lease = a.acquire(ORIGINAL)?;
                     let a = a.clone();
@@ -1196,6 +1206,8 @@ mod handoff {
         assert!(state.borrow().reason.contains(&error.to_string()));
         let (_, next, _, _) = plans();
         let specs = [Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(|_| panic!("blocked source factory")),
             live_source: None,
             label: "blocked".into(),

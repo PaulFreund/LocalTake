@@ -455,10 +455,8 @@ export component StudioWindow inherits Window {
     callback mark(int);
     callback marker-key(string, bool, bool, bool) -> bool;
     callback save-markers(string, string, string, string, string, string, bool);
-    // Windows: cameras/microphones may be added or replaced in the room
-    // between takes; the next take pins the new layout (Paul 04.12.).
+    // Windows cameras and microphones can change during an active take.
     in property <bool> room-devices-supported;
-    private property <bool> room-devices: root.room-devices-supported && root.in-room && root.connected && root.recording-phase == 0;
     private property <bool> room-edit-devices: root.room-devices-supported && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
     in property <bool> can-prepare;
     in property <bool> can-stop;
@@ -2043,7 +2041,7 @@ export component StudioWindow inherits Window {
                                     padding: 12px;
                                     spacing: 12px;
                                     alignment: start;
-                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone lassen sich während der Aufnahme hinzufügen und entfernen. Gerätewechsel zwischen den Aufnahmen. Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
+                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone lassen sich während der Aufnahme hinzufügen, wechseln und entfernen. Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
                                     if root.setup-section == 0: Card { title: "Aufnahmequalität"; has-icon: true; icon: @image-url("icons/circle.svg");
                             HorizontalLayout {
                                 spacing: 8px;
@@ -2119,7 +2117,7 @@ export component StudioWindow inherits Window {
                                     current: index < root.source-choices.length ? root.source-choices[index] : -1;
                                     chosen: true;
                                     placeholder: row;
-                                    enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-devices) && !root.devices-busy;
+                                    enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-edit-devices) && !root.devices-busy;
                                     picked(i) => { if i >= 0 { root.replace-camera(index, i); } }
                                 }
                                 if index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0: DeviceSelect {
@@ -2130,7 +2128,7 @@ export component StudioWindow inherits Window {
                                     current: index < root.source-choices.length ? root.source-choices[index] : -1;
                                     chosen: true;
                                     placeholder: row;
-                                    enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-devices) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
+                                    enabled: root.microphone-selection-supported && (!root.source-choice-locked || root.room-edit-devices) && !root.devices-busy && (!root.microphone-permission-required || root.microphone-permission-granted);
                                     picked(i) => { if i >= 0 { root.replace-microphone(index, i); } }
                                 }
                                 if !(root.source-is-camera[index] && root.camera-labels.length > 0) && !(index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0): Rectangle {

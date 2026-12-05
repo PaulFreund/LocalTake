@@ -90,6 +90,8 @@ impl Input {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(|_| Err(Error::State)),
             live_source: Some(Arc::new(|_| Err(Error::State))),
             label: String::new(),
@@ -146,6 +148,8 @@ impl Room {
         let (live_id, live_admission, live_builder) =
             (id.clone(), admission.clone(), builder.clone());
         Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             source: Arc::new(move |plan| {
                 admission.check()?;
                 let result = builder(

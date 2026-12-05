@@ -2,11 +2,16 @@ use super::{Scope, Spec, Take};
 
 #[cfg(windows)]
 use super::{
-    CloseError, PreparedTake, Provider, Quality, Slot, audio_source, live_audio, live_camera,
-    media_take, preview, video_source,
+    CloseError, PreparedTake, Provider, Quality, RetiringLive, Slot, audio_source, live_audio,
+    live_camera, media_take, preview, video_source,
 };
 #[cfg(windows)]
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 #[cfg(windows)]
 use tokio::sync::watch;
 
@@ -15,7 +20,7 @@ pub(super) struct Additions {
     #[cfg(windows)]
     pending: Option<Addition>,
     #[cfg(windows)]
-    errors: Vec<(String, String)>,
+    errors: Vec<(Spec, Option<String>)>,
 }
 
 #[cfg(windows)]
@@ -32,6 +37,100 @@ pub(super) enum Outcome {
     Failed(CloseError),
     #[cfg(windows)]
     Cancelled,
+}
+
+#[cfg(windows)]
+pub(super) enum Replacement {
+    RecordOnly,
+    Audio(
+        Arc<DeferredObserver<dyn audio_source::Observer>>,
+        super::super::audio_worker::Settings,
+    ),
+    Video(
+        Arc<DeferredObserver<dyn video_source::Observer>>,
+        super::Settings,
+    ),
+}
+
+/// A producer fixes its observer before starting. Install the replacement
+/// live feed after the original writer has accepted real media.
+#[cfg(windows)]
+pub(super) struct DeferredObserver<T: ?Sized> {
+    state: Mutex<ObserverState<T>>,
+}
+
+#[cfg(windows)]
+enum ObserverState<T: ?Sized> {
+    Pending,
+    Active(Arc<T>),
+    Closed,
+}
+
+#[cfg(windows)]
+impl<T: ?Sized> DeferredObserver<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ObserverState::Pending),
+        })
+    }
+    fn activate(&self, observer: Arc<T>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !matches!(*state, ObserverState::Pending) {
+            return false;
+        }
+        *state = ObserverState::Active(observer);
+        true
+    }
+    fn current(&self) -> Option<Arc<T>> {
+        match &*self.state.try_lock().ok()? {
+            ObserverState::Active(observer) => Some(observer.clone()),
+            _ => None,
+        }
+    }
+    fn retire(&self) -> Option<Arc<T>> {
+        let mut state = self.state.lock().unwrap();
+        match std::mem::replace(&mut *state, ObserverState::Closed) {
+            ObserverState::Active(observer) => Some(observer),
+            _ => None,
+        }
+    }
+}
+#[cfg(windows)]
+impl audio_source::Observer for DeferredObserver<dyn audio_source::Observer> {
+    fn samples(
+        &self,
+        settings: super::super::audio_worker::Settings,
+        absolute: u64,
+        values: &[f32],
+    ) {
+        if let Some(observer) = self.current() {
+            observer.samples(settings, absolute, values);
+        }
+    }
+    fn close(&self) {
+        if let Some(observer) = self.retire() {
+            observer.close();
+        }
+    }
+}
+#[cfg(windows)]
+impl video_source::Observer for DeferredObserver<dyn video_source::Observer> {
+    fn frame(
+        &self,
+        settings: super::Settings,
+        color: video_source::Color,
+        at_us: u64,
+        bytes: &[u8],
+    ) {
+        if let Some(observer) = self.current() {
+            observer.frame(settings, color, at_us, bytes);
+        }
+    }
+    fn close(&self) {
+        if let Some(observer) = self.retire() {
+            observer.close();
+        }
+    }
 }
 
 impl Additions {
@@ -55,7 +154,7 @@ impl Additions {
         return self
             .errors
             .iter()
-            .map(|(label, error)| format!("{label}: {error}"))
+            .filter_map(|(spec, error)| Some(format!("{}: {}", spec.label(), error.as_ref()?)))
             .chain(self.pending.iter().filter_map(|addition| {
                 (!*addition.cancel.borrow())
                     .then(|| format!("{} wird vorbereitet …", addition.spec.label()))
@@ -78,14 +177,16 @@ impl Take {
                 return false;
             }
             let before = self.additions.errors.len();
-            self.additions
-                .errors
-                .retain(|(label, _)| desired.iter().any(|spec| spec.label() == label));
+            self.additions.errors.retain(|(previous, _)| {
+                desired
+                    .iter()
+                    .any(|spec| spec.same_device_request(previous))
+            });
             let mut errors_changed = self.additions.errors.len() != before;
             if let Some(addition) = &self.additions.pending {
                 if !desired
                     .iter()
-                    .any(|spec| spec.same_device_slot(&addition.spec))
+                    .any(|spec| spec.same_device_choice(&addition.spec))
                 {
                     return !addition.cancel.send_replace(true) || errors_changed;
                 }
@@ -98,15 +199,15 @@ impl Take {
             };
             for spec in desired {
                 if !spec.is_device()
-                    || self
-                        .slots
-                        .iter()
-                        .any(|slot| slot.spec.same_device_slot(spec))
+                    || self.slots.iter().any(|slot| {
+                        (slot.provider.is_some() || slot.removal_pending)
+                            && (slot.spec.same_device_choice(spec) || slot.spec.same_endpoint(spec))
+                    })
                     || self
                         .additions
                         .errors
                         .iter()
-                        .any(|(label, _)| label == spec.label())
+                        .any(|(failed, _)| spec.same_device_request(failed))
                 {
                     continue;
                 }
@@ -119,8 +220,19 @@ impl Take {
                 match setup {
                     Ok(setup) => {
                         let (cancel, cancelled) = watch::channel(false);
+                        let previous = self
+                            .slots
+                            .iter()
+                            .filter(|slot| slot.spec.same_device_slot(spec))
+                            .count();
+                        let label = if previous == 0 {
+                            spec.label().to_owned()
+                        } else {
+                            format!("{} ({})", spec.label(), previous + 1)
+                        };
                         let task = Box::pin(prepare_device(
                             spec.clone(),
+                            label,
                             setup,
                             plan.clone(),
                             quality,
@@ -134,7 +246,7 @@ impl Take {
                         return true;
                     }
                     Err(error) => {
-                        self.additions.errors.push((spec.label().into(), error));
+                        self.additions.errors.push((spec.clone(), Some(error)));
                         errors_changed = true;
                     }
                 }
@@ -163,10 +275,15 @@ impl Take {
                     }
                     self.additions
                         .errors
-                        .push((addition.spec.label().into(), error.message()));
+                        .push((addition.spec, Some(error.message())));
                 }
                 Outcome::Cancelled => {}
                 Outcome::Registered(provider, track) => {
+                    let replacing = self.slots.iter().any(|slot| {
+                        slot.spec.same_device_slot(&addition.spec)
+                            && !slot.removal_requested
+                            && slot.provider.is_some()
+                    });
                     let worker = self
                         .worker
                         .as_mut()
@@ -179,10 +296,17 @@ impl Take {
                         sends_live: false,
                         retired: false,
                         removal_requested: false,
+                        removal_pending: false,
+                        replacement: replacing.then_some(Replacement::RecordOnly),
                         error: None,
                     });
                     let result = if let Some(scope) = scope.filter(|_| !*addition.cancel.borrow()) {
-                        self.bind_added_views(index, scope).and_then(|()| {
+                        let view = if replacing {
+                            self.defer_replacement(index)
+                        } else {
+                            self.bind_added_views(index, scope)
+                        };
+                        view.and_then(|()| {
                             let start = self
                                 .worker
                                 .as_mut()
@@ -203,6 +327,135 @@ impl Take {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn reject_device(&mut self, index: usize) {
+        // The adopted slot already reports this error. Keep its exact request
+        // here so an explicit retry can proceed after the device joins.
+        self.additions
+            .errors
+            .push((self.slots[index].spec.clone(), None));
+    }
+
+    pub(super) fn advance_replacement(&mut self, index: usize, desired: &[Spec], scope: &Scope) {
+        #[cfg(not(windows))]
+        let _ = (index, desired, scope);
+        #[cfg(windows)]
+        {
+            let slot = &self.slots[index];
+            if slot.replacement.is_none()
+                || !slot
+                    .writer
+                    .as_ref()
+                    .is_some_and(media_take::Updates::recording)
+            {
+                return;
+            }
+            let at = Instant::now();
+            if !desired
+                .iter()
+                .any(|spec| slot.spec.same_device_choice(spec))
+            {
+                self.request_device_close(index, at);
+                return;
+            }
+            let spec = slot.spec.clone();
+            for previous in 0..index {
+                if self.slots[previous].spec.same_device_slot(&spec) {
+                    self.request_device_close(previous, at);
+                }
+            }
+            let replacement = self.slots[index].replacement.take().unwrap();
+            self.activate_replacement(index, replacement, scope);
+        }
+    }
+
+    #[cfg(windows)]
+    fn defer_replacement(&mut self, index: usize) -> Result<(), String> {
+        let slot = &mut self.slots[index];
+        match slot.provider.as_ref().unwrap() {
+            Provider::Audio(source, state) if slot.spec.live_choice() => {
+                let audio_source::State::Prepared(format) = *state.borrow() else {
+                    return Err("Mikrofonformat vor Livebindung nicht vorbereitet.".into());
+                };
+                let observer = DeferredObserver::<dyn audio_source::Observer>::new();
+                source
+                    .observe(observer.clone())
+                    .map_err(|error| error.to_string())?;
+                slot.replacement = Some(Replacement::Audio(observer, format.settings()));
+            }
+            Provider::Video(source, _) if slot.spec.live_choice() => {
+                let observer = DeferredObserver::<dyn video_source::Observer>::new();
+                source
+                    .observe(observer.clone())
+                    .map_err(|error| error.to_string())?;
+                slot.replacement = Some(Replacement::Video(observer, source.settings()));
+            }
+            Provider::Video(source, _) => {
+                source
+                    .observe(Arc::new(preview::side::Sink::new(slot.spec.label().into())))
+                    .map_err(|error| error.to_string())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn activate_replacement(&mut self, index: usize, replacement: Replacement, scope: &Scope) {
+        let slot = &mut self.slots[index];
+        match replacement {
+            Replacement::Audio(observer, settings)
+                if self.live_audio.is_none() && scope.audio.state().allowed =>
+            {
+                match live_audio::Worker::spawn(scope.audio.clone(), settings) {
+                    Ok((worker, input)) => {
+                        if observer.activate(Arc::new(input)) {
+                            self.live_audio = Some(worker);
+                            slot.sends_live = true;
+                        } else {
+                            worker.request_close();
+                            self.retiring_live.push(RetiringLive::Audio(worker));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(revision) = scope.audio.capture_revision() {
+                            scope.audio.failed(revision, &error);
+                        }
+                    }
+                }
+            }
+            Replacement::Video(observer, settings) => {
+                let preview = self.preview.as_ref().map(|hub| {
+                    hub.source(slot.spec.label().into()) as Arc<dyn video_source::Observer>
+                });
+                let (mut worker, mut live) = (None, None);
+                if self.live.is_none() && scope.camera.state().allowed {
+                    match live_camera::Worker::spawn(scope.camera.clone(), settings) {
+                        Ok((owner, input)) => {
+                            worker = Some(owner);
+                            live = Some(input);
+                        }
+                        Err(error) => {
+                            if let Some(revision) = scope.camera.capture_revision() {
+                                scope.camera.failed(revision, &error);
+                            }
+                        }
+                    }
+                }
+                if observer.activate(Arc::new(live_camera::Views { preview, live })) {
+                    if let Some(worker) = worker {
+                        self.live = Some(worker);
+                        slot.sends_live = true;
+                    }
+                } else if let Some(worker) = worker {
+                    worker.request_close();
+                    self.retiring_live.push(RetiringLive::Camera(worker));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -287,6 +540,7 @@ struct Candidate {
 #[cfg(windows)]
 async fn prepare_device(
     spec: Spec,
+    label: String,
     setup: media_take::TrackPreparation,
     plan: PreparedTake,
     quality: Quality,
@@ -295,7 +549,7 @@ async fn prepare_device(
     let mut device = Candidate::default();
     let prepared = tokio::select! { biased;
         _ = cancelled.wait_for(|requested| *requested) => Ok(false),
-        ready = device.prepare(spec, &setup, plan, quality) => ready.map(|()| true),
+        ready = device.prepare(spec, label, &setup, plan, quality) => ready.map(|()| true),
     };
     let admitted = match prepared {
         Ok(true) => setup
@@ -324,12 +578,13 @@ impl Candidate {
     async fn prepare(
         &mut self,
         spec: Spec,
+        label: String,
         setup: &media_take::TrackPreparation,
         plan: PreparedTake,
         quality: Quality,
     ) -> Result<(), CloseError> {
         let (track_spec, open_video) = match spec {
-            Spec::Audio { source, label, .. } => {
+            Spec::Audio { source, .. } => {
                 let (source, updates) = source(plan.clone()).map_err(CloseError::Audio)?;
                 self.provider = Some(Provider::Audio(source, updates));
                 self.provider_ready().await?;
@@ -350,10 +605,7 @@ impl Candidate {
                 )
             }
             Spec::Video {
-                source,
-                label,
-                settings,
-                ..
+                source, settings, ..
             } => {
                 let settings = settings(quality);
                 (

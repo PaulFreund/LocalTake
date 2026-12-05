@@ -8,6 +8,8 @@ use std::time::Duration;
 
 fn spec(factory: Option<audio_source::LiveFactory>) -> Spec {
     Spec::Audio {
+        #[cfg(windows)]
+        device_id: None,
         source: Arc::new(|_| panic!("idle cannot open a recording source")),
         live_source: factory,
         label: "Synthetic consented microphone".into(),

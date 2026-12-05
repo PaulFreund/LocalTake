@@ -151,6 +151,13 @@ impl Updates {
             Self::Audio(s) => s.borrow().state == audio::State::Prepared,
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn recording(&self) -> bool {
+        match self {
+            Self::Audio(updates) => updates.borrow().state == audio::State::Recording,
+            Self::Video(updates) => updates.borrow().state == video::State::Recording,
+        }
+    }
     pub(crate) fn ended(&self) -> Option<String> {
         match self {
             Self::Video(s) => {

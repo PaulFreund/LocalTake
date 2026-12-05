@@ -355,6 +355,8 @@ impl Choices {
         let label = Self::clean_label(label);
         let spec = match kind {
             Kind::Camera => Spec::Video {
+                #[cfg(windows)]
+                device_id: Some(id.as_str().into()),
                 live_source: Some(
                     Camera::selected(id.clone())
                         .map_err(|e| e.to_string())?
@@ -367,6 +369,8 @@ impl Choices {
                 label: String::new(),
             },
             Kind::Input => Spec::Audio {
+                #[cfg(windows)]
+                device_id: Some(id.as_str().into()),
                 live_source: Some(
                     Microphone::selected(id.clone())
                         .map_err(|e| e.to_string())?
@@ -470,8 +474,8 @@ impl Choices {
             _ => {}
         }
     }
-    /// Explicit same-kind replacement, staged for the next preparation. The
-    /// active take retains its own immutable factory/identity snapshot.
+    /// Explicit same-kind replacement. The Windows recorder keeps the old
+    /// source until a newly selected device delivers valid media.
     pub(crate) fn replace(
         &mut self,
         index: usize,
@@ -505,6 +509,8 @@ impl Choices {
         if old.id == id {
             // Explicitly confirming the same selected device is also a retry,
             // including after unplug/replug or a failed preparation/take.
+            #[cfg(windows)]
+            self.entries[index].spec.retry_device();
             if let Some(sender) = &self.active_sources {
                 sender.send_replace(Arc::new(self.specs()));
             }
@@ -1089,12 +1095,16 @@ impl Choices {
                         .with_original_mute(self.original_video_mute.clone())
                     }
                     Spec::Video {
+                        #[cfg(windows)]
+                        device_id,
                         source,
                         live_source,
                         settings,
                         ..
                     } => {
                         Spec::Video {
+                            #[cfg(windows)]
+                            device_id,
                             source,
                             // Only the chosen live camera carries a live factory.
                             live_source: live_source
@@ -1105,10 +1115,14 @@ impl Choices {
                         .with_original_mute(self.original_video_mute.clone())
                     }
                     Spec::Audio {
+                        #[cfg(windows)]
+                        device_id,
                         source,
                         live_source,
                         ..
                     } => Spec::Audio {
+                        #[cfg(windows)]
+                        device_id,
                         source,
                         live_source: live_source.filter(|_| live_microphone == Some(s.id.as_str())),
                         label,

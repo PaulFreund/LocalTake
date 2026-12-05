@@ -449,6 +449,8 @@ pub(super) fn test(
             Ok((source, state))
         });
         let specs = vec![media_recorder::Spec::Video {
+            #[cfg(windows)]
+            device_id: None,
             source: input,
             live_source: None,
             settings,

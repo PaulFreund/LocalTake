@@ -25,6 +25,8 @@ fn unavailable() -> LiveFactory {
 }
 fn spec(live: LiveFactory) -> Spec {
     Spec::Video {
+        #[cfg(windows)]
+        device_id: None,
         // Original video is still gated; never fall through to another OS's
         // normal factory in portable tests or from an unbound choice.
         source: Arc::new(|_, _, _| Err(video_source::Error::Unavailable)),

@@ -88,6 +88,8 @@ async fn run(
     if mixed {
         let held = shared.clone();
         specs.push(Spec::Audio {
+            #[cfg(windows)]
+            device_id: None,
             label: "Synthetic held microphone".into(),
             live_source: None,
             source: Arc::new(move |plan| {
@@ -106,6 +108,8 @@ async fn run(
         });
         let held = shared.clone();
         specs.push(Spec::Video {
+            #[cfg(windows)]
+            device_id: None,
             label: "Synthetic held camera".into(),
             live_source: None,
             settings: quality_settings,
