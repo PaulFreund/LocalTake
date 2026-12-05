@@ -606,6 +606,10 @@ impl Timeline {
     pub(crate) fn set_color(&mut self, color: Color) {
         self.color = color;
     }
+    #[cfg(windows)]
+    fn set_nominal_frame_duration(&mut self, duration_us: u32) {
+        self.nominal_us = duration_us;
+    }
     pub(crate) fn push(&mut self, control: &Control, at_us: u64, bytes: Vec<u8>) -> Result<()> {
         if let Some(error) = self.failed {
             return Err(error);

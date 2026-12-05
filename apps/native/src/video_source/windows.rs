@@ -1,6 +1,6 @@
 //! Asynchronous MF capture. Only a Camera obtained by explicit selection reaches
 //! this module. No device enumeration, default-device fallback or rescaling.
-use super::{Color, Control, DeviceClock, Error, Result, Timeline, Transfer};
+use super::{Color, Control, DeviceClock, Error, Result, Settings, Timeline, Transfer};
 use ::windows::{
     Win32::{
         Media::MediaFoundation::*,
@@ -251,14 +251,129 @@ impl Color {
     }
 }
 
-/// Native subtypes in order of preference for an exact size/rate. NV12 is used
-/// directly; YUY2 and MJPEG (most webcams offer 1080p30 only as MJPEG over
-/// USB 2) are decoded/converted to NV12 by the source reader, never rescaled.
+/// Native subtypes in order of preference at the same size and cadence. NV12
+/// is used directly. The reader decodes or converts YUY2 and MJPEG to NV12.
 fn subtype_rank(subtype: ::windows::core::GUID) -> Option<usize> {
     [MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoFormat_MJPG]
         .iter()
         .position(|s| *s == subtype)
 }
+
+#[derive(Clone, Copy)]
+struct FrameRate {
+    numerator: u32,
+    denominator: u32,
+}
+impl FrameRate {
+    const FPS_30: Self = Self {
+        numerator: 30,
+        denominator: 1,
+    };
+    const FPS_2997: Self = Self {
+        numerator: 30_000,
+        denominator: 1001,
+    };
+
+    fn new(numerator: u32, denominator: u32) -> Option<Self> {
+        (numerator != 0 && denominator != 0).then_some(Self {
+            numerator,
+            denominator,
+        })
+    }
+
+    fn read(media: &IMFMediaType) -> Option<Self> {
+        let packed = unsafe { media.GetUINT64(&MF_MT_FRAME_RATE) }.ok()?;
+        Self::new((packed >> 32) as u32, packed as u32)
+    }
+
+    fn packed(self) -> u64 {
+        (u64::from(self.numerator) << 32) | u64::from(self.denominator)
+    }
+
+    fn same_ratio(self, other: Self) -> bool {
+        u64::from(self.numerator) * u64::from(other.denominator)
+            == u64::from(other.numerator) * u64::from(self.denominator)
+    }
+
+    fn preference(self, requested: Self) -> Option<RateMatch> {
+        if self.same_ratio(requested) {
+            Some(RateMatch::Exact)
+        } else if requested.same_ratio(Self::FPS_30) && self.same_ratio(Self::FPS_2997) {
+            Some(RateMatch::Ntsc)
+        } else {
+            None
+        }
+    }
+
+    fn nominal_frame_us(self) -> u32 {
+        (1_000_000 * u64::from(self.denominator) / u64::from(self.numerator)) as u32
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RateMatch {
+    Exact,
+    Ntsc,
+}
+
+struct NativeFormat {
+    media: IMFMediaType,
+    rate: FrameRate,
+    preference: (RateMatch, usize),
+}
+
+fn frame_size(settings: Settings) -> u64 {
+    (u64::from(settings.width) << 32) | u64::from(settings.height)
+}
+
+fn choose_format(
+    formats: impl IntoIterator<Item = IMFMediaType>,
+    settings: Settings,
+) -> Option<NativeFormat> {
+    let requested = FrameRate::new(settings.rate_num, settings.rate_den)?;
+    let size = frame_size(settings);
+    let mut found: Option<NativeFormat> = None;
+    for media in formats {
+        if unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }.ok() != Some(size) {
+            continue;
+        }
+        let Some(rate) = FrameRate::read(&media) else {
+            continue;
+        };
+        let Some(cadence) = rate.preference(requested) else {
+            continue;
+        };
+        let Some(subtype) = unsafe { media.GetGUID(&MF_MT_SUBTYPE) }
+            .ok()
+            .and_then(subtype_rank)
+        else {
+            continue;
+        };
+        // MJPEG types may omit the interlace mode. Explicit interlacing
+        // stays unsupported, including on the fractional-rate fallback.
+        let progressive = match unsafe { media.GetUINT32(&MF_MT_INTERLACE_MODE) }.ok() {
+            Some(mode) => mode == MFVideoInterlace_Progressive.0 as u32,
+            None => subtype == 2,
+        };
+        let preference = (cadence, subtype);
+        if progressive
+            && found
+                .as_ref()
+                .is_none_or(|best| preference < best.preference)
+        {
+            found = Some(NativeFormat {
+                media,
+                rate,
+                preference,
+            });
+            if preference == (RateMatch::Exact, 0) {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// Color of a converted NV12 output. The converter usually states it; else
 /// the native type's statement; else the format's convention (JPEG is full
 /// range BT.601, YUY2 webcams are limited range BT.601).
@@ -272,88 +387,33 @@ fn converted_color(actual: &IMFMediaType, native: &IMFMediaType, rank: usize) ->
         color => color,
     }
 }
-fn configure(reader: &IMFSourceReader, control: &Control) -> Result<Color> {
-    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    let settings = control.settings;
-    let size = (u64::from(settings.width) << 32) | u64::from(settings.height);
-    let mut found: Option<(usize, IMFMediaType)> = None;
-    // Webcams list several hundred native types (the BRIO 4K: 339, its NV12
-    // 1080p30 at index 325); search all of them, bounded.
-    for index in 0..4096 {
-        let Ok(format) = (unsafe { reader.GetNativeMediaType(stream, index) }) else {
-            break;
-        };
-        let rate = unsafe { format.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(0);
-        let num = rate >> 32;
-        let den = rate as u32;
-        let Some(rank) = unsafe { format.GetGUID(&MF_MT_SUBTYPE) }
-            .ok()
-            .and_then(subtype_rank)
-        else {
-            continue;
-        };
-        // MJPEG types often leave the interlace mode unset; treat that as progressive.
-        let progressive = match unsafe { format.GetUINT32(&MF_MT_INTERLACE_MODE) }.ok() {
-            Some(mode) => mode == MFVideoInterlace_Progressive.0 as u32,
-            None => rank == 2,
-        };
-        if unsafe { format.GetUINT64(&MF_MT_FRAME_SIZE) }.ok() == Some(size)
-            && den != 0
-            && num * u64::from(settings.rate_den) == u64::from(settings.rate_num) * u64::from(den)
-            && progressive
-            && found.as_ref().is_none_or(|(best, _)| rank < *best)
-        {
-            found = Some((rank, format));
-            if rank == 0 {
-                break;
-            }
-        }
-    }
-    let (rank, format) = found.ok_or(Error::Input)?;
-    native("Kamera-Streamwahl", unsafe {
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+fn nv12_output(settings: Settings, rate: FrameRate) -> Result<IMFMediaType> {
+    let output = native("Kamera-Zielformat", unsafe { MFCreateMediaType() })?;
+    native("Kamera-Zielformat", unsafe {
+        output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
     })?;
-    native("Kamera-Videostream", unsafe {
-        reader.SetStreamSelection(stream, true)
+    native("Kamera-Zielformat", unsafe {
+        output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
     })?;
-    if rank == 0 {
-        native("Kamera-Formatwahl", unsafe {
-            reader.SetCurrentMediaType(stream, None, &format)
-        })?;
-    } else {
-        // Fix the exact native mode first, then ask the reader for NV12 of
-        // the same size and rate; it inserts only the decoder/converter.
-        let ex = native("Kamera-Leser (erweitert)", reader.cast::<IMFSourceReaderEx>())?;
-        native("Kamera-Quellformat", unsafe {
-            ex.SetNativeMediaType(stream, &format)
-        })?;
-        let output = native("Kamera-Zielformat", unsafe { MFCreateMediaType() })?;
+    for (attribute, value) in [
+        (MF_MT_FRAME_SIZE, frame_size(settings)),
+        (MF_MT_FRAME_RATE, rate.packed()),
+    ] {
         native("Kamera-Zielformat", unsafe {
-            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-        })?;
-        native("Kamera-Zielformat", unsafe {
-            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-        })?;
-        for key in [MF_MT_FRAME_SIZE, MF_MT_FRAME_RATE] {
-            let value = native("Kamera-Zielformat", unsafe { format.GetUINT64(&key) })?;
-            native("Kamera-Zielformat", unsafe { output.SetUINT64(&key, value) })?;
-        }
-        native("Kamera-Zielformat", unsafe {
-            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-        })?;
-        native("Kamera-Formatwandlung", unsafe {
-            reader.SetCurrentMediaType(stream, None, &output)
+            output.SetUINT64(&attribute, value)
         })?;
     }
-    let actual = native("Tatsächliches Kameraformat", unsafe {
-        reader.GetCurrentMediaType(stream)
+    native("Kamera-Zielformat", unsafe {
+        output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
     })?;
-    for key in [MF_MT_FRAME_SIZE, MF_MT_FRAME_RATE] {
-        if unsafe { actual.GetUINT64(&key) }.ok() != unsafe { format.GetUINT64(&key) }.ok() {
-            return Err(Error::Input);
-        }
-    }
-    if unsafe { actual.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFVideoFormat_NV12) {
+    Ok(output)
+}
+
+fn validate_output(actual: &IMFMediaType, settings: Settings, rate: FrameRate) -> Result<()> {
+    if unsafe { actual.GetUINT64(&MF_MT_FRAME_SIZE) }.ok() != Some(frame_size(settings))
+        || FrameRate::read(actual).is_none_or(|actual_rate| !actual_rate.same_ratio(rate))
+        || unsafe { actual.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFVideoFormat_NV12)
+    {
         return Err(Error::Input);
     }
     // Plain buffers are accepted only for this exact default row width. A
@@ -364,11 +424,65 @@ fn configure(reader: &IMFSourceReader, control: &Control) -> Result<Color> {
     {
         return Err(Error::Input);
     }
-    Ok(if rank == 0 {
+    Ok(())
+}
+
+fn configure(reader: &IMFSourceReader, settings: Settings) -> Result<(Color, FrameRate)> {
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    // Webcams list several hundred native types (the BRIO 4K: 339, its NV12
+    // 1080p30 at index 325); search all of them, bounded.
+    let formats =
+        (0..4096).map_while(|index| unsafe { reader.GetNativeMediaType(stream, index) }.ok());
+    let selected = choose_format(formats, settings).ok_or(Error::Input)?;
+    configure_selected_format(reader, stream, settings, selected)
+}
+
+fn configure_selected_format(
+    reader: &IMFSourceReader,
+    stream: u32,
+    settings: Settings,
+    selected: NativeFormat,
+) -> Result<(Color, FrameRate)> {
+    let NativeFormat {
+        media,
+        rate,
+        preference: (_, rank),
+    } = selected;
+    native("Kamera-Streamwahl", unsafe {
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+    })?;
+    native("Kamera-Videostream", unsafe {
+        reader.SetStreamSelection(stream, true)
+    })?;
+    if rank == 0 {
+        native("Kamera-Formatwahl", unsafe {
+            reader.SetCurrentMediaType(stream, None, &media)
+        })?;
+    } else {
+        // Fix the selected native mode first and ask for NV12 of the same
+        // size and rate, including the fractional rate when selected.
+        let ex = native(
+            "Kamera-Leser (erweitert)",
+            reader.cast::<IMFSourceReaderEx>(),
+        )?;
+        native("Kamera-Quellformat", unsafe {
+            ex.SetNativeMediaType(stream, &media)
+        })?;
+        let output = nv12_output(settings, rate)?;
+        native("Kamera-Formatwandlung", unsafe {
+            reader.SetCurrentMediaType(stream, None, &output)
+        })?;
+    }
+    let actual = native("Tatsächliches Kameraformat", unsafe {
+        reader.GetCurrentMediaType(stream)
+    })?;
+    validate_output(&actual, settings, rate)?;
+    let color = if rank == 0 {
         Color::from_media_type(&actual)
     } else {
-        converted_color(&actual, &format, rank)
-    })
+        converted_color(&actual, &media, rank)
+    };
+    Ok((color, rate))
 }
 pub(super) fn run(id: &str, control: Control) -> Result<()> {
     let _runtime = Runtime::new()?;
@@ -424,7 +538,7 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
     let reader = native("Kameraleser", unsafe {
         MFCreateSourceReaderFromMediaSource(&source.0, &reader_attributes)
     })?;
-    let color = configure(&reader, &control)?;
+    let (color, rate) = configure(&reader, control.settings)?;
     control.prepared();
     let result = (|| {
         // Stream from preparation on. Media Foundation starts the device only
@@ -466,6 +580,7 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
                         }
                     };
                     next.set_color(color);
+                    next.set_nominal_frame_duration(rate.nominal_frame_us());
                     timeline = Some(next);
                 }
             }
@@ -536,6 +651,228 @@ pub(super) fn run(id: &str, control: Control) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn camera_settings() -> Settings {
+        Settings {
+            width: 320,
+            height: 180,
+            rate_num: 30,
+            rate_den: 1,
+            bitrate: 2_000_000,
+        }
+    }
+
+    fn media_type(
+        settings: Settings,
+        subtype: ::windows::core::GUID,
+        rate: FrameRate,
+        interlace: Option<MFVideoInterlaceMode>,
+    ) -> IMFMediaType {
+        let media = unsafe { MFCreateMediaType() }.unwrap();
+        unsafe {
+            media
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .unwrap();
+            media.SetGUID(&MF_MT_SUBTYPE, &subtype).unwrap();
+            media
+                .SetUINT64(&MF_MT_FRAME_SIZE, frame_size(settings))
+                .unwrap();
+            media.SetUINT64(&MF_MT_FRAME_RATE, rate.packed()).unwrap();
+            if let Some(interlace) = interlace {
+                media
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, interlace.0 as u32)
+                    .unwrap();
+            }
+        }
+        media
+    }
+
+    #[test]
+    fn camera_frame_rate_admits_ntsc_mjpeg_at_the_requested_size() {
+        let _runtime = Runtime::new().unwrap();
+        let wanted = camera_settings();
+        let mjpeg = media_type(wanted, MFVideoFormat_MJPG, FrameRate::FPS_2997, None);
+        let selected = choose_format([mjpeg.clone()], wanted).unwrap();
+        assert_eq!(selected.media, mjpeg);
+        assert!(selected.rate.same_ratio(FrameRate::FPS_2997));
+        assert_eq!(selected.rate.nominal_frame_us(), 33_366);
+        let exact_requested = Settings {
+            rate_num: 30_000,
+            rate_den: 1001,
+            ..wanted
+        };
+        assert!(choose_format([mjpeg], exact_requested).is_some());
+
+        let wrong_size = media_type(
+            Settings {
+                width: wanted.width + 2,
+                ..wanted
+            },
+            MFVideoFormat_MJPG,
+            FrameRate::FPS_2997,
+            None,
+        );
+        let interlaced = media_type(
+            wanted,
+            MFVideoFormat_MJPG,
+            FrameRate::FPS_2997,
+            Some(MFVideoInterlace_FieldInterleavedUpperFirst),
+        );
+        let mixed = media_type(
+            wanted,
+            MFVideoFormat_MJPG,
+            FrameRate::FPS_2997,
+            Some(MFVideoInterlace_MixedInterlaceOrProgressive),
+        );
+        let slower = media_type(
+            wanted,
+            MFVideoFormat_MJPG,
+            FrameRate::new(25, 1).unwrap(),
+            None,
+        );
+        let wrong_subtype = media_type(
+            wanted,
+            MFVideoFormat_RGB32,
+            FrameRate::FPS_2997,
+            Some(MFVideoInterlace_Progressive),
+        );
+        let invalid_rate = media_type(wanted, MFVideoFormat_MJPG, FrameRate::FPS_2997, None);
+        unsafe { invalid_rate.SetUINT64(&MF_MT_FRAME_RATE, 30 << 32) }.unwrap();
+        assert!(
+            choose_format(
+                [
+                    wrong_size,
+                    interlaced,
+                    mixed,
+                    slower,
+                    wrong_subtype,
+                    invalid_rate
+                ],
+                wanted,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn camera_frame_rate_prefers_exact_cadence_then_native_nv12() {
+        let _runtime = Runtime::new().unwrap();
+        let wanted = camera_settings();
+        let progressive = Some(MFVideoInterlace_Progressive);
+        let ntsc_mjpeg = media_type(wanted, MFVideoFormat_MJPG, FrameRate::FPS_2997, None);
+        let ntsc_nv12 = media_type(wanted, MFVideoFormat_NV12, FrameRate::FPS_2997, progressive);
+        let exact_mjpeg = media_type(wanted, MFVideoFormat_MJPG, FrameRate::FPS_30, None);
+        let exact_nv12 = media_type(
+            wanted,
+            MFVideoFormat_NV12,
+            FrameRate::new(60, 2).unwrap(),
+            progressive,
+        );
+        let chosen = |formats| choose_format(formats, wanted).unwrap().media;
+        assert_eq!(chosen([ntsc_mjpeg.clone(), ntsc_nv12.clone()]), ntsc_nv12);
+        assert_eq!(chosen([ntsc_nv12, exact_mjpeg.clone()]), exact_mjpeg);
+        assert_eq!(chosen([exact_mjpeg, exact_nv12.clone()]), exact_nv12);
+    }
+
+    #[test]
+    fn camera_frame_rate_validates_the_decoded_nv12_at_the_selected_rate() {
+        let _runtime = Runtime::new().unwrap();
+        let wanted = camera_settings();
+        let rate = FrameRate::FPS_2997;
+        let output = nv12_output(wanted, rate).unwrap();
+        assert_eq!(
+            unsafe { output.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap(),
+            rate.packed()
+        );
+        assert_eq!(validate_output(&output, wanted, rate), Ok(()));
+        unsafe { output.SetUINT64(&MF_MT_FRAME_RATE, (60_000 << 32) | 2002) }.unwrap();
+        assert_eq!(validate_output(&output, wanted, rate), Ok(()));
+        unsafe { output.SetUINT64(&MF_MT_FRAME_RATE, FrameRate::FPS_30.packed()) }.unwrap();
+        assert_eq!(validate_output(&output, wanted, rate), Err(Error::Input));
+        unsafe {
+            output.SetUINT64(&MF_MT_FRAME_RATE, rate.packed()).unwrap();
+            output
+                .SetUINT64(
+                    &MF_MT_FRAME_SIZE,
+                    frame_size(Settings {
+                        height: wanted.height + 2,
+                        ..wanted
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(validate_output(&output, wanted, rate), Err(Error::Input));
+    }
+
+    #[test]
+    #[ignore = "Needs LOCALTAKE_MF_MJPEG_2997_AVI pointing to a generated 320x180 MJPEG AVI"]
+    fn camera_frame_rate_decodes_synthetic_mjpeg_through_the_real_source_reader() {
+        use std::os::windows::ffi::OsStrExt;
+        let _runtime = Runtime::new().unwrap();
+        let path = std::env::var_os("LOCALTAKE_MF_MJPEG_2997_AVI").unwrap();
+        let path = path.encode_wide().chain([0]).collect::<Vec<_>>();
+        let attrs = attributes(1).unwrap();
+        unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1) }.unwrap();
+        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(path.as_ptr()), &attrs) }.unwrap();
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let advertised = unsafe { reader.GetNativeMediaType(stream, 0) }.unwrap();
+        assert_eq!(
+            unsafe { advertised.GetGUID(&MF_MT_SUBTYPE) }.unwrap(),
+            MFVideoFormat_MJPG
+        );
+        let wanted = camera_settings();
+        let source_rate = FrameRate::read(&advertised).unwrap();
+        assert!(source_rate.same_ratio(FrameRate::FPS_2997));
+        // The AVI reader labels the generated clip as mixed interlacing.
+        // Camera selection has its own progressive media-type tests.
+        let selected = NativeFormat {
+            media: advertised,
+            rate: source_rate,
+            preference: (RateMatch::Ntsc, subtype_rank(MFVideoFormat_MJPG).unwrap()),
+        };
+        let (_, rate) = configure_selected_format(&reader, stream, wanted, selected).unwrap();
+        assert!(rate.same_ratio(FrameRate::FPS_2997));
+        let mut timestamps = Vec::new();
+        for _ in 0..8 {
+            let (mut flags, mut timestamp, mut sample) = (0, 0, None);
+            unsafe {
+                reader.ReadSample(
+                    stream,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+            }
+            .unwrap();
+            if let Some(sample) = sample {
+                let bytes = unsafe {
+                    sample
+                        .ConvertToContiguousBuffer()
+                        .unwrap()
+                        .GetCurrentLength()
+                }
+                .unwrap();
+                assert!(bytes as usize >= wanted.frame_bytes().unwrap());
+                timestamps.push(timestamp);
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+        }
+        assert!(timestamps.len() >= 4, "{timestamps:?}");
+        assert!(
+            timestamps
+                .windows(2)
+                .all(|pair| (333_665..=333_669).contains(&(pair[1] - pair[0]))),
+            "{timestamps:?}"
+        );
+        eprintln!(
+            "Decoded NV12 at 30000/1001 with sample times {timestamps:?} in units of 100 ns."
+        );
+    }
+
     #[test]
     fn preview_color_requires_explicit_supported_matrix_range_primaries_and_transfer() {
         let _runtime = Runtime::new().unwrap();
