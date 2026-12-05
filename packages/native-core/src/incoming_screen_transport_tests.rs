@@ -7,6 +7,11 @@ use crate::{
     rtc::{Event, Link, MediaSlot},
 };
 use ::rtc::{
+    rtcp::{
+        payload_feedbacks::picture_loss_indication::PictureLossIndication,
+        receiver_report::ReceiverReport,
+        reception_report::ReceptionReport,
+    },
     rtp::{header::Header, packet::Packet},
     rtp_transceiver::rtp_sender::{RTCRtpCodecParameters, RtpCodecKind},
 };
@@ -17,7 +22,10 @@ use std::{
 };
 use uuid::Uuid;
 use webrtc::{
-    media_stream::{track_local::TrackLocal, track_remote::TrackRemoteEvent},
+    media_stream::{
+        track_local::TrackLocal,
+        track_remote::{TrackRemote, TrackRemoteEvent},
+    },
     peer_connection::{MediaEngine, RTCConfigurationBuilder, RTCPeerConnectionState},
     rtp_transceiver::RTCRtpTransceiverDirection as Dir,
 };
@@ -506,6 +514,142 @@ async fn native_pli_recovers_the_lost_video_slot_while_audio_and_other_video_con
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(_)) => panic!("PLI loopback deadline for slot {lost}, offerer={offerer}"),
+            Err(error) => std::panic::resume_unwind(error),
+        }
+    }
+}
+
+async fn picture_end(track: &dyn TrackRemote, timestamp: u32) -> u32 {
+    loop {
+        if let TrackRemoteEvent::OnRtpPacket(packet) = track.poll().await.unwrap()
+            && packet.header.marker
+            && packet.header.timestamp == timestamp
+        {
+            return packet.header.ssrc;
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_native_pli_cannot_request_a_keyframe_for_the_replacement_on_the_same_ssrc() {
+    for (index, offerer) in [(1, true), (2, false), (1, false), (2, true)] {
+        let feed = if index == 1 {
+            Camera::default().feed()
+        } else {
+            Screen::default().feed()
+        };
+        feed.set_enabled(true);
+        let outgoing = crate::mesh::outputs(true, false, "pli-switch-sender");
+        let incoming = crate::mesh::outputs(true, false, "pli-switch-receiver");
+        let mut send = [Dir::Inactive; 3];
+        let mut recv = [Dir::Inactive; 3];
+        send[index] = Dir::Sendonly;
+        recv[index] = Dir::Recvonly;
+        let mut sender = Link::open_with_directions(
+            RTCConfigurationBuilder::new().build(),
+            media(&outgoing).await,
+            outgoing.clone(),
+            offerer,
+            "127.0.0.1:0".parse().unwrap(),
+            send,
+        )
+        .await
+        .unwrap();
+        let mut receiver = Link::open_with_directions(
+            RTCConfigurationBuilder::new().build(),
+            media(&incoming).await,
+            incoming,
+            !offerer,
+            "127.0.0.1:0".parse().unwrap(),
+            recv,
+        )
+        .await
+        .unwrap();
+        let mut worker = None;
+        let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
+            Duration::from_secs(8),
+            async {
+                if offerer {
+                    connect(&mut sender, &mut receiver).await;
+                } else {
+                    connect(&mut receiver, &mut sender).await;
+                }
+                let timing = Track::new(outgoing[index].ssrcs().await[0], 90_000);
+                worker = Some(tokio::spawn(crate::live_rtp::send(
+                    feed.clone(), sender.slots().unwrap()[index].clone(), outgoing[index].clone(), timing,
+                )));
+                let mut a = feed.source(&config()).unwrap();
+                let mut tick = 0;
+                let mut cadence = tokio::time::interval(Duration::from_millis(30));
+                let track = loop {
+                    tokio::select! {
+                        _ = cadence.tick() => {
+                            tick += 1;
+                            a.frame(tick * 30_000, true, &picture(0x33));
+                        }
+                        event = receiver.next() => match event.unwrap() {
+                            Event::Candidate(candidate) => sender.candidate(candidate).await.unwrap(),
+                            Event::Track(track) => break track,
+                            _ => {}
+                        }
+                    }
+                };
+                assert_eq!(receiver.remote_slot(&track).await.unwrap(),
+                    if index == 1 { MediaSlot::Camera } else { MediaSlot::Screen });
+                let old_timestamp = timing.timestamp(tick * 2700);
+                let ssrc = picture_end(track.as_ref(), old_timestamp).await;
+                let mut delayed = crate::rtcp_timing::picture_loss(ssrc, old_timestamp);
+
+                let revision = feed.capture_revision().unwrap();
+                let mut b = feed.source(&config()).unwrap();
+                tick += 1;
+                b.frame(tick * 30_000, true, &picture(0x44));
+                let timestamp = timing.timestamp(tick * 2700);
+                assert_eq!(picture_end(track.as_ref(), timestamp).await, ssrc);
+
+                // The bitrate update confirms that the sender already handled
+                // the preceding PLI in this same RTCP compound.
+                delayed.push(Box::new(ReceiverReport {
+                    ssrc: 0,
+                    reports: vec![ReceptionReport {
+                        ssrc, fraction_lost: 255, ..Default::default()
+                    }],
+                    ..Default::default()
+                }));
+                track.write_rtcp(delayed).await.unwrap();
+                while feed.link_target_bps().is_none_or(|target| target >= 3_000_000) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(!b.take_keyframe_request(revision), "previous publication triggered a request");
+
+                let loss_detected = Instant::now();
+                track.write_rtcp(crate::rtcp_timing::picture_loss(ssrc, timestamp)).await.unwrap();
+                while !b.take_keyframe_request(revision) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let recovery_request = loss_detected.elapsed();
+
+                let mut c = feed.source(&config()).unwrap();
+                tick += 1;
+                c.frame(tick * 30_000, true, &picture(0x55));
+                assert_eq!(picture_end(track.as_ref(), timing.timestamp(tick * 2700)).await, ssrc);
+                track.write_rtcp(vec![Box::new(PictureLossIndication {sender_ssrc: 0, media_ssrc: ssrc})]).await.unwrap();
+                while !c.take_keyframe_request(revision) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                println!("delayed pli slot={index} offerer={offerer} current_request={recovery_request:?} plain_pli_request=true");
+            },
+        )).catch_unwind().await;
+        feed.set_enabled(false);
+        sender.close().await.unwrap();
+        receiver.close().await.unwrap();
+        if let Some(worker) = worker {
+            worker.abort();
+            let _ = worker.await;
+        }
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!("publication switch deadline for slot {index}, offerer={offerer}"),
             Err(error) => std::panic::resume_unwind(error),
         }
     }

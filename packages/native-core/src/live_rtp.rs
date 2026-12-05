@@ -122,6 +122,19 @@ impl Iterator for Payloads<'_> {
     }
 }
 
+struct SentPublication {
+    generation: u64,
+    first_ticks: u64,
+    last_ticks: u64,
+}
+impl SentPublication {
+    fn contains(&self, timing: crate::outgoing_timing::Track, timestamp: u32) -> bool {
+        // RTP timestamps wrap while the underlying room clock stays monotonic.
+        let age = u64::from(timing.timestamp(self.last_ticks).wrapping_sub(timestamp));
+        age <= self.last_ticks - self.first_ticks
+    }
+}
+
 pub(crate) async fn send(
     video: Video,
     slot: Arc<dyn RtpTransceiver>,
@@ -153,8 +166,8 @@ pub(crate) async fn send(
     let random = uuid::Uuid::new_v4();
     let mut sequence = u16::from_be_bytes(random.as_bytes()[..2].try_into().unwrap());
     let mut subscription = video.subscribe();
-    let mut last_us = None;
-    let mut sent_generation = None;
+    let mut last_ticks = None;
+    let mut sent: Option<SentPublication> = None;
     let accepts_pli = codec.rtp_codec.rtcp_feedback.iter().any(|feedback| {
         feedback.typ == "nack" && feedback.parameter == "pli"
     });
@@ -173,38 +186,42 @@ pub(crate) async fn send(
     loop {
         let frame = tokio::select! {
             feedback = output.poll() => {
-                // This link can only request recovery for the publication it has sent.
+                // Qualified feedback must refer to the current publication. A
+                // plain PLI can still ask for recovery of the negotiated stream.
                 let packets = match feedback {
                     Some(TrackLocalEvent::OnRtcpPacket(packets)) => packets,
                     Some(_) => continue,
                     None => return Err(()),
                 };
-                for packet in &packets {
+                for (index, packet) in packets.iter().enumerate() {
                     if let Some(report) = packet.as_any().downcast_ref::<ReceiverReport>() {
                         for block in report.reports.iter().filter(|b| b.ssrc == ssrc) {
                             let target = loss.update(std::time::Instant::now(), block.fraction_lost);
                             video.report_target(link.1, target as u64);
                         }
                     } else if accepts_pli
-                        && let Some(generation) = sent_generation
-                        && packet.as_any().downcast_ref::<PictureLossIndication>()
-                            .is_some_and(|pli| pli.media_ssrc == ssrc)
+                        && let Some(sent) = &sent
+                        && let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>()
+                        && pli.media_ssrc == ssrc
+                        && crate::rtcp_timing::picture_loss_timestamp(pli, packets.get(index + 1).map(Box::as_ref))
+                            .is_none_or(|timestamp| sent.contains(timing, timestamp))
                     {
-                        video.request_keyframe(generation);
+                        video.request_keyframe(sent.generation);
                     }
                 }
                 continue;
             }
             frame = subscription.next() => frame.ok_or(())?,
         };
-        if last_us.is_some_and(|last| frame.at_us <= last) {
+        let ticks = ((u128::from(frame.at_us) * 90_000) / 1_000_000) as u64;
+        if last_ticks.is_some_and(|last| ticks <= last) {
             // A fresh take has the same room clock, but a malformed adapter may
             // regress. Never feed a backward RTP timestamp into the decoder.
             subscription.reset();
             continue;
         }
-        last_us = Some(frame.at_us);
-        let timestamp = timing.timestamp(((u128::from(frame.at_us) * 90_000) / 1_000_000) as u64);
+        last_ticks = Some(ticks);
+        let timestamp = timing.timestamp(ticks);
         let send = async {
             for (payload, marker) in Payloads::new(&frame) {
                 if !video.current(frame.generation) {
@@ -224,7 +241,14 @@ pub(crate) async fn send(
                 };
                 sequence = sequence.wrapping_add(1);
                 output.write_rtp(packet).await.map_err(|_| ())?;
-                sent_generation = Some(frame.generation);
+                match &mut sent {
+                    Some(sent) if sent.generation == frame.generation => sent.last_ticks = ticks,
+                    _ => sent = Some(SentPublication {
+                        generation: frame.generation,
+                        first_ticks: ticks,
+                        last_ticks: ticks,
+                    }),
+                }
             }
             Ok::<_, ()>(())
         };
@@ -242,6 +266,22 @@ pub(crate) async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_timestamps_stay_within_the_publication_after_rtp_wrap() {
+        let timing = crate::outgoing_timing::Track::new(1, 90_000);
+        let rollover = u64::from(u32::MAX.wrapping_sub(timing.timestamp(0))) + 1;
+        let sent = SentPublication {
+            generation: 2,
+            first_ticks: rollover + 10,
+            last_ticks: rollover + 40,
+        };
+        assert!(!sent.contains(timing, timing.timestamp(rollover - 10)));
+        assert!(!sent.contains(timing, timing.timestamp(rollover + 9)));
+        assert!(sent.contains(timing, timing.timestamp(sent.first_ticks)));
+        assert!(sent.contains(timing, timing.timestamp(sent.last_ticks)));
+        assert!(!sent.contains(timing, timing.timestamp(sent.last_ticks + 1)));
+    }
     #[test]
     fn link_rate_recovers_on_moderate_loss_and_backs_off_on_heavy_loss() {
         let t0 = std::time::Instant::now();

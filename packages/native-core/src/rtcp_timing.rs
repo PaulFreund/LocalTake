@@ -3,7 +3,9 @@
 use ::rtc::{
     interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket},
     rtcp::{
+        Packet as RtcpPacket,
         payload_feedbacks::picture_loss_indication::PictureLossIndication,
+        raw_packet::RawPacket,
         receiver_report::ReceiverReport,
         sender_report::SenderReport,
         source_description::{SdesType, SourceDescription, SourceDescriptionChunk},
@@ -13,14 +15,53 @@ use ::rtc::{
 };
 use std::{collections::VecDeque, time::Instant};
 
+// RFC 4585 PLI names the stream but carries no RTP position. Send a companion
+// RTCP APP packet so LocalTake peers can identify the picture, with a standard
+// PLI first so peers that ignore the APP packet can still recover.
+const LOSS_TIMESTAMP_HEADER: [u8; 4] = [0x80, 204, 0, 4];
+const LOSS_TIMESTAMP_NAME: &[u8; 4] = b"LTPL";
+
+pub(crate) fn picture_loss(ssrc: u32, timestamp: u32) -> Vec<Box<dyn RtcpPacket>> {
+    let pli = PictureLossIndication {
+        sender_ssrc: 0,
+        media_ssrc: ssrc,
+    };
+    let mut context = [0u8; 20];
+    context[..4].copy_from_slice(&LOSS_TIMESTAMP_HEADER);
+    context[4..8].copy_from_slice(&pli.sender_ssrc.to_be_bytes());
+    context[8..12].copy_from_slice(LOSS_TIMESTAMP_NAME);
+    context[12..16].copy_from_slice(&ssrc.to_be_bytes());
+    context[16..20].copy_from_slice(&timestamp.to_be_bytes());
+    vec![
+        Box::new(pli),
+        Box::new(RawPacket(bytes::Bytes::copy_from_slice(&context))),
+    ]
+}
+
+pub(crate) fn picture_loss_timestamp(
+    pli: &PictureLossIndication,
+    companion: Option<&dyn RtcpPacket>,
+) -> Option<u32> {
+    let raw = &companion?.as_any().downcast_ref::<RawPacket>()?.0;
+    if raw.len() != 20
+        || raw[..4] != LOSS_TIMESTAMP_HEADER
+        || raw[4..8] != pli.sender_ssrc.to_be_bytes()
+        || &raw[8..12] != LOSS_TIMESTAMP_NAME
+        || raw[12..16] != pli.media_ssrc.to_be_bytes()
+    {
+        return None;
+    }
+    Some(u32::from_be_bytes(raw[16..20].try_into().unwrap()))
+}
+
 #[derive(Default)]
 pub(crate) struct Tap {
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
-fn media_feedback(packets: &[Box<dyn ::rtc::rtcp::Packet>]) -> Vec<Box<dyn ::rtc::rtcp::Packet>> {
-    let mut selected: Vec<Box<dyn ::rtc::rtcp::Packet>> = Vec::with_capacity(8);
-    for packet in packets.iter().take(64) {
+fn media_feedback(packets: &[Box<dyn RtcpPacket>]) -> Vec<Box<dyn RtcpPacket>> {
+    let mut selected: Vec<Box<dyn RtcpPacket>> = Vec::with_capacity(8);
+    for (index, packet) in packets.iter().take(64).enumerate() {
         if selected.len() == 8 {
             break;
         }
@@ -42,13 +83,29 @@ fn media_feedback(packets: &[Box<dyn ::rtc::rtcp::Packet>]) -> Vec<Box<dyn ::rtc
                 }));
             }
         } else if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
-            if !selected.iter().any(|packet| {
+            let companion = packets.get(index + 1).map(Box::as_ref);
+            let timestamp = picture_loss_timestamp(pli, companion);
+            if selected.len() == 7 && timestamp.is_some() {
+                // Forward both packets or neither, so the timestamp survives
+                // even when a compound exceeds the application budget.
+                continue;
+            }
+            if !selected.iter().enumerate().any(|(index, packet)| {
                 packet
                     .as_any()
                     .downcast_ref::<PictureLossIndication>()
-                    .is_some_and(|previous| previous.media_ssrc == pli.media_ssrc)
+                    .is_some_and(|previous| {
+                        previous.media_ssrc == pli.media_ssrc
+                            && picture_loss_timestamp(
+                                previous,
+                                selected.get(index + 1).map(Box::as_ref),
+                            ) == timestamp
+                    })
             }) {
                 selected.push(Box::new(pli.clone()));
+                if let (Some(companion), Some(_)) = (companion, timestamp) {
+                    selected.push(companion.cloned());
+                }
             }
         } else if let Some(description) = packet.as_any().downcast_ref::<SourceDescription>() {
             let chunks: Vec<_> = description
@@ -227,6 +284,27 @@ mod tests {
             .flat_map(|packet| packet.destination_ssrc())
             .collect();
         assert_eq!(destinations, [100, 200]);
+    }
+
+    #[test]
+    fn picture_loss_context_stays_with_its_pli_within_the_packet_budget() {
+        let mut packets = picture_loss(100, 2000);
+        packets.extend(picture_loss(100, 2000));
+        packets.extend(picture_loss(100, 3000));
+        let selected = media_feedback(&packets);
+        assert_eq!(selected.len(), 4);
+        for (pair, timestamp) in selected.chunks_exact(2).zip([2000, 3000]) {
+            let pli = pair[0].as_any().downcast_ref::<PictureLossIndication>().unwrap();
+            assert_eq!(pli.media_ssrc, 100);
+            assert_eq!(picture_loss_timestamp(pli, Some(pair[1].as_ref())), Some(timestamp));
+            let mismatched = PictureLossIndication { media_ssrc: 200, ..pli.clone() };
+            assert_eq!(picture_loss_timestamp(&mismatched, Some(pair[1].as_ref())), None);
+        }
+        let mut crowded: Vec<Box<dyn RtcpPacket>> = (0..7)
+            .map(|ssrc| Box::new(SenderReport { ssrc, ..Default::default() }) as Box<dyn RtcpPacket>)
+            .collect();
+        crowded.extend(picture_loss(100, 2000));
+        assert_eq!(media_feedback(&crowded).len(), 7);
     }
 }
 impl Interceptor for Tap {

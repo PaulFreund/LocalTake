@@ -1,5 +1,4 @@
 use crate::{h264_receive::Assembler, incoming_video::Video};
-use ::rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -167,10 +166,10 @@ pub(crate) async fn receive_role(
                     // aborts and awaits this reader even if the driver stalls.
                     let _ = tokio::time::timeout(
                         Duration::from_millis(250),
-                        track.write_rtcp(vec![Box::new(PictureLossIndication {
-                            sender_ssrc: 0,
-                            media_ssrc: packet.header.ssrc,
-                        })]),
+                        track.write_rtcp(crate::rtcp_timing::picture_loss(
+                            packet.header.ssrc,
+                            packet.header.timestamp,
+                        )),
                     )
                     .await;
                 }
