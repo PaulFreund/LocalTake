@@ -38,6 +38,7 @@ fn portrait_choice_is_inert_and_freezes_matching_original_quality() {
         app.invoke_authorize_camera(0);
         assert!(app.get_source_error().is_empty());
         assert_eq!(builds.load(Ordering::Acquire), 0);
+        let (current, _) = ui.select(0).unwrap();
         let (specs, room) = source_choices::freeze(choices.clone()).unwrap();
         assert_eq!(builds.load(Ordering::Acquire), 2);
         let Spec::IosCamera {
@@ -64,7 +65,7 @@ fn portrait_choice_is_inert_and_freezes_matching_original_quality() {
         // The explicitly chosen camera is live in the room (Paul, 25.11.).
         assert!(choices.lock().unwrap().live_requested());
         assert!(source_choices::freeze(choices.clone()).is_none());
-        let (current, _) = ui.select(0).unwrap();
+        assert!(ui.select(0).is_err());
         // Deliberately stale UI flags: the real room authority alone must
         // prevent a mode change and leave current factory copies admitted.
         assert!(!app.get_connected() && !app.get_source_choice_locked());

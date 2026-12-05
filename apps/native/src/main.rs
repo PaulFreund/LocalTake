@@ -554,8 +554,12 @@ fn launch_with(
         audio_sources,
     );
     #[cfg(target_os = "ios")]
-    let camera_permission_ui =
-        ios_camera::bind_original_sources(&app, lifecycle.clone(), selection.clone());
+    let camera_permission_ui = ios_camera::bind_original_sources(
+        &app,
+        devices.clone(),
+        lifecycle.clone(),
+        selection.clone(),
+    );
     playback_ui::bind(&app, playback.clone());
     playback_ui::render(&app, &playback);
     let video = video_display::Controls::default();

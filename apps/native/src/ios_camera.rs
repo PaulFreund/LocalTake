@@ -2,6 +2,7 @@
 //! Binding never requests permission, discovers devices or starts a source.
 use crate::{
     StudioWindow,
+    device_ui::DeviceUi,
     devices::{Inventory, Kind, MAX_PER_KIND, MAX_TEXT},
     ios_audio::{NotStarted, requests},
     video_source::ios::{Camera, orientation::Orientation},
@@ -88,6 +89,7 @@ pub(crate) struct Ui<P: Backend> {
     catalog: RefCell<Option<Catalog>>,
     busy: Cell<bool>,
     selection: RefCell<Option<crate::source_choices::Selection>>,
+    devices: RefCell<Option<Rc<DeviceUi>>>,
     orientation: Cell<Orientation>,
     automatic: Cell<bool>,
 }
@@ -100,11 +102,13 @@ type OriginalRoutes = (
 #[cfg(target_os = "ios")]
 pub(crate) fn bind_original_sources(
     app: &StudioWindow,
+    devices: Rc<DeviceUi>,
     lifecycle: Lifecycle,
     selection: crate::source_choices::Selection,
 ) -> Rc<Ui<platform::Native>> {
     bind_original_sources_with(
         app,
+        devices,
         lifecycle,
         platform::Native,
         selection,
@@ -116,12 +120,14 @@ pub(crate) fn bind_original_sources(
 }
 pub(crate) fn bind_original_sources_with<P: Backend>(
     app: &StudioWindow,
+    devices: Rc<DeviceUi>,
     lifecycle: Lifecycle,
     backend: P,
     selection: crate::source_choices::Selection,
     routes: OriginalRoutes,
 ) -> Rc<Ui<P>> {
     let ui = bind_with(app, lifecycle, backend);
+    *ui.devices.borrow_mut() = Some(devices);
     ui.attach_sources_with(app, selection, Some(routes));
     ui
 }
@@ -170,6 +176,7 @@ fn bind_inner<P: Backend>(
         catalog: RefCell::default(),
         busy: Cell::new(false),
         selection: RefCell::default(),
+        devices: RefCell::default(),
         orientation: Cell::new(Orientation::Sensor),
         automatic: Cell::new(false),
     });
@@ -226,20 +233,12 @@ impl<P: Backend> Ui<P> {
         let Some(app) = self.window.upgrade() else {
             return;
         };
-        if !self.mode_editable(&app) || automatic == self.automatic.get() {
+        if !self.idle(&app) || automatic == self.automatic.get() {
             return;
         }
         self.invalidate();
         self.automatic.set(automatic);
         app.set_ios_camera_automatic(automatic);
-    }
-    fn mode_editable(&self, app: &StudioWindow) -> bool {
-        self.idle(app)
-            && !self
-                .selection
-                .borrow()
-                .as_ref()
-                .is_some_and(|selection| selection.lock().map_or(true, |choices| choices.locked()))
     }
     fn set_portrait(&self, portrait: bool) {
         let Some(app) = self.window.upgrade() else {
@@ -247,7 +246,7 @@ impl<P: Backend> Ui<P> {
         };
         let orientation = Orientation::from_portrait(portrait);
         if self.automatic.get()
-            || !self.mode_editable(&app)
+            || !self.idle(&app)
             || orientation == self.orientation.get()
         {
             return;
@@ -288,13 +287,21 @@ impl<P: Backend> Ui<P> {
                 ui.choose(Some(source), index, routes.as_ref());
             }
         });
+        let weak = Rc::downgrade(self);
+        app.on_remove_ios_room_camera(move |source| {
+            if let Some(ui) = weak.upgrade() {
+                ui.remove_in_room(source);
+            }
+        });
         self.render_sources(app);
         // No snapshot/permission/discovery during binding, including when an
         // existing audio/receive selection is already present.
     }
     fn render_sources(&self, app: &StudioWindow) {
-        let selection = self.selection.borrow().clone();
-        if let Some(selection) = selection {
+        let devices = self.devices.borrow().clone();
+        if let Some(devices) = devices {
+            devices.selected(app);
+        } else if let Some(selection) = self.selection.borrow().clone() {
             crate::device_ui::render_selection(app, &selection);
         }
     }
@@ -302,7 +309,7 @@ impl<P: Backend> Ui<P> {
         let Some(app) = self.window.upgrade() else {
             return;
         };
-        if !self.idle(&app) {
+        if !(self.idle(&app) || self.room_editable(&app)) {
             return;
         }
         let Some(selection) = self.selection.borrow().clone() else {
@@ -339,6 +346,22 @@ impl<P: Backend> Ui<P> {
         app.set_source_error(result.err().unwrap_or_default().into());
         self.refresh();
     }
+    fn remove_in_room(&self, source: i32) {
+        let Some(app) = self.window.upgrade() else {
+            return;
+        };
+        if !self.room_editable(&app) {
+            return;
+        }
+        let (Some(selection), Ok(source)) =
+            (self.selection.borrow().clone(), usize::try_from(source))
+        else {
+            return;
+        };
+        let result = selection.lock().unwrap().remove_ios_room_camera(source);
+        self.render_sources(&app);
+        app.set_source_error(result.err().unwrap_or_default().into());
+    }
     fn epoch(&self, generation: u64) -> bool {
         !self.requests.status().closed
             && generation != u64::MAX
@@ -346,11 +369,28 @@ impl<P: Backend> Ui<P> {
             && self.lifecycle.interruption_count() == generation
     }
     fn idle(&self, app: &StudioWindow) -> bool {
+        self.available(app)
+            && !app.get_connected()
+            && !app.get_source_choice_locked()
+            && !self
+                .selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|selection| selection.lock().map_or(true, |choices| choices.locked()))
+    }
+    fn room_editable(&self, app: &StudioWindow) -> bool {
+        app.get_ios_camera_originals()
+            && app.get_source_choice_locked()
+            && matches!(app.get_recording_phase(), 0 | 2)
+            && self.available(app)
+            && self.selection.borrow().as_ref().is_some_and(|selection| {
+                selection.lock().is_ok_and(|choices| choices.ios_camera_in_room())
+            })
+    }
+    fn available(&self, app: &StudioWindow) -> bool {
         !self.busy.get()
             && self.epoch(self.lifecycle.interruption_count())
-            && !app.get_connected()
             && !app.get_busy()
-            && !app.get_source_choice_locked()
             && !app.get_screen_handover_pending()
             && !app.get_devices_busy()
             && !app.get_export_running()
@@ -363,15 +403,8 @@ impl<P: Backend> Ui<P> {
         self.catalog.borrow_mut().take();
         if let Some(app) = self.window.upgrade() {
             if self.selection.borrow().is_some() {
-                app.set_camera_labels(ModelRc::new(VecModel::from(
-                    Vec::<slint::SharedString>::new(),
-                )));
-                app.set_camera_add_labels(ModelRc::new(VecModel::from(
-                    Vec::<slint::SharedString>::new(),
-                )));
-                app.set_camera_add_index(ModelRc::new(VecModel::from(Vec::<i32>::new())));
+                self.present_catalog(&app, Vec::new());
                 app.set_camera_selection_supported(false);
-                self.render_sources(&app);
             }
             app.set_ios_camera_rows(ModelRc::new(VecModel::from(
                 Vec::<slint::SharedString>::new(),
@@ -472,10 +505,13 @@ impl<P: Backend> Ui<P> {
         let Some(app) = self.window.upgrade() else {
             return;
         };
-        if !self.idle(&app) {
+        let in_room = self.room_editable(&app);
+        if !(self.idle(&app) || in_room) {
             return;
         }
-        self.invalidate();
+        if !in_room {
+            self.invalidate();
+        }
         self.refresh();
         let generation = self.lifecycle.interruption_count();
         if !self.epoch(generation) || !self.backend.snapshot().granted() {
@@ -519,37 +555,50 @@ impl<P: Backend> Ui<P> {
             .collect::<Vec<_>>();
         app.set_ios_camera_rows(ModelRc::new(VecModel::from(rows)));
         app.set_ios_camera_status(list.summary().into());
-        *self.catalog.borrow_mut() = Some(Catalog {
-            generation,
-            admitted: Arc::new(AtomicBool::new(true)),
-            entries: list.devices.into_iter().map(|d| (d.id, d.label)).collect(),
-        });
+        let entries = list.devices.into_iter().map(|d| (d.id, d.label)).collect();
+        {
+            let mut catalog = self.catalog.borrow_mut();
+            if let Some(current) = catalog.as_mut() {
+                // Updating metadata in the same room and lifecycle epoch
+                // keeps the grant of a camera that is already recording.
+                current.entries = entries;
+            } else {
+                *catalog = Some(Catalog {
+                    generation,
+                    admitted: Arc::new(AtomicBool::new(true)),
+                    entries,
+                });
+            }
+        }
         if self.selection.borrow().is_some() {
-            let labels = self
-                .catalog
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .entries
-                .iter()
-                .map(|(_, label)| slint::SharedString::from(label.clone()))
-                .collect::<Vec<_>>();
-            // iOS keeps its own catalog: its "add" menu offers the whole list.
+            let entries = self.catalog.borrow().as_ref().unwrap().entries.clone();
+            self.present_catalog(&app, entries);
+            self.refresh();
+        }
+    }
+    fn present_catalog(&self, app: &StudioWindow, entries: Vec<(String, String)>) {
+        let devices = self.devices.borrow().clone();
+        if let Some(devices) = devices {
+            devices.present_ios_cameras(app, entries);
+        } else {
+            let labels: Vec<_> = entries
+                .into_iter()
+                .map(|(_, label)| slint::SharedString::from(label))
+                .collect();
             app.set_camera_add_index(ModelRc::new(VecModel::from(
                 (0..labels.len() as i32).collect::<Vec<_>>(),
             )));
             app.set_camera_add_labels(ModelRc::new(VecModel::from(labels.clone())));
             app.set_camera_labels(ModelRc::new(VecModel::from(labels)));
-            self.refresh();
+            self.render_sources(app);
         }
     }
-    /// Called only by an explicit future source-selection action. It is inert:
-    /// no SDK input, session, permission request, default device or room starts.
+    /// Validate an explicit camera choice without opening a capture source.
     pub(crate) fn select(&self, index: i32) -> Result<(Camera, String), String> {
         let Some(app) = self.window.upgrade() else {
             return Err("Kameraauswahl geschlossen.".into());
         };
-        if !self.idle(&app) {
+        if !(self.idle(&app) || self.room_editable(&app)) {
             return Err("Kameraauswahl ist gerade nicht verfügbar.".into());
         }
         self.refresh();
@@ -575,15 +624,9 @@ impl<P: Backend> Ui<P> {
                 label.clone(),
             )
         };
-        // The SDK angle is sampled only for this explicit camera action. It
-        // becomes an immutable room contract, shared by live and original.
+        // The SDK angle belongs to this camera choice, shared by live and original.
         let orientation =
             if self.automatic.get() {
-                if self.selection.borrow().as_ref().is_some_and(|selection| {
-                    selection.lock().map_or(true, |choices| choices.locked())
-                }) {
-                    return Err("Die Kameraausrichtung bleibt für den geöffneten Raum fest.".into());
-                }
                 let result = self.backend.orientation(&id);
                 if !self.backend.snapshot().granted()
                     || !self.epoch(generation)

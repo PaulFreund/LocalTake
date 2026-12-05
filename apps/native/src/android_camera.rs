@@ -131,7 +131,7 @@ impl Room {
         self.admission.revoke();
     }
     pub(crate) fn scoped_spec(self: &Arc<Self>) -> Spec {
-        self.spec_with_endpoint(Some(DeviceEndpoint::android_camera(&self.id, self.clone())))
+        self.spec_with_endpoint(Some(DeviceEndpoint::exclusive_camera(&self.id, self.clone())))
     }
     #[cfg(test)]
     pub(crate) fn spec(&self) -> Spec {

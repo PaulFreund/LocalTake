@@ -1,6 +1,7 @@
 //! An explicit iOS choice is consumed by exactly one freeze. Factory copies keep
 //! that immutable room token; they never consult a later opening's selection.
 use super::*;
+use crate::media_recorder::DeviceEndpoint;
 use crate::video_source::{self, LiveFactory, ios::Camera};
 use std::sync::Weak;
 
@@ -8,16 +9,36 @@ pub(crate) type Builder = Arc<dyn Fn(&Camera, Arc<AtomicBool>) -> LiveFactory + 
 pub(crate) type OriginalBuilder =
     Arc<dyn Fn(&Camera, Arc<AtomicBool>) -> video_source::Factory + Send + Sync>;
 pub(super) struct Opening {
-    camera: Camera,
+    camera: Arc<Camera>,
     used: bool,
-    room: Weak<AtomicBool>,
+    room: Weak<Room>,
     builder: Builder,
     original: Option<OriginalBuilder>,
 }
-pub(super) struct Room(Arc<AtomicBool>);
+pub(super) struct Room {
+    camera: Arc<Camera>,
+    admitted: Arc<AtomicBool>,
+    openings: AtomicBool,
+}
+impl Room {
+    fn check_opening(&self) -> video_source::Result<()> {
+        if self.openings.load(Ordering::Acquire)
+            && self.admitted.load(Ordering::Acquire)
+            && self.camera.current()
+        {
+            Ok(())
+        } else {
+            Err(video_source::Error::Unavailable)
+        }
+    }
+    fn revoke(&self) {
+        self.openings.store(false, Ordering::Release);
+        self.admitted.store(false, Ordering::Release);
+    }
+}
 impl Drop for Room {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.revoke();
     }
 }
 fn unavailable() -> LiveFactory {
@@ -45,26 +66,56 @@ impl Opening {
                 || self
                     .room
                     .upgrade()
-                    .is_some_and(|room| room.load(Ordering::Acquire)))
+                    .is_some_and(|room| room.check_opening().is_ok()))
     }
-    fn bind(&mut self) -> (Spec, Room) {
+    fn bind(&mut self, rooms: &mut Vec<Weak<Room>>) -> Spec {
         self.used = true;
-        let room = Arc::new(AtomicBool::new(true));
+        let room = Arc::new(Room {
+            camera: self.camera.clone(),
+            admitted: Arc::new(AtomicBool::new(true)),
+            openings: AtomicBool::new(true),
+        });
         self.room = Arc::downgrade(&room);
-        let live = (self.builder)(&self.camera, room.clone());
-        let bound = match &self.original {
-            Some(original) => Spec::IosCamera {
-                source: original(&self.camera, room.clone()),
-                live_source: Some(live),
-                settings: self.camera.orientation().quality_settings(),
-                orientation: self.camera.orientation(),
-                label: String::new(),
-                #[cfg(test)]
-                codec: None,
-            },
+        rooms.retain(|bound| bound.strong_count() != 0);
+        rooms.push(self.room.clone());
+        let live = (self.builder)(&self.camera, room.admitted.clone());
+        let live_room = room.clone();
+        let live: LiveFactory = Arc::new(move |origin| {
+            live_room.check_opening()?;
+            let source = live(origin)?;
+            live_room.check_opening()?;
+            Ok(source)
+        });
+        match &self.original {
+            Some(original) => {
+                let source = original(&self.camera, room.admitted.clone());
+                Spec::IosCamera {
+                    device_id: Some(DeviceEndpoint::exclusive_camera(self.camera.id(), room.clone())),
+                    source: Arc::new(move |plan, settings, input| {
+                        room.check_opening()?;
+                        let source = source(plan, settings, input)?;
+                        room.check_opening()?;
+                        Ok(source)
+                    }),
+                    live_source: Some(live),
+                    settings: self.camera.orientation().quality_settings(),
+                    orientation: self.camera.orientation(),
+                    label: String::new(),
+                    #[cfg(test)]
+                    codec: None,
+                }
+            }
             None => spec(live),
-        };
-        (bound, Room(room))
+        }
+    }
+}
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(room) = self.room.upgrade() {
+            // A running original still owns the room until the recorder's
+            // cutoff, stop, drain and join. Stale factories cannot reopen it.
+            room.openings.store(false, Ordering::Release);
+        }
     }
 }
 impl Choices {
@@ -154,7 +205,11 @@ impl Choices {
         builder: Builder,
         original: Option<OriginalBuilder>,
     ) -> Result<(), String> {
-        self.editable()?;
+        if original.is_some() {
+            self.scoped_device_editable()?;
+        } else {
+            self.editable()?;
+        }
         if !camera.current() {
             return Err("iOS-Kamera erneut ausdrücklich auswählen.".into());
         }
@@ -171,9 +226,10 @@ impl Choices {
         } else if self.len() >= MAX_TRACKS {
             return Err(format!("Höchstens {MAX_TRACKS} Aufnahmequellen freigeben."));
         }
-        let choice = Choice {
-            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
-            device_slot: None,
+        let in_room = self.ios_camera_in_room();
+        let slot = original.is_some().then(|| self.device_slot(Kind::Camera, replace));
+        let mut choice = Choice {
+            device_slot: slot,
             #[cfg(any(target_os = "android", test))]
             android_camera: None,
             #[cfg(any(target_os = "macos", test))]
@@ -186,13 +242,16 @@ impl Choices {
             spec: spec(unavailable()),
             ios_input: None,
             ios_camera: Some(Opening {
-                camera,
+                camera: Arc::new(camera),
                 used: false,
                 room: Weak::new(),
                 builder,
                 original,
             }),
         };
+        if in_room {
+            Self::bind_ios_camera(&mut choice, &mut self.active_ios_cameras);
+        }
         let first = replace.is_none();
         if let Some(index) = replace {
             self.entries[index] = choice;
@@ -201,8 +260,26 @@ impl Choices {
         }
         // The explicit choice itself is the live consent (see chosen_for_room).
         self.chosen_for_room(Kind::Camera, first);
-        self.original_video_mute.store(false, Ordering::Release);
+        if !in_room {
+            self.original_video_mute.store(false, Ordering::Release);
+        }
+        self.publish_sources();
         Ok(())
+    }
+    pub(crate) fn ios_camera_in_room(&self) -> bool {
+        self.locked && self.active_sources.is_some()
+    }
+    pub(super) fn is_ios_original_camera(&self, index: usize) -> bool {
+        self.entries
+            .get(index)
+            .and_then(|entry| entry.ios_camera.as_ref())
+            .is_some_and(|opening| opening.original.is_some())
+    }
+    pub(crate) fn remove_ios_room_camera(&mut self, index: usize) -> Result<(), String> {
+        if !self.ios_camera_in_room() || !self.is_ios_original_camera(index) {
+            return Err("Nur die aktuelle iOS-Kamera im Raum kann hier entfernt werden.".into());
+        }
+        self.remove_entry(index, true)
     }
     pub(super) fn ios_cameras_ready(&self) -> bool {
         self.entries
@@ -210,15 +287,20 @@ impl Choices {
             .filter_map(|entry| entry.ios_camera.as_ref())
             .all(Opening::ready)
     }
-    pub(super) fn bind_ios_cameras(&mut self) -> Vec<Room> {
-        self.entries
-            .iter_mut()
-            .filter_map(|entry| {
-                let (spec, room) = entry.ios_camera.as_mut()?.bind();
-                entry.spec = spec;
-                Some(room)
-            })
-            .collect()
+    pub(super) fn bind_ios_cameras(&mut self) {
+        for choice in &mut self.entries {
+            Self::bind_ios_camera(choice, &mut self.active_ios_cameras);
+        }
+    }
+    fn bind_ios_camera(choice: &mut Choice, rooms: &mut Vec<Weak<Room>>) {
+        if let Some(opening) = &mut choice.ios_camera {
+            choice.spec = opening.bind(rooms);
+        }
+    }
+    pub(super) fn revoke_ios_cameras(&mut self) {
+        for room in self.active_ios_cameras.drain(..).filter_map(|room| room.upgrade()) {
+            room.revoke();
+        }
     }
 }
 

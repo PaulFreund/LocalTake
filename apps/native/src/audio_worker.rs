@@ -535,7 +535,7 @@ impl Worker {
     ) -> Result<(Self, Input, watch::Receiver<Status>)> {
         Self::spawn_inner(archive, plan, settings, binding, false)
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     pub(crate) fn spawn_pending_track(
         archive: Arc<Archive>,
         plan: PreparedTake,

@@ -19,6 +19,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "ios_camera_tests/devices.rs"]
+mod devices;
+
 async fn until(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !ready() {
@@ -59,6 +63,7 @@ impl Fixture {
         let codec = video_worker::codec::Synthetic::default();
         let mut specs = vec![
             Spec::IosCamera {
+                device_id: None,
                 source: probe.ios_factory(&camera, room.clone()),
                 live_source: None,
                 settings: source::settings,

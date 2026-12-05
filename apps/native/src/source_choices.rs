@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::watch;
-#[cfg(any(target_os = "macos", target_os = "android", test))]
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
 use std::sync::Weak;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios_camera;
@@ -36,7 +36,7 @@ mod macos_screen;
 
 pub(crate) type Selection = Arc<Mutex<Choices>>;
 struct Choice {
-    #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     device_slot: Option<usize>,
     #[cfg(any(target_os = "android", test))]
     android_camera: Option<super::android_camera::Camera>,
@@ -56,9 +56,9 @@ struct Choice {
 #[derive(Default)]
 pub(crate) struct Choices {
     entries: Vec<Choice>,
-    #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     next_camera_slot: usize,
-    #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     next_microphone_slot: usize,
     #[cfg(any(target_os = "macos", test))]
     active_mac_inputs: Vec<Weak<super::audio_source::macos_input::Room>>,
@@ -66,6 +66,8 @@ pub(crate) struct Choices {
     active_macos_cameras: Vec<Weak<super::macos_camera::Room>>,
     #[cfg(any(target_os = "android", test))]
     active_android_cameras: Vec<Weak<super::android_camera::Room>>,
+    #[cfg(any(target_os = "ios", test))]
+    active_ios_cameras: Vec<Weak<ios_camera::Room>>,
     #[cfg(any(target_os = "android", test))]
     android_screen: Option<android_screen::Choice>,
     #[cfg(any(target_os = "macos", test))]
@@ -94,8 +96,6 @@ pub(crate) struct Choices {
     ios_screen: ios_screen::Choice,
 }
 pub(crate) struct Consent {
-    #[cfg(any(target_os = "ios", test))]
-    ios_cameras: Vec<ios_camera::Room>,
     #[cfg(any(target_os = "ios", test))]
     ios_inputs: Vec<super::ios_audio::scope::Room>,
     #[cfg(any(target_os = "ios", test))]
@@ -144,8 +144,6 @@ impl Drop for Consent {
         // Revoke factories before unlocking/reusing this room's selection.
         // This is Rust-only cancellation, with no native calls under the lock.
         #[cfg(any(target_os = "ios", test))]
-        self.ios_cameras.clear();
-        #[cfg(any(target_os = "ios", test))]
         let output_unconfirmed = {
             let pending = self.ios_output_end.as_ref().is_some_and(|g| !g.ended());
             self.ios_inputs.clear();
@@ -155,6 +153,8 @@ impl Drop for Consent {
         #[cfg(not(any(target_os = "ios", test)))]
         let output_unconfirmed = false;
         let mut choices = self.selection.lock().unwrap();
+        #[cfg(any(target_os = "ios", test))]
+        choices.revoke_ios_cameras();
         #[cfg(any(target_os = "android", test))]
         {
             choices.revoke_android_cameras();
@@ -184,7 +184,7 @@ impl Drop for Consent {
         }
         choices.active_audio = None;
         choices.active_sources = None;
-        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         {
             if !choices.has_camera() {
                 choices.original_video_mute.store(false, Ordering::Release);
@@ -205,7 +205,7 @@ impl Drop for Consent {
     }
 }
 pub(crate) fn freeze(selection: Selection) -> Option<(Vec<Spec>, Consent)> {
-    let (specs, sources, ios_audio, ios_cameras) = {
+    let (specs, sources, ios_audio) = {
         let mut choices = selection.lock().unwrap();
         if choices.locked {
             return None;
@@ -242,9 +242,7 @@ pub(crate) fn freeze(selection: Selection) -> Option<(Vec<Spec>, Consent)> {
         #[cfg(any(target_os = "macos", test))]
         choices.bind_macos_cameras();
         #[cfg(any(target_os = "ios", test))]
-        let ios_cameras = choices.bind_ios_cameras();
-        #[cfg(not(any(target_os = "ios", test)))]
-        let ios_cameras = ();
+        choices.bind_ios_cameras();
         #[cfg(any(target_os = "ios", test))]
         let ios_audio = {
             let inputs = choices.bind_ios_inputs();
@@ -257,15 +255,13 @@ pub(crate) fn freeze(selection: Selection) -> Option<(Vec<Spec>, Consent)> {
         let specs = choices.specs();
         let (sender, sources) = watch::channel(Arc::new(specs.clone()));
         choices.active_sources = Some(sender);
-        (specs, sources, ios_audio, ios_cameras)
+        (specs, sources, ios_audio)
     };
     #[cfg(not(any(target_os = "ios", test)))]
-    let _ = (ios_audio, ios_cameras);
+    let _ = ios_audio;
     Some((
         specs,
         Consent {
-            #[cfg(any(target_os = "ios", test))]
-            ios_cameras,
             #[cfg(any(target_os = "ios", test))]
             ios_inputs: ios_audio.0,
             #[cfg(any(target_os = "ios", test))]
@@ -314,7 +310,7 @@ impl Choices {
             && self.locked
             && self.active_sources.is_some()
     }
-    #[cfg(any(target_os = "macos", target_os = "android", test))]
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
     fn scoped_device_editable(&self) -> Result<(), String> {
         if self.active_sources.is_some() {
             Ok(())
@@ -322,7 +318,7 @@ impl Choices {
             self.editable()
         }
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     fn device_slot(&mut self, kind: Kind, index: Option<usize>) -> usize {
         if let Some(slot) = index.and_then(|i| self.entries.get(i)?.device_slot) {
             return slot;
@@ -389,7 +385,7 @@ impl Choices {
             _ => unreachable!(),
         };
         Ok(Choice {
-            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
             device_slot: None,
             #[cfg(any(target_os = "android", test))]
             android_camera: None,
@@ -561,6 +557,11 @@ impl Choices {
                 .is_some_and(|entry| entry.device_slot.is_some());
         #[cfg(not(any(windows, target_os = "macos", target_os = "android", test)))]
         let room_device = false;
+        #[cfg(any(target_os = "ios", test))]
+        let room_device = room_device && !self.is_ios_original_camera(index);
+        self.remove_entry(index, room_device)
+    }
+    fn remove_entry(&mut self, index: usize, room_device: bool) -> Result<(), String> {
         if !room_device {
             self.editable()?;
         }
@@ -888,7 +889,7 @@ impl Choices {
                     .as_ref()
                     .is_some_and(|opening| !opening.current())
                 {
-                    return format!("{row} · Für den nächsten Raum erneut auswählen");
+                    return format!("{row} · Kameraliste prüfen und erneut auswählen");
                 }
                 row
             })
@@ -996,7 +997,7 @@ impl Choices {
                     _ => ("Mikrofon", &mut audio),
                 };
                 *next += 1;
-                #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+                #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
                 if let Some(slot) = e.device_slot {
                     return format!("{kind} {slot}");
                 }
@@ -1061,6 +1062,7 @@ impl Choices {
                 match s.spec.clone() {
                     #[cfg(any(target_os = "ios", test))]
                     Spec::IosCamera {
+                        device_id,
                         source,
                         live_source,
                         settings,
@@ -1069,6 +1071,7 @@ impl Choices {
                         codec,
                         ..
                     } => Spec::IosCamera {
+                        device_id,
                         source,
                         live_source: live_source.filter(|_| live_camera == Some(s.id.as_str())),
                         settings,

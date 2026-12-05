@@ -703,7 +703,7 @@ impl Worker {
             localtake_native_core::originals::Kind::Video,
         )
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     pub(crate) fn spawn_pending_track(
         archive: Arc<Archive>,
         prepared: PreparedTake,
@@ -727,7 +727,7 @@ impl Worker {
     ) -> Result<(Self, Input, watch::Receiver<Status>)> {
         Self::spawn_macos_camera_with(archive, prepared, spec, binding, false, codec::Factory::current()?)
     }
-    #[cfg(any(target_os = "macos", all(windows, test)))]
+    #[cfg(any(target_os = "macos", all(test, any(windows, target_os = "android", target_os = "ios"))))]
     pub(crate) fn spawn_pending_macos_camera_track(
         archive: Arc<Archive>,
         prepared: PreparedTake,

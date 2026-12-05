@@ -108,6 +108,20 @@ fn automatic_choice_samples_only_explicit_listed_camera_and_freezes_all_four_ang
             assert!(app.get_ios_camera_automatic());
             assert_eq!(*orientation, mode);
             assert!(source_choices::freeze(choices.clone()).is_none());
+            app.set_connected(true);
+            app.set_source_choice_locked(true);
+            app.set_recording_phase(2);
+            app.invoke_replace_camera(0, 0);
+            assert!(app.get_source_error().is_empty(), "{}", app.get_source_error());
+            assert_eq!(&*angles.ids.borrow(), &["private-camera-b", "private-camera-a"]);
+            let sources = room.source_updates();
+            let current = sources.borrow();
+            let Spec::IosCamera { orientation: next, .. } = &current[0] else {
+                panic!("iOS replacement original")
+            };
+            assert_eq!(*next, Orientation::Sensor);
+            assert_eq!(*orientation, mode);
+            drop(current);
             drop(room);
             ui.shutdown();
             devices.join();

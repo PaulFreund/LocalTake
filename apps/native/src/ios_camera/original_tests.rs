@@ -40,6 +40,7 @@ impl Harness {
         let original = probe.clone();
         let ui = bind_original_sources_with(
             &app,
+            devices.clone(),
             life.clone(),
             fake.clone(),
             selection.clone(),
@@ -360,5 +361,55 @@ fn original_camera_replace_and_remove_preserve_existing_microphone_consent() {
         assert!(choices.has_microphone() && choices.audio_requested());
         assert_eq!(h.fake.asks.get(), 0);
         assert_eq!(h.probe.prepared.load(Ordering::Acquire), 0);
+    });
+}
+
+#[test]
+fn original_camera_room_actions_keep_the_catalog_grant_and_only_edit_the_camera() {
+    headless(|_| {
+        let h = Harness::new();
+        h.choose();
+        h.selection
+            .lock()
+            .unwrap()
+            .add(crate::devices::Kind::Input, "synthetic-fixed-mic".into(), "Mic".into())
+            .unwrap();
+        let (_, consent) = source_choices::freeze(h.selection.clone()).unwrap();
+        let mut sources = consent.source_updates();
+        sources.borrow_and_update();
+        h.app.set_connected(true);
+        h.app.set_source_choice_locked(true);
+        h.app.set_recording_phase(1);
+        let reads = h.fake.reads.get();
+        h.app.invoke_query_ios_cameras();
+        h.app.invoke_replace_camera(0, 1);
+        h.app.invoke_remove_ios_room_camera(0);
+        assert_eq!(h.fake.reads.get(), reads);
+        assert!(!sources.has_changed().unwrap());
+
+        h.app.set_recording_phase(2);
+        let queries = h.fake.queries.get();
+        *h.fake.list.borrow_mut() = list(&[UID, "private-camera-b"]);
+        h.app.invoke_query_ios_cameras();
+        assert_eq!(h.fake.queries.get(), queries + 1);
+        assert!(h.selection.lock().unwrap().has_camera());
+        assert!(!sources.has_changed().unwrap());
+        h.app.invoke_remove_ios_room_camera(1);
+        assert!(!h.app.get_source_error().is_empty());
+        assert!(!sources.has_changed().unwrap());
+
+        h.app.invoke_replace_camera(0, 1);
+        assert!(h.app.get_source_error().is_empty(), "{}", h.app.get_source_error());
+        assert_eq!(h.app.get_camera_source(), 0);
+        assert_eq!(h.app.get_camera_choice(), 1);
+        assert!(sources.has_changed().unwrap());
+        sources.borrow_and_update();
+        h.app.invoke_remove_ios_room_camera(0);
+        assert_eq!(sources.borrow_and_update().len(), 1);
+        assert!(h.selection.lock().unwrap().has_microphone());
+        h.app.invoke_authorize_camera(0);
+        assert!(h.app.get_source_error().is_empty(), "{}", h.app.get_source_error());
+        assert_eq!(sources.borrow_and_update().len(), 2);
+        drop(consent);
     });
 }

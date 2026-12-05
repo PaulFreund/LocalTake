@@ -18,6 +18,7 @@ pub(crate) struct Probe {
     callback: Mutex<Option<Callback>>,
     source_state: Mutex<Option<tokio::sync::watch::Receiver<video_source::State>>>,
     occupied: Arc<AtomicBool>,
+    device_id: Option<&'static str>,
     pub(crate) prepared: AtomicUsize,
     pub(crate) starts: AtomicUsize,
     pub(crate) stops: AtomicUsize,
@@ -26,6 +27,16 @@ pub(crate) struct Probe {
     stop_gate: (Mutex<bool>, Condvar),
 }
 impl Probe {
+    pub(crate) fn for_device(id: &'static str, occupied: Arc<AtomicBool>) -> Self {
+        Self {
+            device_id: Some(id),
+            occupied,
+            ..Self::default()
+        }
+    }
+    fn device_id(&self) -> &str {
+        self.device_id.unwrap_or("private-synthetic-camera-identifier")
+    }
     fn observed(self: &Arc<Self>, factory: video_source::Factory) -> video_source::Factory {
         let probe = self.clone();
         Arc::new(move |plan, settings, input| {
@@ -201,7 +212,7 @@ impl Probe {
 struct Fake(Arc<Probe>);
 impl Registration for Fake {
     fn prepare(&mut self, id: &str, _: Layout, callback: Callback) -> Result<()> {
-        assert_eq!(id, "private-synthetic-camera-identifier");
+        assert_eq!(id, self.0.device_id());
         assert!(callback.original());
         *self.0.callback.lock().unwrap() = Some(callback);
         self.0.prepared.fetch_add(1, Ordering::AcqRel);
@@ -241,7 +252,7 @@ impl Drop for Fake {
 struct FakeLive(Fake);
 impl Registration for FakeLive {
     fn prepare(&mut self, id: &str, _: Layout, callback: Callback) -> Result<()> {
-        assert_eq!(id, "private-synthetic-camera-identifier");
+        assert_eq!(id, self.0.0.device_id());
         assert!(!callback.original());
         *self.0.0.callback.lock().unwrap() = Some(callback);
         self.0.0.prepared.fetch_add(1, Ordering::AcqRel);

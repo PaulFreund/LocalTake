@@ -458,6 +458,8 @@ export component StudioWindow inherits Window {
     // Supported cameras and microphones can change during an active take.
     in property <bool> room-devices-supported;
     private property <bool> room-edit-devices: root.room-devices-supported && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
+    private property <bool> room-edit-ios-camera: root.ios-camera-originals && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
+    private property <bool> room-edit-camera: root.room-edit-devices || root.room-edit-ios-camera;
     in property <bool> can-prepare;
     in property <bool> can-stop;
     in property <string> recording-status;
@@ -652,6 +654,7 @@ export component StudioWindow inherits Window {
     callback replace-camera(int,int);
     callback replace-microphone(int,int);
     callback remove-source(int);
+    callback remove-ios-room-camera(int);
     callback revoke-sources();
     in property <bool> original-audio-muted;
     in property <bool> original-video-muted;
@@ -909,10 +912,17 @@ export component StudioWindow inherits Window {
         }
         return root.in-room;
     }
+    function remove-camera(source: int) {
+        if root.room-edit-ios-camera && root.source-choice-locked {
+            root.remove-ios-room-camera(source);
+        } else {
+            root.remove-source(source);
+        }
+    }
     function pick-camera(index: int) {
         if index < 0 {
             if root.camera-source >= 0 {
-                root.remove-source(root.camera-source);
+                root.remove-camera(root.camera-source);
             }
         } else if root.camera-source >= 0 {
             root.replace-camera(root.camera-source, index);
@@ -1705,17 +1715,19 @@ export component StudioWindow inherits Window {
                                                         text: label;
                                                         show-check: true;
                                                         checked: i == root.camera-choice;
-                                                        enabled: root.recording-phase == 0 && root.camera-selection-supported;
+                                                        enabled: root.room-edit-camera && root.camera-selection-supported && !root.devices-busy;
                                                         clicked => { root.replace-camera(root.camera-source, i); }
                                                     }
-                                                    if root.camera-labels.length == 0: Hint { text: "Gerätewechsel ist hier im Raum nicht möglich."; }
-                                                    if root.recording-phase != 0: Hint { text: "Nach der Aufnahme änderbar."; }
-                                                    if root.recording-phase == 0 && root.camera-labels.length > 0: Hint { text: "Gilt ab der nächsten Aufnahme."; }
+                                                    if root.camera-labels.length == 0 && root.ios-camera-originals: Hint { text: "Kameraliste in den Videoeinstellungen prüfen."; }
                                                 }
                                                 if root.camera-source < 0: VerticalLayout {
                                                     spacing: 4px;
-                                                    Hint { text: "Für diesen Raum keine Kamera gewählt. Geräte werden vor dem Beitreten gewählt."; }
-                                                    MenuRow { has-icon: true; icon: @image-url("icons/log-out.svg"); text: "Raum verlassen und Geräte wählen"; clicked => { root.left-room = true; root.disconnect-room(); } }
+                                                    for label[i] in root.camera-add-labels: MenuRow {
+                                                        text: label;
+                                                        enabled: root.room-edit-camera && root.camera-selection-supported && !root.devices-busy;
+                                                        clicked => { if i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
+                                                    }
+                                                    if root.camera-add-labels.length == 0: Hint { text: "Für diesen Raum ist keine Kamera ausgewählt."; }
                                                 }
                                                 if root.source-error != "": Hint { text: root.source-error; color: Tone.danger; }
                                                 Rectangle { height: 1px; background: Theme.border; }
@@ -2041,7 +2053,7 @@ export component StudioWindow inherits Window {
                                     padding: 12px;
                                     spacing: 12px;
                                     alignment: start;
-                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone lassen sich während der Aufnahme hinzufügen, wechseln und entfernen. Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
+                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone lassen sich während der Aufnahme hinzufügen, wechseln und entfernen. Aufnahmeordner nach dem Verlassen änderbar." : root.ios-camera-originals ? "Die Kamera lässt sich während der Aufnahme hinzufügen, wechseln und entfernen. Mikrofon und Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
                                     if root.setup-section == 0: Card { title: "Aufnahmequalität"; has-icon: true; icon: @image-url("icons/circle.svg");
                             HorizontalLayout {
                                 spacing: 8px;
@@ -2075,7 +2087,7 @@ export component StudioWindow inherits Window {
                                 if root.ios-camera-candidate: VerticalLayout {
                                     spacing: 8px;
                                     Button { text: "Kamerastatus erneut prüfen"; min-height: 44px; enabled: !root.action-busy && !root.folder-picker-open; clicked => { root.refresh-camera-permission(); } }
-                                    Button { text: "Verfügbare iOS-Kameras prüfen"; min-height: 44px; enabled: root.camera-permission-granted && !root.camera-permission-pending && !root.microphone-permission-pending && !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.connected && !root.folder-picker-open; clicked => { root.query-ios-cameras(); } }
+                                    Button { text: "Verfügbare iOS-Kameras prüfen"; min-height: 44px; enabled: root.camera-permission-granted && !root.camera-permission-pending && !root.microphone-permission-pending && ((!root.source-choice-locked && !root.connected) || root.room-edit-ios-camera) && !root.devices-busy && !root.action-busy && !root.folder-picker-open; clicked => { root.query-ios-cameras(); } }
                                     if root.ios-camera-sources: CheckBox {
                                         text: "Ausrichtung bei Kamerawahl automatisch übernehmen";
                                         checked: root.ios-camera-automatic;
@@ -2088,7 +2100,7 @@ export component StudioWindow inherits Window {
                                         enabled: !root.source-choice-locked && !root.devices-busy && !root.action-busy && !root.connected && !root.folder-picker-open && !root.camera-permission-pending && !root.microphone-permission-pending;
                                         toggled => { root.set-ios-camera-portrait(self.checked); }
                                     }
-                                    Details { label: "Hinweise: iOS-Kamera"; text: root.ios-camera-originals ? "Kamera vor jedem neuen Raum ausdrücklich wählen. Automatik übernimmt dabei die Lage der ausgewählten Kamera; danach bleibt die Ausrichtung für den Raum fest. Für eine neue Lage den Raum trennen und die Kamera erneut bestätigen. Manuelles Hochformat dreht 90° nach rechts. Originale: 720p/1080p/2160p. Bildlage in der Vorschau prüfen. Ungespiegelt; Vorschau und Liveversand separat freigeben." : root.ios-camera-sources ? "Liest einmalig Kamerametadaten. Danach Kamera und Livefreigabe vor jedem neuen Raum ausdrücklich wählen. Videoaufnahme ist hier noch nicht verfügbar." : "Liest einmalig Kamerametadaten. Freigabe und Liste starten keine Kamera. Die Quellenwahl für einen Raum ist hier noch nicht verfügbar."; }
+                                    Details { label: "Hinweise: iOS-Kamera"; text: root.ios-camera-originals ? "Kamera für jeden Raum ausdrücklich wählen. Die Automatik übernimmt bei der Auswahl die Lage der Kamera. Die Ausrichtung einer laufenden Originalspur bleibt fest. Manuelles Hochformat dreht 90° nach rechts. Originale in 720p, 1080p oder 2160p mit 30 Bildern/s. Bildlage in der Vorschau prüfen. Vorschau und Liveversand separat freigeben." : root.ios-camera-sources ? "Liest einmalig Kamerametadaten. Danach Kamera und Livefreigabe vor jedem neuen Raum ausdrücklich wählen. Videoaufnahme ist hier noch nicht verfügbar." : "Liest einmalig Kamerametadaten. Freigabe und Liste starten keine Kamera. Die Quellenwahl für einen Raum ist hier noch nicht verfügbar."; }
                                     DeviceParagraph { text: root.ios-camera-status; }
                                     for row in root.ios-camera-rows: DeviceParagraph { text: row; }
                                 }
@@ -2117,7 +2129,7 @@ export component StudioWindow inherits Window {
                                     current: index < root.source-choices.length ? root.source-choices[index] : -1;
                                     chosen: true;
                                     placeholder: row;
-                                    enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-edit-devices) && !root.devices-busy;
+                                    enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-edit-camera) && !root.devices-busy;
                                     picked(i) => { if i >= 0 { root.replace-camera(index, i); } }
                                 }
                                 if index < root.source-is-microphone.length && root.source-is-microphone[index] && root.microphone-labels.length > 0: DeviceSelect {
@@ -2152,18 +2164,24 @@ export component StudioWindow inherits Window {
                                     alignment: center;
                                     IconButton {
                                         icon: @image-url("icons/x.svg"); label: "Entfernen";
-                                        enabled: !root.devices-busy && (!root.source-choice-locked || (root.room-edit-devices && (root.source-is-camera[index] || (index < root.source-is-microphone.length && root.source-is-microphone[index]))));
-                                        clicked => { root.remove-source(index); }
+                                        enabled: !root.devices-busy && (!root.source-choice-locked || (root.room-edit-camera && root.source-is-camera[index]) || (root.room-edit-devices && index < root.source-is-microphone.length && root.source-is-microphone[index]));
+                                        clicked => {
+                                            if root.source-is-camera[index] {
+                                                root.remove-camera(index);
+                                            } else {
+                                                root.remove-source(index);
+                                            }
+                                        }
                                     }
                                 }
                             }
                             if root.camera-count > 1 || root.microphone-count > 1: Hint { text: "„Live“ geht an die anderen im Raum; „Nur Aufnahme“ wird nur aufgezeichnet. Pro Art ist eine Quelle live."; }
-                            if root.camera-add-labels.length > 0: DeviceSelect {
+                            if root.camera-add-labels.length > 0 && (!root.ios-camera-sources || root.camera-count == 0): DeviceSelect {
                                 icon: @image-url("icons/plus.svg");
                                 label: "Kamera";
                                 options: root.camera-add-labels;
                                 placeholder: "Kamera hinzufügen …";
-                                enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-edit-devices) && !root.devices-busy;
+                                enabled: root.camera-selection-supported && (!root.source-choice-locked || root.room-edit-camera) && !root.devices-busy;
                                 picked(i) => { if i >= 0 && i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
                             }
                             if root.microphone-add-labels.length > 0: DeviceSelect {
@@ -2175,8 +2193,8 @@ export component StudioWindow inherits Window {
                                 picked(i) => { if i >= 0 && i < root.microphone-add-index.length { root.authorize-microphone(root.microphone-add-index[i]); } }
                             }
                             if !root.in-room && root.microphone-source >= 0 && (root.lobby-meter || root.lobby-microphone-note != ""): LevelMeter { level: root.lobby-level; meter: root.lobby-meter; silent: root.lobby-silent; note: root.lobby-microphone-note; }
-                            if root.source-count > 0 && root.ios-camera-sources: DeviceParagraph { text: root.ios-camera-originals ? (root.ios-camera-automatic ? root.source-count + " Quellen gewählt. Kameraausrichtung bei der Wahl übernommen und für den Raum fest. Originale in Hostqualität bei 30 Bildern/s." : root.ios-camera-portrait ? root.source-count + " Quellen gewählt. Kameraoriginale im Hochformat: 720×1280, 1080×1920 oder 2160×3840 bei 30 Bildern/s nach Hostwahl." : root.source-count + " Quellen gewählt. Kameraoriginale in Hostqualität mit 30 Bildern/s im Querformat.") + " Ungespiegelt; Liveversand separat freigeben. Geräteformate werden beim Vorbereiten geprüft." : root.source-count + " Quellen gewählt. iOS-Kamera: Livebild mit 30 Bildern/s; Originalvideo noch nicht verfügbar. Geräteformate werden beim Vorbereiten geprüft."; }
-                            if root.source-count > 0 && root.ios-camera-sources: Details { label: "Hinweise: Quellenwechsel"; text: "Kamera vor jeder neuen Raumöffnung ausdrücklich neu wählen oder erneut bestätigen. Zum Wechseln den Raum trennen. Berechtigungs- oder Scene-Wechsel nimmt die bisherige Kamerafreigabe zurück; kein automatisches Ersatzgerät."; }
+                            if root.source-count > 0 && root.ios-camera-sources: DeviceParagraph { text: root.ios-camera-originals ? (root.ios-camera-automatic ? root.source-count + " Quellen gewählt. Kameraausrichtung bei der Wahl übernommen und je Spur fest. Originale in Hostqualität bei 30 Bildern/s." : root.ios-camera-portrait ? root.source-count + " Quellen gewählt. Kameraoriginale im Hochformat mit 30 Bildern/s in Hostqualität." : root.source-count + " Quellen gewählt. Kameraoriginale in Hostqualität mit 30 Bildern/s im Querformat.") + " Ungespiegelt. Liveversand separat freigeben. Geräteformate werden beim Vorbereiten geprüft." : root.source-count + " Quellen gewählt. iOS-Kamera: Livebild mit 30 Bildern/s; Originalvideo noch nicht verfügbar. Geräteformate werden beim Vorbereiten geprüft."; }
+                            if root.source-count > 0 && root.ios-camera-sources: Details { label: "Hinweise zur Kamera"; text: root.ios-camera-originals ? "Beim Wechsel schließt die bisherige Kamera vollständig, bevor die neue öffnet. Dabei wird das Kamerabild unterbrochen. Bei entzogenem Zugriff oder nach einem Wechsel in den Hintergrund die Kameraliste erneut prüfen und die Kamera auswählen." : "Kamera für jeden Raum ausdrücklich wählen. Zum Wechseln den Raum trennen und die Kamera erneut auswählen."; }
                             if root.source-error != "": DeviceParagraph { text: root.source-error; color: Tone.danger; }
                             HorizontalLayout {
                                 alignment: end;

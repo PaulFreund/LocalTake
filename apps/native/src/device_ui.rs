@@ -111,12 +111,14 @@ impl DeviceUi {
             );
             app.set_output_labels(ModelRc::new(VecModel::from(labels)));
         }
-        *self.cameras.borrow_mut() = list
-            .devices
-            .iter()
-            .filter(|d| d.kind == devices::Kind::Camera)
-            .map(|d| (d.id.clone(), d.label.clone()))
-            .collect();
+        if !app.get_ios_camera_originals() {
+            *self.cameras.borrow_mut() = list
+                .devices
+                .iter()
+                .filter(|d| d.kind == devices::Kind::Camera)
+                .map(|d| (d.id.clone(), d.label.clone()))
+                .collect();
+        }
         *self.microphones.borrow_mut() = list
             .devices
             .iter()
@@ -124,6 +126,9 @@ impl DeviceUi {
             .map(|d| (d.id.clone(), d.label.clone()))
             .collect();
         render(app, list);
+        if app.get_ios_camera_originals() {
+            self.render_camera_labels(app);
+        }
         #[cfg(any(target_os = "android", target_os = "macos", test))]
         self.selected(app);
         self.render_choices(app);
@@ -142,6 +147,21 @@ impl DeviceUi {
     pub(crate) fn selected(&self, app: &StudioWindow) {
         render_selection(app, &self.selection);
         self.render_choices(app);
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn present_ios_cameras(&self, app: &StudioWindow, cameras: Vec<(String, String)>) {
+        *self.cameras.borrow_mut() = cameras;
+        self.render_camera_labels(app);
+        self.selected(app);
+    }
+    fn render_camera_labels(&self, app: &StudioWindow) {
+        let labels: Vec<_> = self
+            .cameras
+            .borrow()
+            .iter()
+            .map(|(_, label)| slint::SharedString::from(label.clone()))
+            .collect();
+        app.set_camera_labels(ModelRc::new(VecModel::from(labels)));
     }
     /// First chosen camera/microphone as (row, list position) for the lobby
     /// fields and device menus; -1 when nothing is chosen or listed.

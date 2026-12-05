@@ -44,13 +44,13 @@ mod macos_camera_tests;
 #[path = "media_recorder/macos_screen_tests.rs"]
 pub(crate) mod macos_screen_tests;
 
-#[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
 #[derive(Clone)]
 pub(crate) struct DeviceEndpoint {
     id: Arc<str>,
     single_camera_owner: bool,
     // Keep the scoped grant through preparation and the actual source join.
-    #[cfg(any(target_os = "macos", target_os = "android", test))]
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
     _room_owner: Option<Arc<dyn Send + Sync>>,
 }
 #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
@@ -70,7 +70,7 @@ impl From<String> for DeviceEndpoint {
         Self::from(id.as_str())
     }
 }
-#[cfg(any(target_os = "macos", target_os = "android", test))]
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
 impl DeviceEndpoint {
     pub(crate) fn scoped(id: &str, room: Arc<dyn Send + Sync>) -> Self {
         Self {
@@ -79,8 +79,8 @@ impl DeviceEndpoint {
             _room_owner: Some(room),
         }
     }
-    #[cfg(any(target_os = "android", test))]
-    pub(crate) fn android_camera(id: &str, room: Arc<dyn Send + Sync>) -> Self {
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) fn exclusive_camera(id: &str, room: Arc<dyn Send + Sync>) -> Self {
         Self {
             single_camera_owner: true,
             ..Self::scoped(id, room)
@@ -114,6 +114,7 @@ pub(crate) enum Spec {
     /// Private room-owned iOS original and separately consented idle feed.
     #[cfg(any(target_os = "ios", test))]
     IosCamera {
+        device_id: Option<DeviceEndpoint>,
         source: video_source::Factory,
         live_source: Option<video_source::LiveFactory>,
         settings: fn(Quality) -> Settings,
@@ -158,6 +159,7 @@ impl Spec {
         label: String,
     ) -> Self {
         Self::IosCamera {
+            device_id: None,
             source: camera.room_original_factory(room.clone()),
             live_source: Some(camera.room_factory(room)),
             settings: camera.orientation().quality_settings(),
@@ -247,13 +249,16 @@ impl Spec {
     }
     fn is_device(&self) -> bool {
         match self {
+            #[cfg(not(target_os = "ios"))]
             Self::Audio { .. } | Self::Video { .. } => true,
+            #[cfg(any(target_os = "ios", test))]
+            Self::IosCamera { device_id, .. } => device_id.is_some(),
             #[cfg(any(target_os = "macos", test))]
             Self::MacCamera { .. } => true,
             _ => false,
         }
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     fn single_camera_owner(&self) -> bool {
         self.device_id().is_some_and(|device| device.single_camera_owner)
     }
@@ -261,16 +266,19 @@ impl Spec {
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && self.label() == other.label()
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     fn device_id(&self) -> Option<&DeviceEndpoint> {
         match self {
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             Self::Audio { device_id, .. } | Self::Video { device_id, .. } => device_id.as_ref(),
+            #[cfg(any(target_os = "ios", test))]
+            Self::IosCamera { device_id, .. } => device_id.as_ref(),
             #[cfg(any(target_os = "macos", test))]
             Self::MacCamera { device_id, .. } => device_id.as_ref(),
             _ => None,
         }
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     fn same_endpoint(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && self
@@ -278,13 +286,13 @@ impl Spec {
                 .zip(other.device_id())
                 .is_some_and(|(a, b)| a.id == b.id)
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     fn same_device_choice(&self, other: &Self) -> bool {
         self.same_device_slot(other)
             && self.device_id().map(|device| &device.id)
                 == other.device_id().map(|device| &device.id)
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     fn same_device_request(&self, other: &Self) -> bool {
         self.same_device_slot(other)
             && match (self.device_id(), other.device_id()) {
@@ -326,6 +334,7 @@ impl Spec {
         match self {
             #[cfg(any(target_os = "ios", test))]
             Self::IosCamera {
+                device_id,
                 source,
                 live_source,
                 settings,
@@ -334,6 +343,7 @@ impl Spec {
                 #[cfg(test)]
                 codec,
             } => Self::IosCamera {
+                device_id,
                 source: Arc::new(move |plan, settings, frames| {
                     frames.bind_original_mute(mute.clone())?;
                     source(plan, settings, frames)
@@ -739,7 +749,7 @@ struct Slot {
     retired: bool,
     removal_requested: bool,
     removal_pending: bool,
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     replacement: Option<added_devices::Replacement>,
     error: Option<String>,
 }
@@ -843,7 +853,7 @@ impl Take {
                 retired: false,
                 removal_requested: false,
                 removal_pending: false,
-                #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
                 replacement: None,
                 error: None,
             })
@@ -1222,14 +1232,14 @@ impl Take {
         // Keep the actual source owner. A stuck failed driver must not prevent
         // the actor from signalling healthy sources when Stop/Shutdown arrives.
         slot.writer = None;
-        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         if self.recording && slot.spec.is_device() && !slot.removal_requested {
             self.reject_device(index);
             self.request_device_close(index, std::time::Instant::now());
         }
     }
     fn remove_absent_devices(&mut self, desired: &[Spec]) -> bool {
-        if !cfg!(any(windows, target_os = "macos", target_os = "android"))
+        if !cfg!(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))
             || !self.recording
             || self.closing.is_some()
         {
@@ -1243,7 +1253,7 @@ impl Take {
             let slot = &self.slots[index];
             let selected = desired.iter().find(|spec| slot.spec.same_device_slot(spec));
             let revoked = selected.is_none();
-            #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
             let revoked = revoked
                 || slot.replacement.is_some()
                     && selected.is_some_and(|spec| !slot.spec.same_device_choice(spec));
@@ -1272,7 +1282,7 @@ impl Take {
         };
         slot.removal_requested = true;
         slot.removal_pending = true;
-        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         slot.replacement.take();
         provider.request_close();
         if slot.sends_live {
@@ -1280,6 +1290,8 @@ impl Take {
             let live = match slot.spec {
                 Spec::Audio { .. } => self.live_audio.take().map(RetiringLive::Audio),
                 Spec::Video { .. } => self.live.take().map(RetiringLive::Camera),
+                #[cfg(any(target_os = "ios", test))]
+                Spec::IosCamera { .. } => self.live.take().map(RetiringLive::Camera),
                 #[cfg(any(target_os = "macos", test))]
                 Spec::MacCamera { .. } => self.live.take().map(RetiringLive::Camera),
                 _ => None,
@@ -1315,7 +1327,7 @@ impl Take {
             .iter()
             .filter_map(|s| s.error.as_ref().map(|e| format!("{}: {e}", s.spec.label())))
             .chain(self.additions.reason());
-        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         let reasons = reasons.chain(self.slots.iter().filter_map(|slot| {
             slot.replacement
                 .as_ref()
@@ -1613,7 +1625,7 @@ fn same_layout(a: &[Spec], b: &[Spec]) -> bool {
             .zip(b)
             .all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b))
 }
-#[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
 fn same_fixed_sources(a: &[Spec], b: &[Spec]) -> bool {
     fn fixed(specs: &[Spec]) -> impl Iterator<Item = std::mem::Discriminant<Spec>> + '_ {
         specs
@@ -1627,7 +1639,7 @@ fn compatible_layout(original: &[Spec], desired: &[Spec]) -> bool {
     if desired.len() > media_take::MAX_TRACKS {
         return false;
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
     if same_fixed_sources(original, desired) {
         return true;
     }
