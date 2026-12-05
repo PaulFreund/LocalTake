@@ -428,9 +428,13 @@ impl Room {
             }
         }
     }
-    fn send_to_take_participants(&self, kind: &str) {
+    fn send_to_take_participants(&self, kind: &str, prepare_until: Option<f64>) {
         let Some(take) = &self.take else { return };
-        let encoded = socket::encode(&json!({"type": kind, "take": take}));
+        let mut message = json!({"type": kind, "take": take});
+        if let Some(deadline) = prepare_until {
+            message["prepareUntil"] = json!(deadline);
+        }
+        let encoded = socket::encode(&message);
         for member in &self.members {
             if take.participants.contains(&member.peer.id)
                 && let Some(socket) = &member.socket
@@ -718,7 +722,7 @@ impl Coordinator {
                 .as_ref()
                 .is_some_and(|take| take.phase == TakePhase::Recording)
             {
-                room.send_to_take_participants("record.start");
+                room.send_to_take_participants("record.start", None);
             }
         }
     }
@@ -1070,8 +1074,11 @@ impl Coordinator {
                 }
                 let room_id = room.id.clone();
                 let weak = Arc::downgrade(self);
+                let timeout = Duration::from_secs(PREPARE_TIMEOUT_SECS);
+                let deadline = tokio::time::Instant::now() + timeout;
+                let prepare_until = self.clock() + timeout.as_secs_f64() * 1000.0;
                 let timer = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(PREPARE_TIMEOUT_SECS)).await;
+                    tokio::time::sleep_until(deadline).await;
                     if let Some(app) = weak.upgrade() {
                         let mut rooms = app.rooms.lock().unwrap();
                         if let Some(room) = rooms.get_mut(&room_id)
@@ -1086,7 +1093,7 @@ impl Coordinator {
                     }
                 });
                 room.timer = Some(timer.abort_handle());
-                room.send_to_take_participants("record.prepare");
+                room.send_to_take_participants("record.prepare", Some(prepare_until));
                 self.publish(room);
             }
             "record.ready" => {

@@ -17,7 +17,11 @@ function admittedParticipant(state: RoomState, participantId: string) {
   );
 }
 
-export function interruptedActiveTake(state: RoomState, participantId: string) {
+export function interruptedActiveTake(
+  state: RoomState,
+  participantId: string,
+  hasOpenOriginals = false,
+) {
   const { take } = state;
   const peer = admittedParticipant(state, participantId);
   if (
@@ -26,8 +30,10 @@ export function interruptedActiveTake(state: RoomState, participantId: string) {
     take.startAt !== undefined &&
     Number.isFinite(take.startAt) &&
     take.stopAt === undefined &&
-    peer?.recording?.recordingId === take.id &&
-    peer.recording.state === "recording"
+    peer &&
+    (peer.recording?.recordingId === take.id
+      ? peer.recording.state === "recording"
+      : hasOpenOriginals)
   )
     return take;
   return null;

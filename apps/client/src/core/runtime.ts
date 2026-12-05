@@ -208,6 +208,13 @@ export class StudioRuntime extends EventTarget {
     session?: RecordingSession;
     ready: boolean;
   } | null = null;
+  private unreportedRecovery: {
+    roomId: string;
+    participantId: string;
+    take: RoomTake;
+    inspectingStore?: LocalStore;
+    verifiedStore?: LocalStore;
+  } | null = null;
   private pendingGroupStop: {
     roomId: string;
     recordingId: string;
@@ -626,12 +633,23 @@ export class StudioRuntime extends EventTarget {
     const { connected, credentials, state } = this.room;
     if (!connected || !credentials || state?.roomId !== credentials.roomId)
       return null;
-    const take = interruptedActiveTake(state, credentials.participantId);
+    const take = this.resumableTake(state, credentials.participantId);
     return take &&
       !this.recording &&
       this.lastRecording?.meta.recordingId !== take.id
       ? take
       : null;
+  }
+  private resumableTake(state: RoomState, participantId: string) {
+    return interruptedActiveTake(
+      state,
+      participantId,
+      Boolean(
+        this.store &&
+        this.unreportedRecovery?.verifiedStore === this.store &&
+        this.currentUnreportedTake() === state.take,
+      ),
+    );
   }
   get resumeBlocked() {
     if (this.optedOut) return "Lokale Aufnahmefreigabe einschalten.";
@@ -1312,6 +1330,7 @@ export class StudioRuntime extends EventTarget {
     this.storageChoosing = false;
     this.publishPresence();
     this.changed();
+    void this.inspectUnreportedRecording().catch((error) => this.report(error));
   }
   private assertStorageChange(ownSelection = false) {
     if (
@@ -1775,6 +1794,7 @@ export class StudioRuntime extends EventTarget {
     this.mesh.close();
     this.chat = [];
     this.lastRecording = null;
+    this.unreportedRecovery = null;
     this.presenceSent = "";
     this.uploadSent = "";
     this.exportPending = false;
@@ -2054,12 +2074,123 @@ export class StudioRuntime extends EventTarget {
   }
   private reportInterrupted(recordingId?: string) {
     if (!this.room.connected) return;
+    if (recordingId && this.currentUnreportedTake()?.id === recordingId) {
+      this.finishUnreportedRecording(recordingId, "partial");
+      return;
+    }
     const previous = this.room.state?.peers.find(
       (peer) => peer.id === this.room.credentials?.participantId,
     )?.recording;
     if (recordingId && previous?.recordingId !== recordingId) return;
     const status = reconnectedRecordingStatus(undefined, previous);
     if (status) this.publishInterrupted(status);
+  }
+  private currentUnreportedTake() {
+    const recovery = this.unreportedRecovery;
+    const { connected, credentials, state } = this.room;
+    if (
+      !recovery ||
+      !connected ||
+      credentials?.roomId !== recovery.roomId ||
+      credentials.participantId !== recovery.participantId ||
+      state?.roomId !== recovery.roomId ||
+      (this.recording?.meta.recordingId === recovery.take.id &&
+        !this.recording.resumePending) ||
+      (this.preparation?.take.id === recovery.take.id &&
+        !this.preparation.session?.resumePending) ||
+      this.lastRecording?.meta.recordingId === recovery.take.id
+    )
+      return null;
+    const take = unreportedAdmittedTake(state, recovery.participantId);
+    return take?.id === recovery.take.id &&
+      take.commandId === recovery.take.commandId &&
+      take.createdAt === recovery.take.createdAt &&
+      take.startAt === recovery.take.startAt
+      ? take
+      : null;
+  }
+  private finishUnreportedRecording(
+    recordingId: string,
+    state: "failed" | "partial",
+  ) {
+    this.unreportedRecovery = null;
+    this.publishInterrupted({ recordingId, state, sources: [] });
+  }
+  private async inspectUnreportedRecording() {
+    const recovery = this.unreportedRecovery;
+    if (!recovery) return;
+    await this.storageRestored;
+    const store = this.store;
+    if (
+      !store ||
+      this.storageChoosing ||
+      this.unreportedRecovery !== recovery ||
+      recovery.inspectingStore === store ||
+      recovery.verifiedStore === store ||
+      this.currentUnreportedTake()?.phase !== "recording"
+    )
+      return;
+    recovery.inspectingStore = store;
+    const request = {
+      roomId: recovery.roomId,
+      participantId: recovery.participantId,
+      recordingId: recovery.take.id,
+      sessionStartedAt: recovery.take.createdAt,
+    };
+    const relevant = () =>
+      this.unreportedRecovery === recovery &&
+      this.store === store &&
+      this.currentUnreportedTake()?.phase === "recording";
+    try {
+      const { hasOriginals, open } = await backgroundStorage(
+        [store.root],
+        "Originale für die Wiederaufnahme prüfen",
+        async (activity) => {
+          const scoped = store.withActivity(activity);
+          const inventory =
+            this.library.find(
+              (item) =>
+                !item.archive &&
+                item.segments.length > 0 &&
+                item.recording.recordingId === request.recordingId &&
+                item.recording.participantId === request.participantId,
+            ) ??
+            (await scoped.scan(request.recordingId, request.participantId));
+          const hasOriginals =
+            inventory.recording.roomId === request.roomId &&
+            inventory.recording.sessionStartedAt === request.sessionStartedAt &&
+            inventory.recording.purpose === "recording" &&
+            inventory.segments.length > 0;
+          if (!hasOriginals) return { hasOriginals, open: false };
+          try {
+            await scoped.unfinishedRecording(request);
+            return { hasOriginals, open: true };
+          } catch (error) {
+            if ((error as Error).name === "InvalidStateError")
+              return { hasOriginals, open: false };
+            throw error;
+          }
+        },
+      );
+      if (!relevant()) return;
+      if (open) {
+        recovery.verifiedStore = store;
+        this.changed();
+      } else {
+        this.finishUnreportedRecording(
+          request.recordingId,
+          hasOriginals ? "partial" : "failed",
+        );
+      }
+    } catch (error) {
+      if (!relevant()) return;
+      if ((error as Error).name === "NotFoundError")
+        this.finishUnreportedRecording(request.recordingId, "failed");
+      else throw error;
+    } finally {
+      if (recovery.inspectingStore === store)
+        recovery.inspectingStore = undefined;
+    }
   }
   private publishInterrupted(status: RecordingStatus) {
     if (this.room.send({ type: "record.status", status })) {
@@ -2096,17 +2227,22 @@ export class StudioRuntime extends EventTarget {
         current.take?.id === message.state.take?.id &&
         unreportedAdmittedTake(current, message.participantId);
       if (unreported) {
-        // A signaling reconnect in the same page still has its prepared or
-        // running owner. A fresh page needs to retire the interrupted attempt.
-        if (
-          local?.meta.recordingId !== unreported.id &&
-          this.preparation?.take.id !== unreported.id
-        )
-          this.publishInterrupted({
-            recordingId: unreported.id,
-            state: "failed",
-            sources: [],
-          });
+        if (this.preparation?.take.id === unreported.id) {
+          if (this.resumeClockReady()) this.scheduleGroupRecording(unreported);
+        } else if (local?.meta.recordingId !== unreported.id) {
+          if (unreported.phase === "stopping") {
+            this.finishUnreportedRecording(unreported.id, "partial");
+          } else {
+            this.unreportedRecovery = {
+              roomId: current.roomId,
+              participantId: message.participantId,
+              take: unreported,
+            };
+            void this.inspectUnreportedRecording().catch((error) =>
+              this.report(error),
+            );
+          }
+        }
       } else if (!interruptedActiveTake(message.state, message.participantId)) {
         const previous = message.state.peers.find(
           (peer) => peer.id === message.participantId,
@@ -2185,9 +2321,20 @@ export class StudioRuntime extends EventTarget {
       this.changed();
     }
     if (message.type === "record.prepare")
-      await this.prepareGroupRecording(message.take);
+      await this.prepareGroupRecording(message.take, message.prepareUntil);
     if (message.type === "record.start")
       this.scheduleGroupRecording(message.take);
+    if (
+      message.type === "clock.reply" &&
+      this.preparation?.ready &&
+      this.room.connected &&
+      this.resumeClockReady()
+    ) {
+      const state = this.room.state;
+      const take =
+        state && unreportedAdmittedTake(state, this.preparation.participantId);
+      if (take) this.scheduleGroupRecording(take);
+    }
     if (
       message.type === "record.stop" &&
       (this.recording?.meta.recordingId === message.recordingId ||
@@ -2199,7 +2346,7 @@ export class StudioRuntime extends EventTarget {
           : this.room.clock.serverToLocal(message.stopAt),
       );
   }
-  private async prepareGroupRecording(take: RoomTake) {
+  private async prepareGroupRecording(take: RoomTake, prepareUntil?: number) {
     const credentials = this.room.credentials;
     if (
       !credentials ||
@@ -2211,6 +2358,17 @@ export class StudioRuntime extends EventTarget {
       this.lastRecording?.meta.recordingId === take.id
     )
       return;
+    const epoch = this.room.serverEpoch;
+    const roundTrip = epoch
+      ? this.room.clock.recentRoundTripMs(undefined, epoch)
+      : undefined;
+    // Leave time to send record.ready before the coordinator closes admission.
+    const sourceDeadline =
+      prepareUntil !== undefined &&
+      Number.isFinite(prepareUntil) &&
+      roundTrip !== undefined
+        ? this.room.clock.serverToLocal(prepareUntil) - Math.max(500, roundTrip)
+        : performance.now() + 10_000;
     const revision = ++this.preparationRevision;
     const preparation: NonNullable<StudioRuntime["preparation"]> = {
       roomId: credentials.roomId,
@@ -2235,7 +2393,7 @@ export class StudioRuntime extends EventTarget {
         if (revision !== this.preparationRevision) return;
         const session = this.newRecording(take.id, take);
         preparation.session = session;
-        await session.prepare();
+        await session.prepare(sourceDeadline);
       })();
       this.initializing = operation;
       await operation;
@@ -2459,7 +2617,7 @@ export class StudioRuntime extends EventTarget {
     const resumeAt = () => {
       const state = this.room.state;
       const current =
-        state && interruptedActiveTake(state, credentials.participantId);
+        state && this.resumableTake(state, credentials.participantId);
       if (
         !this.room.connected ||
         this.room.credentials !== credentials ||

@@ -222,7 +222,7 @@ export type ServerMessage =
       description?: { type: "offer" | "answer"; sdp: string };
       candidate?: z.infer<typeof candidate> | null;
     }
-  | { type: "record.prepare"; take: RoomTake }
+  | { type: "record.prepare"; take: RoomTake; prepareUntil?: number }
   | { type: "record.start"; take: RoomTake }
   | {
       type: "record.stop";

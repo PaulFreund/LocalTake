@@ -102,6 +102,7 @@ export class RecordingSession extends EventTarget {
     return (
       this.meta.trackIds.includes(id) &&
       !this.predecessor?.trackIds.includes(id) &&
+      !this.preparationFailures.has(id) &&
       this.sourceTimes.get(id)?.stopMs === undefined
     );
   }
@@ -145,8 +146,8 @@ export class RecordingSession extends EventTarget {
   private publish() {
     this.dispatchEvent(new Event("change"));
   }
-  prepare(): Promise<void> {
-    const operation = (this.preparation ??= this.initialize());
+  prepare(sourceDeadline?: number): Promise<void> {
+    const operation = (this.preparation ??= this.initialize(sourceDeadline));
     return operation.catch(async (error) => {
       await this.stop();
       throw error;
@@ -233,7 +234,7 @@ export class RecordingSession extends EventTarget {
     this.sourceTimes.set(id, { ...this.sourceTimes.get(id), stopMs: at });
     this.runners.find((runner) => runner.sourceId === id)?.stop(reason);
   }
-  private async initialize() {
+  private async initialize(sourceDeadline?: number) {
     if (!this.sources.length)
       throw new Error("Keine Aufnahmequellen ausgewählt.");
     await new Promise<void>((resolve, reject) => {
@@ -309,7 +310,13 @@ export class RecordingSession extends EventTarget {
           throw new Error("Gerät nicht verfügbar.");
         if (source.kind === "audio" && audioError !== undefined)
           throw new Error(audioError);
-        const runner = this.createRunner(source, context, recording);
+        const runner = this.createRunner(
+          source,
+          context,
+          recording,
+          true,
+          sourceDeadline,
+        );
         this.runners.push(runner);
         try {
           await runner.ready;
@@ -484,6 +491,7 @@ export class RecordingSession extends EventTarget {
     context: AudioContext,
     recording = this.meta,
     enrolled = true,
+    sourceDeadline?: number,
   ): Runner {
     const settings = source.track.getSettings();
     const channels =
@@ -547,16 +555,25 @@ export class RecordingSession extends EventTarget {
     const firstMedia = new Promise<number | undefined>((resolve) => {
       resolveFirstMedia = resolve;
     });
-    readyTimeout = setTimeout(
-      () =>
-        rejectReady(
-          new Error(
-            `${source.label}: Aufnahmequelle antwortet beim Start nicht.`,
-          ),
+    const readyBy = Math.min(
+      performance.now() + 35_000,
+      sourceDeadline ?? Infinity,
+    );
+    const rejectUnready = () =>
+      rejectReady(
+        new Error(
+          `${source.label}: Aufnahmequelle antwortet beim Start nicht.`,
         ),
-      35_000,
+      );
+    readyTimeout = setTimeout(
+      rejectUnready,
+      Math.max(0, readyBy - performance.now()),
     );
     const markReady = () => {
+      if (performance.now() > readyBy) {
+        rejectUnready();
+        return;
+      }
       ready = true;
       clearTimeout(readyTimeout);
       resolveReady();

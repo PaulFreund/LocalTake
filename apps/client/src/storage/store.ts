@@ -898,7 +898,12 @@ export class LocalStore {
       this.options.onWriteProgress,
     );
   }
-  async unfinishedRecording(request: RecordingMeta): Promise<RecordingMeta> {
+  async unfinishedRecording(
+    request: Pick<
+      RecordingMeta,
+      "recordingId" | "participantId" | "roomId" | "sessionStartedAt"
+    >,
+  ): Promise<RecordingMeta> {
     const dir = await this.participant(
       request.recordingId,
       request.participantId,
@@ -918,8 +923,9 @@ export class LocalStore {
       previous.trackWindows ||
       (await existingFile(dir, "completion.json"))
     )
-      throw new Error(
+      throw new DOMException(
         "Der Aufnahmeordner enthält keinen offenen Originalbestand für diesen Take.",
+        "InvalidStateError",
       );
     return previous;
   }
