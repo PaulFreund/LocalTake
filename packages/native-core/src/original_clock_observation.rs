@@ -151,6 +151,7 @@ impl Archive {
         if read_json::<Recording>(&base.join("recording.json"))? != *recording {
             return Err(Error::Conflict);
         }
+        Self::require_writable_track(&base, recording, track.track_id)?;
         let epoch = base
             .join("tracks")
             .join(track.track_id.to_string())

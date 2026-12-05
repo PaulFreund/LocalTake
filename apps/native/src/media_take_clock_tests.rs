@@ -62,32 +62,73 @@ async fn cancelled_resume_preparation_keeps_the_predecessor_unfinished() {
     let mut writer = archive.audio(&original, &first, 0, 0).unwrap();
     writer.samples(&[0.25, 0.5].repeat(4800)).unwrap();
     let segment = writer.finish(|_| {}).unwrap();
-    let candidate = settings
-        .track(&plan, "Replacement microphone".into())
-        .unwrap();
-    let requested = recording(&plan, &candidate);
-    let (mut owner, ready) =
-        Finalizer::spawn_capture(archive.clone(), requested, vec![candidate], true).unwrap();
-    ready.await.unwrap().unwrap();
+    let base = directory(root.path(), &original);
+    let manifest = fs::read(base.join("recording.json")).unwrap();
+    for _ in 0..=localtake_native_core::originals::MAX_RECORDING_TRACKS {
+        let candidate = settings
+            .track(&plan, "Replacement microphone".into())
+            .unwrap();
+        let requested = recording(&plan, &candidate);
+        let candidate_id = candidate.track_id;
+        let candidate_dir = base.join("tracks").join(candidate_id.to_string());
+        let (mut owner, ready) =
+            Finalizer::spawn_capture(archive.clone(), requested, vec![candidate], true).unwrap();
+        assert_eq!(
+            ready.await.unwrap().unwrap().track_ids,
+            vec![first.track_id, candidate_id]
+        );
+        assert_eq!(fs::read(base.join("recording.json")).unwrap(), manifest);
+        owner.request(End {
+            sources: vec![],
+            timing: None,
+            track_windows: vec![],
+            issues: vec![],
+        });
+        let report = owner.join().await.unwrap();
+        assert_eq!(report.segments.as_slice(), std::slice::from_ref(&segment));
+        assert_eq!(report.recording, original);
+        assert!(!candidate_dir.exists());
+        assert!(!base.join("completion.json").exists());
+    }
+    let fresh = settings.track(&plan, "Retried microphone".into()).unwrap();
+    let (mut owner, ready) = Finalizer::spawn_capture(
+        archive.clone(),
+        recording(&plan, &fresh),
+        vec![fresh.clone()],
+        true,
+    )
+    .unwrap();
+    let appended = ready.await.unwrap().unwrap();
+    owner.start_resume().await.unwrap();
+    let mut writer = archive.audio(&appended, &fresh, 0, 0).unwrap();
+    writer.samples(&[0.5, 0.25].repeat(4800)).unwrap();
+    let saved = writer.finish(|_| {}).unwrap();
     owner.request(End {
-        sources: vec![],
+        sources: vec![SourceStatus {
+            track_id: fresh.track_id,
+            label: fresh.label,
+            kind: fresh.kind,
+            state: SourceState::Saved,
+            saved_seconds: 0.1,
+            captured_seconds: 0.1,
+            bytes: saved.byte_length,
+            segments: 1,
+            error: None,
+            warning: None,
+        }],
         timing: None,
         track_windows: vec![],
         issues: vec![],
     });
     let report = owner.join().await.unwrap();
-    assert_eq!(report.segments, vec![segment]);
-    assert!(
-        !directory(root.path(), &original)
-            .join("completion.json")
-            .exists()
+    assert_eq!(
+        report.recording.track_ids,
+        vec![first.track_id, fresh.track_id]
     );
-    let fresh = settings.track(&plan, "Retried microphone".into()).unwrap();
-    let appended = archive
-        .resume_capture(&recording(&plan, &fresh), std::slice::from_ref(&fresh))
-        .unwrap();
-    assert_eq!(appended.track_ids.first(), Some(&first.track_id));
-    assert_eq!(appended.track_ids.last(), Some(&fresh.track_id));
+    assert_eq!(report.segments.len(), 2);
+    assert!(report.segments.contains(&segment));
+    assert!(report.segments.contains(&saved));
+    assert!(!report.complete);
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -262,16 +262,17 @@ pub(crate) struct End {
 struct Requests {
     end: Option<End>,
     clock: Option<(PreparedTake, MeasuredClock)>,
+    start_resume: Option<oneshot::Sender<Result<()>>>,
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     addition: Option<TrackAddition>,
     closing: bool,
-    resumed_started: bool,
 }
 enum Request {
+    StartResume(oneshot::Sender<Result<()>>),
     Clock(PreparedTake, MeasuredClock),
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     Add(TrackAddition),
-    End(End, bool),
+    End(End),
 }
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 struct TrackAddition {
@@ -375,21 +376,22 @@ impl Finalizer {
                 let prepare = (|| -> Result<_> {
                     if resumed {
                         archive.check_writable()?;
-                        recording = archive.resume_capture(&recording, &tracks)?;
+                        let pending = archive.prepare_resume_capture(&recording, &tracks)?;
+                        recording = pending.recording().clone();
                         predecessor_count = recording.track_ids.len() - tracks.len();
-                        return Ok(archive.capture_lease(&recording)?);
+                        return Ok((None, Some(pending)));
                     }
                     let lease = archive.capture_lease(&recording)?;
                     archive.check_writable()?;
                     for track in &tracks {
                         archive.prepare(&recording, track)?;
                     }
-                    Ok(lease)
+                    Ok((Some(lease), None))
                 })();
-                let lease = match prepare {
-                    Ok(lease) => {
+                let (mut lease, mut pending_resume) = match prepare {
+                    Ok(prepared) => {
                         let _ = ready.send(Ok(prepared_value(&recording)));
-                        lease
+                        prepared
                     }
                     Err(e) => {
                         let _ = ready.send(Err(e));
@@ -397,11 +399,14 @@ impl Finalizer {
                     }
                 };
                 let mut clock_issue = None;
-                let (mut end, resumed_started) =
+                let mut end =
                     loop {
                         let request = {
                             let mut slot = mailbox.0.lock().unwrap();
                             loop {
+                                if let Some(reply) = slot.start_resume.take() {
+                                    break Request::StartResume(reply);
+                                }
                                 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
                                 if let Some(addition) = slot.addition.take() {
                                     break Request::Add(addition);
@@ -411,13 +416,24 @@ impl Finalizer {
                                     break Request::Clock(plan, sample);
                                 }
                                 if let Some(end) = slot.end.take() {
-                                    break Request::End(end, slot.resumed_started);
+                                    break Request::End(end);
                                 }
                                 slot = mailbox.1.wait(slot).unwrap();
                             }
                         };
                         match request {
-                            Request::End(end, resumed_started) => break (end, resumed_started),
+                            Request::End(end) => break end,
+                            Request::StartResume(reply) => {
+                                if reply.is_closed() {
+                                    continue;
+                                }
+                                let result = pending_resume
+                                    .take()
+                                    .ok_or(Error::State)
+                                    .and_then(|pending| pending.start().map_err(Error::Archive))
+                                    .map(|(_, active)| lease = Some(active));
+                                let _ = reply.send(result);
+                            }
                             #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
                             Request::Add(TrackAddition { track, cancelled, reply }) => {
                                 if *cancelled.borrow() {
@@ -473,7 +489,7 @@ impl Finalizer {
                         archive.scan(recording.recording_id, recording.participant_id)?;
                     // Closing a cancelled preparation preserves the open
                     // archive so a fresh room authorization can try again.
-                    if !resumed_started {
+                    if lease.is_none() {
                         return Ok(previous);
                     }
                     end.sources.extend(interrupted_sources(
@@ -538,8 +554,17 @@ impl Finalizer {
             self.request.1.notify_one();
         }
     }
-    fn mark_resumed_started(&self) {
-        self.request.0.lock().unwrap().resumed_started = true;
+    async fn start_resume(&self) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        {
+            let mut slot = self.request.0.lock().unwrap();
+            if slot.closing || slot.start_resume.is_some() {
+                return Err(Error::State);
+            }
+            slot.start_resume = Some(reply);
+            self.request.1.notify_one();
+        }
+        result.await.map_err(|_| Error::Thread)?
     }
     fn observe_clock(&self, plan: &PreparedTake, sample: MeasuredClock) -> bool {
         if !sample.matches_plan(plan) {
@@ -1236,13 +1261,26 @@ impl Take {
             _ => None,
         }
     }
-    pub(crate) fn start(&mut self, start: StartedTake) -> Result<()> {
-        if self.closing || self.started.is_some() || start.prepared().token() != self.plan.token() {
+    fn check_start(&self, start: &StartedTake, resumed: bool) -> Result<()> {
+        if self.closing
+            || self.started.is_some()
+            || start.prepared().token() != self.plan.token()
+            || self.plan.resumed() != resumed
+        {
             return Err(Error::State);
         }
-        if self.plan.resumed() {
-            self.finalizer.mark_resumed_started();
-        }
+        Ok(())
+    }
+    pub(crate) fn start(&mut self, start: StartedTake) -> Result<()> {
+        self.check_start(&start, false)?;
+        self.arm_inputs(start)
+    }
+    pub(crate) async fn resume(&mut self, start: StartedTake) -> Result<()> {
+        self.check_start(&start, true)?;
+        self.finalizer.start_resume().await?;
+        self.arm_inputs(start)
+    }
+    fn arm_inputs(&mut self, start: StartedTake) -> Result<()> {
         self.started = Some(start.clone());
         for input in &self.inputs {
             input.start(start.clone())?;

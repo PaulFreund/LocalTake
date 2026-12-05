@@ -2,7 +2,7 @@ use crate::{
     original_tests::{audio, epoch, fixture},
     originals::*,
 };
-use std::fs;
+use std::{fs, sync::atomic::AtomicBool};
 
 pub(crate) fn completion(r: &Recording, t: &Track, segments: &[Segment], stop: f64) -> Completion {
     let duration = segments.iter().map(|s| s.media_duration_us).sum::<u64>() as f64 / 1e6;
@@ -122,6 +122,16 @@ fn resuming_an_unfinished_recording_keeps_the_old_segments_and_requires_an_exclu
     let (previous, old, original, mut finish) = one_second(&archive);
     let media = epoch(dir.path(), &previous, &old).join(&original.file_name);
     let original_bytes = fs::read(&media).unwrap();
+    let mut pending_segment = archive.audio(&previous, &old, 1, 1000).unwrap();
+    pending_segment.samples(&[0.5, 0.25].repeat(1000)).unwrap();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pending_segment.finish(|stage| {
+            if stage == CommitStage::MediaSynced {
+                panic!("synthetic finalized predecessor segment");
+            }
+        })
+    }));
+    assert!(interrupted.is_err());
     let mut new = old.clone();
     new.track_id = uuid::Uuid::new_v4();
     new.epoch_id = uuid::Uuid::new_v4();
@@ -150,19 +160,83 @@ fn resuming_an_unfinished_recording_keeps_the_old_segments_and_requires_an_exclu
 
     drop(archive);
     let archive = Archive::open(dir.path()).unwrap();
-    let continued = archive.resume_capture(&request, tracks).unwrap();
+    let pending = archive.prepare_resume_capture(&request, tracks).unwrap();
+    let during_prepare = archive
+        .scan(previous.recording_id, previous.participant_id)
+        .unwrap();
+    assert_eq!(during_prepare.recording, previous);
+    assert_eq!(during_prepare.segments, vec![original.clone()]);
+    assert_eq!(
+        archive.audio(&previous, &old, 1, 1000).err(),
+        Some(OriginalError::Busy)
+    );
+    let (continued, lease) = pending.start().unwrap();
     assert_eq!(continued.track_ids, vec![old.track_id, new.track_id]);
+    assert_eq!(
+        archive.audio(&previous, &old, 1, 1000).err(),
+        Some(OriginalError::Conflict)
+    );
+    assert_eq!(
+        archive.append_capture_track(&previous, &new),
+        Err(OriginalError::Conflict)
+    );
+    assert_eq!(
+        archive.resume_capture(&request, tracks),
+        Err(OriginalError::Busy)
+    );
     let appended = audio(&archive, &continued, &new, 0, 0, &[0.5, 0.25].repeat(1000)).unwrap();
+    let mut added = new.clone();
+    added.track_id = uuid::Uuid::new_v4();
+    added.epoch_id = uuid::Uuid::new_v4();
+    let expanded = archive.append_capture_track(&continued, &added).unwrap();
+    let next = audio(&archive, &continued, &new, 1, 1000, &[0.25, 0.5].repeat(1000)).unwrap();
+    let third = audio(&archive, &expanded, &added, 0, 1000, &[0.5, 0.25].repeat(1000)).unwrap();
+    drop(lease);
+    drop(archive);
+    let archive = Archive::open(dir.path()).unwrap();
+    assert_eq!(
+        archive.audio(&expanded, &old, 1, 1000).err(),
+        Some(OriginalError::Conflict)
+    );
+    let recovered = archive
+        .recover_checked(
+            expanded.recording_id,
+            expanded.participant_id,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(recovered.recovery.repaired, 1);
+    let repaired = recovered
+        .report
+        .segments
+        .into_iter()
+        .find(|segment| segment.track_id == old.track_id && segment.sequence == 1)
+        .unwrap();
     finish.timing = None;
+    finish.sources = completion(
+        &expanded,
+        &old,
+        &[original.clone(), repaired.clone()],
+        2000.,
+    )
+    .sources;
     finish.sources[0].state = SourceState::Partial;
-    finish
-        .sources
-        .extend(completion(&continued, &new, std::slice::from_ref(&appended), 1000.).sources);
-    let result = archive.finish(&continued, &finish).unwrap();
+    finish.sources.extend(
+        completion(&expanded, &new, &[appended.clone(), next.clone()], 2000.).sources,
+    );
+    finish.sources.extend(
+        completion(&expanded, &added, std::slice::from_ref(&third), 2000.).sources,
+    );
+    let result = archive.finish(&expanded, &finish).unwrap();
     assert!(!result.complete);
     assert!(!result.coverage_verified);
     assert!(result.segments.contains(&original));
+    assert!(result.segments.contains(&repaired));
     assert!(result.segments.contains(&appended));
+    assert!(result.segments.contains(&next));
+    assert!(result.segments.contains(&third));
+    assert_eq!(result.segments.len(), 5);
     assert_eq!(fs::read(media).unwrap(), original_bytes);
     assert_eq!(
         archive.resume_capture(&request, tracks),

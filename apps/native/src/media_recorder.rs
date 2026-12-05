@@ -1260,6 +1260,18 @@ impl Take {
     fn start(&mut self, start: StartedTake) -> Result<(), String> {
         let worker = self.worker.as_mut().ok_or("Aufnahmewriter fehlt.")?;
         worker.start(start.clone()).map_err(|e| e.to_string())?;
+        self.start_sources(start)
+    }
+    async fn start_recording(&mut self, start: StartedTake) -> Result<(), String> {
+        if !start.prepared().resumed() {
+            return self.start(start);
+        }
+        let worker = self.worker.as_mut().ok_or("Aufnahmewriter fehlt.")?;
+        worker.resume(start.clone()).await.map_err(|e| e.to_string())?;
+        self.start_sources(start)
+    }
+    fn start_sources(&self, start: StartedTake) -> Result<(), String> {
+        let worker = self.worker.as_ref().ok_or("Aufnahmewriter fehlt.")?;
         for (slot, input) in self.slots.iter().zip(worker.inputs()) {
             slot.provider
                 .as_ref()
@@ -2039,7 +2051,7 @@ pub(crate) async fn run_with_sources(
                 }
                 Some(recording::Input::Start(start))=>{
                     if !take.acknowledged || take.plan.as_ref().map(PreparedTake::token)!=Some(start.prepared().token()){break;}
-                    let result=take.start(start.clone());
+                    let result=take.start_recording(start).await;
                     if let Err(e)=result {take.finish(&io.updates,None,e,false).await;continue;}
                     take.recording=true;
                     take.remove_absent_devices(&sources.desired);

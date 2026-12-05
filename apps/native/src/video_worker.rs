@@ -1158,6 +1158,7 @@ fn run(
         let (recording, track) = binding
             .map(|b| (b.recording, b.track))
             .unwrap_or_else(|| metadata(prepared, &spec));
+        let resume_pending = managed && prepared.resumed() && !register_later;
         // Reverse local drop order must join storage before releasing its
         // recording lease, and release the codec before that lease too,
         // including while unwinding this owner thread.
@@ -1182,8 +1183,11 @@ fn run(
             .android_screen
             .map(|c| android_screen::Mux::new(c, prepared));
         let attempt = (|| -> Result<()> {
-            capture = Some(archive.capture_lease(&recording)?);
-            archive.check_writable()?;
+            // The take owner checks storage and holds the resume reservation.
+            if !resume_pending {
+                capture = Some(archive.capture_lease(&recording)?);
+                archive.check_writable()?;
+            }
             let mut codec = factory.create(
                 spec.settings,
                 track.kind == localtake_native_core::originals::Kind::Screen,
@@ -1191,7 +1195,7 @@ fn run(
             codec.prime()?;
             let config = codec.description()?.to_vec();
             encoder = Some(codec);
-            if !register_later {
+            if !register_later && !resume_pending {
                 archive.prepare(&recording, &track)?;
             }
             store = Some(store::Owner::spawn(

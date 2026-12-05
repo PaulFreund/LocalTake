@@ -660,7 +660,7 @@ impl Drop for Worker {
 }
 fn run(
     archive: &Archive,
-    _plan: &PreparedTake,
+    plan: &PreparedTake,
     settings: Settings,
     binding: Binding,
     mailbox: &Mailbox,
@@ -693,11 +693,15 @@ fn run(
     };
     let mut capture = None;
     let attempt = (|| -> Result<()> {
-        capture = Some(archive.capture_lease(recording)?);
-        if register_later {
-            archive.check_writable()?;
-        } else {
-            archive.prepare(recording, track)?;
+        // The take owner holds an exclusive resume reservation until Start.
+        // Segment writers take their own shared lease after it is published.
+        if !plan.resumed() || register_later {
+            capture = Some(archive.capture_lease(recording)?);
+            if register_later {
+                archive.check_writable()?;
+            } else {
+                archive.prepare(recording, track)?;
+            }
         }
         {
             let mut q = mailbox.queue.lock().unwrap();

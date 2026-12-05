@@ -58,6 +58,7 @@ pub const MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RECORDING_TRACKS: usize = 16;
 const MAX_JSON: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 100_000;
+const RESUME_START: &str = ".resume-start.json";
 // With the probe disabled this expands to the original expression: no clock,
 // TLS, allocation or observer in normal media/file workers.
 #[cfg(feature = "originals-profiling")]
@@ -299,11 +300,54 @@ pub struct Archive {
     root: PathBuf,
     _lease: File,
     layout: Mutex<()>,
+    lease_gate: Mutex<()>,
 }
 /// Hold across preparation, idle capture and segment rotation. Segment writers
 /// also hold shared leases; finalization requires every capture owner to exit.
 pub struct CaptureLease {
     _lease: File,
+}
+/// An exclusive reservation of an unfinished participant recording. Dropping
+/// it before start leaves the manifest and all track files untouched.
+pub struct PendingResume<'a> {
+    archive: &'a Archive,
+    lease: File,
+    base: PathBuf,
+    recording: Recording,
+    tracks: Vec<Track>,
+}
+impl PendingResume<'_> {
+    pub fn recording(&self) -> &Recording {
+        &self.recording
+    }
+
+    pub fn start(self) -> Result<(Recording, CaptureLease)> {
+        let Self {
+            archive,
+            lease,
+            base,
+            recording,
+            tracks,
+        } = self;
+        for track in &tracks {
+            archive.prepare_track_files(&recording, track)?;
+        }
+        // The fence becomes effective when its track appears in the manifest.
+        // A crash before publishing the manifest leaves the old fence in force.
+        let first = tracks[0].track_id;
+        let parent = base.join("tracks").join(first.to_string());
+        immutable_json(&parent, RESUME_START, &first)?;
+        match replace_recording(&base, &recording) {
+            Err(OriginalError::Storage) => replace_recording(&base, &recording)?,
+            result => result?,
+        }
+        // Archive::open excludes other processes. Serialize local acquisitions
+        // across the unlock and relock so there is no gap for another owner.
+        let _gate = archive.lease_gate.lock().map_err(|_| OriginalError::Storage)?;
+        io(lease.unlock())?;
+        lease.try_lock_shared().map_err(lock_error)?;
+        Ok((recording, CaptureLease { _lease: lease }))
+    }
 }
 pub(crate) struct Staging {
     pub file: File,
@@ -371,6 +415,7 @@ impl Archive {
             root,
             _lease: lease,
             layout: Mutex::new(()),
+            lease_gate: Mutex::new(()),
         })
     }
     /// Discover metadata without hashing every original on startup. Unreadable
@@ -483,6 +528,7 @@ impl Archive {
             .read(true)
             .write(true)
             .open(path))?;
+        let _gate = self.lease_gate.lock().map_err(|_| OriginalError::Storage)?;
         if exclusive {
             file.try_lock()
         } else {
@@ -506,8 +552,11 @@ impl Archive {
     }
     pub fn prepare(&self, recording: &Recording, track: &Track) -> Result<()> {
         track.validate(recording)?;
+        let _lease =
+            self.recording_lease(recording.recording_id, recording.participant_id, false)?;
         let base = self.participant(recording.recording_id, recording.participant_id, true)?;
         immutable_json(&base, "recording.json", recording)?;
+        Self::require_writable_track(&base, recording, track.track_id)?;
         self.prepare_track_files(recording, track)
     }
 
@@ -526,6 +575,12 @@ impl Archive {
         if stored != *expected && stored != next {
             return Err(OriginalError::Conflict);
         }
+        Self::require_writable_track(&base, &stored, *expected.track_ids.last().unwrap())?;
+        // A marker from an interrupted publication belongs to a resume. A
+        // regular append must never publish it as part of the current capture.
+        if Self::starts_resume(&base, track.track_id)? {
+            return Err(OriginalError::Conflict);
+        }
         self.prepare_track_files(&next, track)?;
         if stored != next {
             replace_recording(&base, &next)?;
@@ -540,6 +595,18 @@ impl Archive {
     /// predecessor capture owners have gone. Preserve every committed file
     /// and publish the expanded manifest only after writing the new headers.
     pub fn resume_capture(&self, request: &Recording, tracks: &[Track]) -> Result<Recording> {
+        self.prepare_resume_capture(request, tracks)?
+            .start()
+            .map(|(recording, _)| recording)
+    }
+
+    /// Validate a resume before preparing its sources. Only an authenticated
+    /// start may publish the tracks and freeze writes to the previous capture.
+    pub fn prepare_resume_capture(
+        &self,
+        request: &Recording,
+        tracks: &[Track],
+    ) -> Result<PendingResume<'_>> {
         request.validate()?;
         if request.room_id.is_none_or(|id| id.is_nil())
             || request.purpose.as_deref() != Some("recording")
@@ -552,8 +619,7 @@ impl Archive {
         }
         let (id, participant) = (request.recording_id, request.participant_id);
         let base = self.participant(id, participant, false)?;
-        let _lease = self.recording_lease(id, participant, true)?;
-        let _layout = self.layout.lock().map_err(|_| OriginalError::Storage)?;
+        let lease = self.recording_lease(id, participant, true)?;
         let previous: Recording = read_json(&base.join("recording.json"))?;
         if previous.recording_id != id
             || previous.participant_id != participant
@@ -567,12 +633,13 @@ impl Archive {
         {
             return Err(OriginalError::Conflict);
         }
-        let next = Self::recording_with_tracks(&previous, tracks)?;
-        for track in tracks {
-            self.prepare_track_files(&next, track)?;
-        }
-        replace_recording(&base, &next)?;
-        Ok(next)
+        Ok(PendingResume {
+            archive: self,
+            lease,
+            base,
+            recording: Self::recording_with_tracks(&previous, tracks)?,
+            tracks: tracks.to_vec(),
+        })
     }
 
     fn recording_with_tracks(expected: &Recording, tracks: &[Track]) -> Result<Recording> {
@@ -640,11 +707,36 @@ impl Archive {
         if !stored.track_ids.starts_with(&recording.track_ids) {
             return Err(OriginalError::Conflict);
         }
+        Self::require_writable_track(&base, &stored, track.track_id)?;
         stored.track_ids.truncate(recording.track_ids.len());
         if stored != *recording {
             return Err(OriginalError::Conflict);
         }
         self.prepare_track_files(recording, track)
+    }
+    pub(crate) fn require_writable_track(
+        base: &Path,
+        recording: &Recording,
+        track_id: Uuid,
+    ) -> Result<()> {
+        let index = recording
+            .track_ids
+            .iter()
+            .position(|&id| id == track_id)
+            .ok_or(OriginalError::Conflict)?;
+        for id in &recording.track_ids[index + 1..] {
+            if Self::starts_resume(base, *id)? {
+                return Err(OriginalError::Conflict);
+            }
+        }
+        Ok(())
+    }
+    fn starts_resume(base: &Path, track_id: Uuid) -> Result<bool> {
+        io(base
+            .join("tracks")
+            .join(track_id.to_string())
+            .join(RESUME_START)
+            .try_exists())
     }
     pub(crate) fn staging(
         &self,
@@ -984,7 +1076,14 @@ impl Archive {
             sync_directory(dir)?;
         }
         verify(&final_path, segment.byte_length, &segment.sha256)?;
-        self.prepare(recording, track)?;
+        // Recovery already holds the participant lease, which can be
+        // exclusive. It may repair receipts for older captures whose segments
+        // were finalized before the resume.
+        let base = self.participant(recording.recording_id, recording.participant_id, false)?;
+        if read_json::<Recording>(&base.join("recording.json"))? != *recording {
+            return Err(OriginalError::Conflict);
+        }
+        self.prepare_track_files(recording, track)?;
         let repaired = !dir
             .join(segment.receipt_name())
             .try_exists()
