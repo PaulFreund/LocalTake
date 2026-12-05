@@ -1138,7 +1138,10 @@ export class StudioRuntime extends EventTarget {
       throw new Error(
         "Dieser Browser bietet keine direkte Ordnerauswahl an. Bitte Desktop-Chrome oder Edge über HTTPS oder localhost verwenden.",
       );
-    const recovery = this.recoveryNeedingFolder ? this.takeRecovery : null;
+    const recoveryAtPick =
+      this.currentRecoveryTake()?.phase === "recording"
+        ? this.takeRecovery
+        : null;
     this.beginStorageChange();
     this.notice = "Aufnahmeordner im Auswahldialog wählen …";
     this.changed();
@@ -1151,11 +1154,15 @@ export class StudioRuntime extends EventTarget {
       this.notice = `Ordner „${root.name}“ gewählt. Schreibzugriff wird geprüft …`;
       this.changed();
       const store = new LocalStore(root);
-      if (
-        recovery &&
-        this.takeRecovery === recovery &&
+      stage = `Schreibtest für „${root.name}“`;
+      await this.checkFolder(store);
+      const recovery =
         this.currentRecoveryTake()?.phase === "recording"
-      ) {
+          ? this.takeRecovery
+          : this.takeRecovery === recoveryAtPick
+            ? recoveryAtPick
+            : null;
+      if (recovery) {
         stage = "Originalordner für die Wiederaufnahme prüfen";
         const status = await this.checkRecoveryArchive(store, recovery);
         if (status !== "open")
@@ -1165,8 +1172,6 @@ export class StudioRuntime extends EventTarget {
               : "Der Ordner enthält keine verifizierten offenen Originale für diesen Take.",
           );
       }
-      stage = `Schreibtest für „${root.name}“`;
-      await this.checkFolder(store);
       stage = `Merken von „${root.name}“ für den nächsten Besuch`;
       this.notice = `Schreibzugriff geprüft. Ordnerwahl für den nächsten Besuch merken …`;
       this.changed();
@@ -2205,7 +2210,9 @@ export class StudioRuntime extends EventTarget {
         const originals =
           inventory ??
           (await scoped
-            .scan(request.recordingId, request.participantId)
+            .scan(request.recordingId, request.participantId, {
+              firstVerifiedSegment: true,
+            })
             .catch((error: unknown) => {
               if ((error as Error).name === "NotFoundError") return null;
               throw error;
@@ -2722,6 +2729,7 @@ export class StudioRuntime extends EventTarget {
   }
   async resumeRecording() {
     const take = this.interruptedTake;
+    const recovery = this.takeRecovery;
     const credentials = this.room.credentials;
     const blocked = this.resumeBlocked;
     if (blocked) throw new Error(blocked);
@@ -2786,6 +2794,12 @@ export class StudioRuntime extends EventTarget {
       }
     } catch (error) {
       await session.stop();
+      if (recovery && this.takeRecovery === recovery) {
+        recovery.verifiedStore = undefined;
+        void this.inspectRecoveryOriginals(true).catch((cause) =>
+          this.report(cause),
+        );
+      }
       if ((error as Error).name !== "AbortError") throw error;
     } finally {
       if (this.preparation === preparation) {

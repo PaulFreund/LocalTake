@@ -6,8 +6,13 @@ import {
   type CaptureSource,
   type Quality,
 } from "../capture/manager.js";
-import { LocalStore, holdOriginals } from "../storage/store.js";
+import {
+  LocalStore,
+  UnfinishedRecordingUnavailableError,
+  holdOriginals,
+} from "../storage/store.js";
 import { SessionClock } from "../core/clock.js";
+import { backgroundStorage } from "../storage/activity.js";
 import { storageDeadline } from "../storage/deadline.js";
 import type {
   RecordingMeta,
@@ -440,6 +445,31 @@ export class RecordingSession extends EventTarget {
     resumeAt: () => number,
     failures: ReadonlyMap<string, string>,
   ) {
+    resumeAt();
+    await backgroundStorage(
+      [this.store.root],
+      "Originalsegmente vor der Wiederaufnahme prüfen",
+      async (activity) => {
+        const store = this.store.withActivity(activity);
+        const originals = await store.scan(
+          previous.recordingId,
+          previous.participantId,
+          { firstVerifiedSegment: true },
+        );
+        activity.check();
+        if (originals.incompleteRead && !originals.segments.length)
+          throw new Error(
+            "Die Originalsegmente sind gerade nicht vollständig lesbar.",
+          );
+        if (
+          !originals.segments.some((segment) =>
+            previous.trackIds.includes(segment.trackId),
+          )
+        )
+          throw new UnfinishedRecordingUnavailableError();
+      },
+    );
+    this.checkOpen();
     resumeAt();
     const additions = this.sources.map((source) => source.id);
     try {

@@ -1636,6 +1636,7 @@ export class LocalStore {
   async scan(
     recordingId: string,
     participantId: string,
+    { firstVerifiedSegment = false } = {},
   ): Promise<ScannedInventory> {
     const base = await this.participant(recordingId, participantId);
     const recording = recordingMetaSchema.parse(
@@ -1773,6 +1774,10 @@ export class LocalStore {
                 (await sha256(media)) !== segment.sha256
               )
                 throw new Error("Prüfsumme oder Dateigröße stimmt nicht.");
+              if (firstVerifiedSegment) {
+                result.segments.push(segment);
+                return result;
+              }
               receipts.push(segment);
             } catch (error) {
               noteIncompleteRead(error);
@@ -1817,6 +1822,7 @@ export class LocalStore {
         result.issues.push(`Spur ${trackId}: ${String(error)}`);
       }
     }
+    if (firstVerifiedSegment) return result;
     for (const file of await this.auxiliary(recording))
       if (file.issue) result.issues.push(file.issue);
     try {
