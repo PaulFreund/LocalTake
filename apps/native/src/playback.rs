@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -38,7 +38,10 @@ mod route;
 mod windows;
 pub(crate) const RATE: u32 = 48_000;
 const MAX_SAMPLES: usize = 5760; // largest permitted Opus packet, 120 ms
+const MIN_SAMPLES: usize = 120;
 const MAX_CONCEALMENT_SAMPLES: usize = 960; // one 20 ms RTP interval
+const REORDER_WINDOW: Duration = Duration::from_millis(20);
+const MAX_AGE: Duration = Duration::from_millis(200);
 const PCM: usize = 9600; // at most 200 ms decoded mono per peer
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 
@@ -148,12 +151,24 @@ struct Peer {
     decoder: Decoder,
     buffer: playout::Buffer,
     next: Option<ExpectedPacket>,
+    pending: Option<Packet>,
 }
 #[derive(Clone, Copy)]
 struct ExpectedPacket {
     sequence: u16,
     timestamp: u32,
-    previous_frames: usize,
+}
+impl ExpectedPacket {
+    fn distance(self, packet: &Packet) -> u16 {
+        packet.sequence.wrapping_sub(self.sequence)
+    }
+    fn missing_frames(self, packet: &Packet) -> Option<usize> {
+        let frames = packet.timestamp.wrapping_sub(self.timestamp) as usize;
+        (self.distance(packet) == 1
+            && (MIN_SAMPLES..=MAX_SAMPLES).contains(&frames)
+            && frames.is_multiple_of(MIN_SAMPLES))
+        .then_some(frames)
+    }
 }
 impl Peer {
     fn new(stream: Uuid) -> Result<Self> {
@@ -163,30 +178,95 @@ impl Peer {
                 .map_err(|_| "Opus-Dekoder nicht verfügbar.")?,
             buffer: playout::Buffer::default(),
             next: None,
+            pending: None,
         })
     }
-    fn push(&mut self, packet: Packet, mut observe: impl FnMut(u32, &[f32])) -> Result<()> {
-        if packet.received.elapsed() > Duration::from_millis(200) {
+    fn update(
+        &mut self,
+        packets: Vec<Packet>,
+        now: Instant,
+        quantum: usize,
+        mut observe: impl FnMut(u32, &[f32]),
+    ) -> Result<()> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| now.saturating_duration_since(p.received) > MAX_AGE)
+        {
+            self.pending = None;
+        }
+        for packet in packets {
+            if now.saturating_duration_since(packet.received) <= MAX_AGE {
+                self.queue_packet(packet, &mut observe)?;
+            }
+        }
+        // A missing packet gets time from the existing reserve only. Commit
+        // the gap before it would prevent the current output quantum.
+        if self.pending.as_ref().is_some_and(|packet| {
+            now.saturating_duration_since(packet.received) >= REORDER_WINDOW
+                || self.buffer.needs_frames(now, quantum)
+        }) {
+            let packet = self.pending.take().unwrap();
+            self.decode_packet(packet, &mut observe)?;
+        }
+        Ok(())
+    }
+    fn queue_packet(
+        &mut self,
+        packet: Packet,
+        observe: &mut impl FnMut(u32, &[f32]),
+    ) -> Result<()> {
+        if let Some(next) = self.next {
+            let distance = next.distance(&packet);
+            if distance >= 0x8000
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.sequence == packet.sequence)
+            {
+                return Ok(());
+            }
+            if let Some(pending) = self.pending.take() {
+                if distance == 0 {
+                    self.decode_packet(packet, &mut *observe)?;
+                    return self.decode_packet(pending, observe);
+                }
+                self.decode_packet(pending, &mut *observe)?;
+            }
+            if self
+                .next
+                .is_some_and(|next| next.missing_frames(&packet).is_some())
+            {
+                self.pending = Some(packet);
+                return Ok(());
+            }
+        }
+        self.decode_packet(packet, observe)
+    }
+    fn decode_packet(
+        &mut self,
+        packet: Packet,
+        mut observe: impl FnMut(u32, &[f32]),
+    ) -> Result<()> {
+        if self
+            .next
+            .is_some_and(|next| next.distance(&packet) >= 0x8000)
+        {
             return Ok(());
         }
         let count = opusic_c::utils::get_nb_samples(&packet.bytes, SampleRate::Hz48000)
             .map_err(|_| "Opus-Paket ungültig.")?;
-        if !(120..=MAX_SAMPLES).contains(&count) {
+        if !(MIN_SAMPLES..=MAX_SAMPLES).contains(&count) {
             return Err("Opus-Paketdauer ungültig.");
         }
         let mut concealed = None;
         if let Some(next) = self.next {
-            let delta = packet.sequence.wrapping_sub(next.sequence);
-            if delta >= 0x8000 {
-                return Ok(());
-            }
-            if delta != 0 || packet.timestamp != next.timestamp {
-                if delta == 1
-                    && next.previous_frames <= MAX_CONCEALMENT_SAMPLES
-                    && packet.timestamp.wrapping_sub(next.timestamp) == next.previous_frames as u32
+            if next.distance(&packet) != 0 || packet.timestamp != next.timestamp {
+                if let Some(frames) = next.missing_frames(&packet)
+                    && frames <= MAX_CONCEALMENT_SAMPLES
                 {
                     concealed = self
-                        .decode_mono(&[], next.previous_frames)
+                        .decode_mono(&[], frames)
                         .ok()
                         .map(|mono| (next.timestamp, mono));
                 }
@@ -206,7 +286,6 @@ impl Peer {
         self.next = Some(ExpectedPacket {
             sequence: packet.sequence.wrapping_add(1),
             timestamp: packet.timestamp.wrapping_add(count as u32),
-            previous_frames: count,
         });
         Ok(())
     }
@@ -243,6 +322,8 @@ impl Mixer {
         &mut self,
         audio: &Audio,
         batches: Vec<Batch>,
+        now: Instant,
+        quantum: usize,
         mut observe: impl FnMut(Uuid, u32, &[f32]),
     ) {
         self.peers.retain(|peer, current| {
@@ -263,26 +344,24 @@ impl Mixer {
                 }
             }
             let current = self.peers.get_mut(&batch.peer).unwrap();
-            for packet in batch.packets {
-                if current
-                    .push(packet, |at, values| observe(batch.peer, at, values))
-                    .is_err()
-                {
-                    current.buffer = playout::Buffer::default();
-                    audio.stream_failed(batch.peer, batch.stream);
-                    break;
-                }
+            if current
+                .update(batch.packets, now, quantum, |at, values| {
+                    observe(batch.peer, at, values)
+                })
+                .is_err()
+            {
+                self.peers.remove(&batch.peer);
+                audio.stream_failed(batch.peer, batch.stream);
             }
         }
     }
     #[cfg(test)]
     fn render(&mut self, count: usize) -> Vec<f32> {
-        self.render_timed(count).samples
+        self.render_timed(Instant::now(), count).samples
     }
-    fn render_timed(&mut self, count: usize) -> Rendered {
+    fn render_timed(&mut self, now: Instant, count: usize) -> Rendered {
         let mut output = vec![0.; count];
         let mut voices = vec![0u8; count];
-        let now = std::time::Instant::now();
         let mut spans = Vec::with_capacity(port::PEERS);
         for (id, peer) in &mut self.peers {
             if let Some(window) = peer.buffer.mix_timed(now, &mut output, &mut voices) {
@@ -375,8 +454,9 @@ impl Worker {
                         let Some(batches) = audio.take(revision) else {
                             break;
                         };
-                        mixer.update(&audio, batches, |_, _, _| {});
-                        let values = mixer.render_timed(count);
+                        let now = Instant::now();
+                        mixer.update(&audio, batches, now, count, |_, _, _| {});
+                        let values = mixer.render_timed(now, count);
                         if !audio.current(revision) || stopped.stopped() {
                             break;
                         }

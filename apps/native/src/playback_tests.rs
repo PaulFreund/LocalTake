@@ -23,28 +23,32 @@ fn packet(sequence: u16, timestamp: u32, bytes: Vec<u8>) -> Packet {
 fn decoder_conceals_single_loss_across_wrap_and_resets_larger_gaps() {
     let mut peer = Peer::new(Uuid::new_v4()).unwrap();
     let bytes = encoded();
-    peer.push(packet(u16::MAX, u32::MAX - 479, bytes.clone()), |_, v| {
-        assert_eq!(v.len(), 960)
-    })
-    .unwrap();
+    let update = |peer: &mut Peer, input, observe: fn(u32, &[f32])| {
+        peer.update(vec![input], Instant::now(), 640, observe)
+            .unwrap();
+    };
+    update(
+        &mut peer,
+        packet(u16::MAX, u32::MAX - 479, bytes.clone()),
+        |_, v| assert_eq!(v.len(), 960),
+    );
     assert_eq!(
         peer.next.map(|next| (next.sequence, next.timestamp)),
         Some((0, 480))
     );
-    peer.push(packet(u16::MAX, u32::MAX - 479, bytes.clone()), |_, _| {
-        panic!("duplicate")
-    })
-    .unwrap();
+    update(
+        &mut peer,
+        packet(u16::MAX, u32::MAX - 479, vec![0xff]),
+        |_, _| panic!("duplicate"),
+    );
     assert_eq!(peer.buffer.len(), 960);
-    peer.push(packet(1, 1440, bytes.clone()), |timestamp, _| {
+    update(&mut peer, packet(1, 1440, bytes.clone()), |timestamp, _| {
         assert_eq!(timestamp, 1440)
-    })
-    .unwrap();
+    });
     assert_eq!(peer.buffer.len(), 2880);
-    peer.push(packet(0, 480, bytes.clone()), |_, _| {
+    update(&mut peer, packet(0, 480, bytes.clone()), |_, _| {
         panic!("arrived after concealment")
-    })
-    .unwrap();
+    });
     assert_eq!(peer.buffer.len(), 2880);
     let mut output = [0.0; 640];
     let mut voices = [0; 640];
@@ -54,23 +58,149 @@ fn decoder_conceals_single_loss_across_wrap_and_resets_larger_gaps() {
         .unwrap();
     assert!(window.last.sender_time.is_none());
     assert!(voices.iter().all(|count| *count == 1));
-    peer.push(packet(5, 5280, bytes.clone()), |_, _| {})
-        .unwrap();
+    update(&mut peer, packet(5, 5280, bytes.clone()), |_, _| {});
     assert_eq!(peer.buffer.len(), 960);
     for n in 6..40 {
-        peer.push(
+        update(
+            &mut peer,
             packet(n, 1440 + u32::from(n - 1) * 960, bytes.clone()),
             |_, _| {},
-        )
-        .unwrap();
+        );
         assert!(peer.buffer.len() <= playout::CAPACITY);
     }
     let before = peer.buffer.len();
     let mut stale = packet(40, 0, bytes);
     stale.received -= Duration::from_secs(1);
-    peer.push(stale, |_, _| panic!("stale")).unwrap();
+    update(&mut peer, stale, |_, _| panic!("stale"));
     assert_eq!(peer.buffer.len(), before);
-    assert!(peer.push(packet(40, 0, vec![0xff]), |_, _| {}).is_err());
+    assert!(
+        peer.update(
+            vec![packet(40, 0, vec![0xff])],
+            Instant::now(),
+            640,
+            |_, _| {}
+        )
+        .is_err()
+    );
+}
+#[derive(Clone, Copy)]
+enum Arrival {
+    Ordered,
+    Swapped,
+    Lost,
+    Late,
+}
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PlaybackMeasurement {
+    first_output_ms: Option<u128>,
+    real_frames: usize,
+    concealed_frames: usize,
+    silent_frames_after_start: usize,
+    restarts: usize,
+}
+fn measure_playback(quantum: usize, arrival: Arrival, reorder: bool) -> PlaybackMeasurement {
+    const PACKETS: u16 = 16;
+    // Both RTP counters wrap at the packet whose arrival is varied.
+    const SWAPPED: u16 = 6;
+    const SEQUENCE: u16 = (u16::MAX - SWAPPED) + 1;
+    const TIMESTAMP: u32 = u32::MAX - (SWAPPED as u32 * 960 - 1);
+    let start = Instant::now();
+    let bytes = encoded();
+    let mut packets = (0..PACKETS)
+        .filter_map(|index| {
+            let delay = match (index == SWAPPED, arrival) {
+                (true, Arrival::Swapped) => 22,
+                (true, Arrival::Late) => 50,
+                (true, Arrival::Lost) => return None,
+                _ => 0,
+            };
+            Some(Packet {
+                sequence: SEQUENCE.wrapping_add(index),
+                timestamp: TIMESTAMP.wrapping_add(u32::from(index) * 960),
+                bytes: bytes.clone(),
+                received: start + Duration::from_millis(u64::from(index) * 20 + delay),
+                sender_time: None,
+            })
+        })
+        .collect::<Vec<_>>();
+    packets.sort_by_key(|packet| packet.received);
+    let mut packets = packets.into_iter().peekable();
+    let mut peer = Peer::new(Uuid::new_v4()).unwrap();
+    let mut result = PlaybackMeasurement::default();
+    let mut last_played = false;
+    let recover_all = reorder && matches!(arrival, Arrival::Ordered | Arrival::Swapped);
+    let mut next_timestamp = TIMESTAMP;
+    let mut output = vec![0.; quantum];
+    let mut voices = vec![0; quantum];
+    for played in (0..=usize::from(PACKETS) * 960).step_by(quantum) {
+        let time = Duration::from_nanos(played as u64 * 1_000_000_000 / u64::from(RATE));
+        let now = start + time;
+        let mut batch = Vec::new();
+        while packets.peek().is_some_and(|packet| packet.received <= now) {
+            batch.push(packets.next().unwrap());
+        }
+        let before = peer.buffer.len();
+        let mut real = 0;
+        let mut observe = |timestamp, values: &[f32]| {
+            if recover_all {
+                assert_eq!(timestamp, next_timestamp);
+                next_timestamp = next_timestamp.wrapping_add(values.len() as u32);
+            }
+            real += values.len();
+        };
+        if reorder {
+            peer.update(batch, now, quantum, &mut observe).unwrap();
+        } else {
+            // Eager decoding reproduces the previous behavior for 20 ms frames.
+            for packet in batch {
+                peer.decode_packet(packet, &mut observe).unwrap();
+            }
+        }
+        result.real_frames += real;
+        result.concealed_frames += peer.buffer.len() - before - real;
+        output.fill(0.);
+        voices.fill(0);
+        let playing = peer
+            .buffer
+            .mix_timed(now, &mut output, &mut voices)
+            .is_some();
+        if playing {
+            result.restarts += usize::from(result.first_output_ms.is_some() && !last_played);
+            result.first_output_ms.get_or_insert(time.as_millis());
+        } else if result.first_output_ms.is_some() {
+            result.silent_frames_after_start += quantum;
+        }
+        last_played = playing;
+    }
+    assert!(packets.next().is_none());
+    result
+}
+#[test]
+fn reordered_opus_recovers_real_frames_at_the_same_output_delay() {
+    for (quantum, startup) in [(480, 40), (640, 40), (720, 45)] {
+        let clean = measure_playback(quantum, Arrival::Ordered, true);
+        assert_eq!(clean, measure_playback(quantum, Arrival::Ordered, false));
+        let reordered = measure_playback(quantum, Arrival::Swapped, true);
+        let eager = measure_playback(quantum, Arrival::Swapped, false);
+        let lost = measure_playback(quantum, Arrival::Lost, true);
+        let late = measure_playback(quantum, Arrival::Late, true);
+        assert_eq!(clean, reordered);
+        assert_eq!(lost, late);
+        for result in [&clean, &reordered, &eager, &lost] {
+            assert_eq!(result.first_output_ms, Some(startup));
+            assert_eq!(result.silent_frames_after_start, 0);
+            assert_eq!(result.restarts, 0);
+        }
+        assert_eq!(
+            (reordered.real_frames, reordered.concealed_frames),
+            (15360, 0)
+        );
+        assert_eq!((eager.real_frames, eager.concealed_frames), (14400, 960));
+        assert_eq!((lost.real_frames, lost.concealed_frames), (14400, 960));
+        println!(
+            "quantum={quantum} startup_ms={startup} clean={clean:?} reordered={reordered:?} eager={eager:?} lost={lost:?} late={late:?}"
+        );
+    }
 }
 #[test]
 fn mixer_uses_current_streams_and_finite_normalized_mono_only() {
@@ -86,9 +216,13 @@ fn mixer_uses_current_streams_and_finite_normalized_mono_only() {
     for source in &sources {
         source.packet(0, 0, &bytes);
     }
-    mixer.update(&audio, audio.take(rev).unwrap(), |_, _, v| {
-        assert_eq!(v.len(), 960)
-    });
+    mixer.update(
+        &audio,
+        audio.take(rev).unwrap(),
+        Instant::now(),
+        960,
+        |_, _, v| assert_eq!(v.len(), 960),
+    );
     assert!(
         mixer.render(960).iter().all(|v| *v == 0.),
         "priming must not play a partial reserve"
@@ -99,14 +233,20 @@ fn mixer_uses_current_streams_and_finite_normalized_mono_only() {
         }
     }
     let mut count = 0;
-    mixer.update(&audio, audio.take(rev).unwrap(), |_, _, v| {
-        count += v.len();
-        assert!(v.iter().all(|v| v.is_finite() && v.abs() <= 1.));
-    });
+    mixer.update(
+        &audio,
+        audio.take(rev).unwrap(),
+        Instant::now(),
+        960,
+        |_, _, v| {
+            count += v.len();
+            assert!(v.iter().all(|v| v.is_finite() && v.abs() <= 1.));
+        },
+    );
     assert_eq!(count, 3 * 7 * 960);
     for n in 0..8u16 {
         reference
-            .push(packet(n, u32::from(n) * 960, bytes.clone()), |_, _| {})
+            .decode_packet(packet(n, u32::from(n) * 960, bytes.clone()), |_, _| {})
             .unwrap();
     }
     let mut expected = vec![0.; 960];
@@ -114,7 +254,7 @@ fn mixer_uses_current_streams_and_finite_normalized_mono_only() {
     reference
         .buffer
         .mix(std::time::Instant::now(), &mut expected, &mut voices);
-    let rendered = mixer.render_timed(960);
+    let rendered = mixer.render_timed(Instant::now(), 960);
     assert_eq!(rendered.spans.len(), 3);
     for span in &rendered.spans {
         assert_eq!(span.first.timestamp, 24);
@@ -131,7 +271,13 @@ fn mixer_uses_current_streams_and_finite_normalized_mono_only() {
         "identical sources must retain one-source amplitude"
     );
     drop(sources);
-    mixer.update(&audio, audio.take(rev).unwrap(), |_, _, _| {});
+    mixer.update(
+        &audio,
+        audio.take(rev).unwrap(),
+        Instant::now(),
+        960,
+        |_, _, _| {},
+    );
     assert!(mixer.peers.is_empty() && mixer.render(960).iter().all(|v| *v == 0.));
 }
 #[test]

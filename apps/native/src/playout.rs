@@ -1,5 +1,5 @@
 //! Disposable mono playout: adaptive reserve and slow relative clock correction.
-use super::RATE;
+use super::{MAX_AGE, RATE};
 use localtake_native_core::media_clock::{SampleTime, SenderTime};
 #[path = "playout_time.rs"]
 mod source_time;
@@ -8,11 +8,7 @@ pub(super) struct Window {
     pub(super) last: SampleTime,
     pub(super) received: Instant,
 }
-use std::{
-    collections::VecDeque,
-    sync::OnceLock,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, sync::OnceLock, time::Instant};
 pub(super) const RADIUS: usize = 24;
 const HISTORY: usize = 2 * RADIUS;
 pub(super) const CAPACITY: usize = 9600 + HISTORY;
@@ -56,8 +52,9 @@ impl Timing {
         if let Some((previous, received)) = self.arrival {
             let ticks = timestamp.wrapping_sub(previous) as i32;
             if ticks > 0 {
-                let elapsed =
-                    at.saturating_duration_since(received).as_secs_f64() * f64::from(RATE);
+                let elapsed = (at.saturating_duration_since(received).as_secs_f64()
+                    - received.saturating_duration_since(at).as_secs_f64())
+                    * f64::from(RATE);
                 // RFC3550's smoothing formula, only for the contiguous accepted
                 // packets in this decoder. This is not an RTCP report counter.
                 let deviation = (elapsed - f64::from(ticks)).abs().min(f64::from(RATE));
@@ -140,16 +137,18 @@ impl Buffer {
         self.timing.ratio = 1.;
     }
     fn expire(&mut self, now: Instant) {
-        let mut changed = false;
-        while self
-            .spans
-            .front()
-            .is_some_and(|s| now.saturating_duration_since(s.received) > Duration::from_millis(200))
-        {
-            self.discard(self.spans.front().unwrap().frames);
-            changed = true;
+        // Packet reordering can put an older arrival behind a newer one.
+        // Drop through the last expired span to keep the PCM contiguous.
+        let mut frames = 0;
+        let mut expired = 0;
+        for span in &self.spans {
+            frames += span.frames;
+            if now.saturating_duration_since(span.received) > MAX_AGE {
+                expired = frames;
+            }
         }
-        if changed {
+        if expired > 0 {
+            self.discard(expired);
             self.rebuffer();
             if self.values.is_empty() {
                 *self = Self::default();
@@ -212,6 +211,25 @@ impl Buffer {
         });
         true
     }
+    fn priming_frames(&self, count: usize) -> usize {
+        (HISTORY + count + self.timing.target()).min(CAPACITY)
+    }
+    fn quantum_frames(&self, count: usize) -> (usize, usize) {
+        let ratio = self.timing.ratio;
+        let end = (self.position + (count - 1) as f64 * ratio).floor() as usize + 1;
+        let next = (self.position + count as f64 * ratio).floor() as usize;
+        (end.max(next), next - HISTORY)
+    }
+    pub(super) fn needs_frames(&mut self, now: Instant, count: usize) -> bool {
+        debug_assert!(count > 0);
+        self.expire(now);
+        let needed = if self.playing {
+            self.quantum_frames(count).0
+        } else {
+            self.priming_frames(count)
+        };
+        self.values.len() < needed
+    }
     #[cfg(test)]
     pub(super) fn mix(&mut self, now: Instant, output: &mut [f32], contributors: &mut [u8]) {
         let _ = self.mix_timed(now, output, contributors);
@@ -229,16 +247,15 @@ impl Buffer {
         self.expire(now);
         let count = output.len();
         if !self.playing {
-            let needed = (HISTORY + count + self.timing.target()).min(CAPACITY);
+            let needed = self.priming_frames(count);
             if self.values.len() < needed {
                 return None;
             }
             self.playing = true;
         }
         let ratio = self.timing.ratio;
-        let required = (self.position + (count - 1) as f64 * ratio).floor() as usize + 1;
-        let consumed = (self.position + count as f64 * ratio).floor() as usize - HISTORY;
-        if required > self.values.len() || consumed > self.values.len().saturating_sub(HISTORY) {
+        let (required, consumed) = self.quantum_frames(count);
+        if required > self.values.len() {
             self.playing = false;
             self.position = HISTORY as f64;
             self.timing.underrun();

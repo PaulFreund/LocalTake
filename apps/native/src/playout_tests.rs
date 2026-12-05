@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 fn mixed(buffer: &mut Buffer, now: Instant, count: usize) -> (Vec<f32>, Vec<u8>) {
     let mut output = vec![0.; count];
     let mut voices = vec![0; count];
@@ -20,6 +21,19 @@ fn primes_whole_reserve_expires_idle_pcm_and_never_pads_filter_edges() {
     assert!(voices.iter().all(|n| *n == 0));
     assert_eq!(b.len(), 0);
     assert!(!b.playing && b.timing.arrival.is_none());
+}
+#[test]
+fn out_of_order_arrival_cannot_hide_expired_pcm_behind_a_fresh_span() {
+    let now = Instant::now();
+    let mut buffer = Buffer::default();
+    buffer.push(&[0.1; 960], 0, now + Duration::from_millis(100));
+    buffer.push(&[0.2; 960], 960, now);
+    buffer.push(&[0.3; 960], 1920, now + Duration::from_millis(160));
+    assert_eq!(buffer.len(), 2880);
+    let (_, voices) = mixed(&mut buffer, now + Duration::from_millis(201), 480);
+    assert!(voices.iter().all(|voice| *voice == 0));
+    assert_eq!(buffer.len(), 960);
+    assert_eq!(buffer.spans.front().unwrap().clock.timestamp, 1920);
 }
 #[test]
 fn bounded_overflow_keeps_recent_pcm_and_supports_full_backend_quantum() {
