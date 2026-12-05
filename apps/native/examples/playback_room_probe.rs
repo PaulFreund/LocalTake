@@ -6,6 +6,8 @@ mod frontend;
 #[path = "support/playback_output.rs"]
 mod synthetic_playback;
 use frontend::{media_recorder, playback};
+#[cfg(windows)]
+use frontend::{devices, mmcss, video_source};
 use localtake_native_core::{Command, Snapshot, Store};
 use serde_json::{Value, json};
 use std::{
