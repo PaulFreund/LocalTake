@@ -35,7 +35,7 @@ async fn prepared(
         label: "Bildschirm 1".into(),
     }];
     let mut take = Take::default();
-    take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+    take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
     let tracks = take.tracks().unwrap().unwrap();
     assert!(matches!(tracks[0], media_take::TrackSpec::Screen { .. }));
     let writer = media_take::Take::prepare(

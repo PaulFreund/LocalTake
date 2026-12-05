@@ -309,7 +309,7 @@ async fn held_take(
         })
         .collect::<Vec<_>>();
     let mut take = Take::default();
-    take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+    take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
     while !take
         .slots
         .iter()
@@ -1212,7 +1212,7 @@ mod handoff {
             live_source: None,
             label: "blocked".into(),
         }];
-        assert!(take.begin(next, Quality::P720, &specs).is_err());
+        assert!(take.begin(next, Quality::P720, &specs, None).is_err());
         assert!(take.plan.is_none());
     }
 }

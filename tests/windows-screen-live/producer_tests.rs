@@ -95,7 +95,7 @@ fn native_screen_live_static_pause_original_handover_and_failure_isolation() {
         assert!(!selected.busy() && !screen.state().active);
         let archive = Arc::new(Archive::open(&root.join("archive")).unwrap());
         let mut take = Take::default(); take.screen_handle = Some(screen.clone());
-        take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+        take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
         let writer = media_take::Take::prepare(archive.clone(), plan.clone(), "Synthetic Screen live".into(), take.tracks().unwrap().unwrap()).await.unwrap();
         take.attach(writer, &camera, &Default::default()).unwrap();
         tokio::time::timeout(Duration::from_secs(7), async {

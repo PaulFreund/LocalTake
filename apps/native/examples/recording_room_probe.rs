@@ -145,11 +145,14 @@ fn synthetic_idle_audio(control: audio_source::Control, tone_hz: u32) -> audio_s
         return Ok(());
     };
     let at = std::time::Instant::now();
+    let origin = control.plan.origin();
+    let room_first = (at.duration_since(origin).as_nanos() * 44100 + 500_000_000) / 1_000_000_000;
+    let room_first = u64::try_from(room_first).map_err(|_| audio_source::Error::Timestamp)?;
     let qpc = 12_000_000_000;
     let mut timeline = audio_source::LiveTimeline::new(
-        control.plan.origin(),
+        origin,
         format,
-        audio_source::Correlation::new(control.plan.origin(), at, qpc, at)?,
+        audio_source::Correlation::new(origin, at, qpc, at)?,
         observer,
     )?;
     if !control.running()? {
@@ -162,9 +165,9 @@ fn synthetic_idle_audio(control: audio_source::Control, tone_hz: u32) -> audio_s
         }
         let bytes = (position..position + 441)
             .flat_map(|n| {
-                let v = (2. * std::f64::consts::PI * f64::from(tone_hz) * n as f64 / 44100.).sin()
-                    as f32
-                    * 0.3;
+                let phase = 2. * std::f64::consts::PI * f64::from(tone_hz) * (room_first + n) as f64
+                    / 44100.;
+                let v = phase.sin() as f32 * 0.3;
                 [v, -v * 0.5].into_iter().flat_map(f32::to_le_bytes)
             })
             .collect::<Vec<_>>();

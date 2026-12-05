@@ -76,7 +76,7 @@ impl Fixture {
         }
         let mut take = Take::default();
         take.screen_handle = screen;
-        take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+        take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
         let tracks = take.tracks().unwrap().unwrap();
         assert!(matches!(
             tracks[0],

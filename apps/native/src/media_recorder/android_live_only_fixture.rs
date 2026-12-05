@@ -61,7 +61,7 @@ pub(crate) async fn record(
     let root = tempfile::tempdir().unwrap();
     let archive = Arc::new(Archive::open(root.path()).unwrap());
     let mut take = Take::default();
-    take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+    take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while take.tracks().unwrap().is_none() {
             changed(&mut take.slots).await;

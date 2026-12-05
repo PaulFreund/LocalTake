@@ -268,7 +268,7 @@ async function verifyOriginal(take,variant){
     const stereo=track.label.endsWith('1'),rate=stereo?44100:48000,channels=stereo?2:1;
     assert.equal(track.sampleRate,rate);assert.equal(track.channels,channels);const pcm=wav(bytes,rate,channels);assert.equal(pcm.length,segment.sampleCount*channels*4);
     for(let n=0;n<segment.sampleCount;n++){
-     const p=offset+n,expected=stereo?Math.fround(Math.fround(Math.sin(2*Math.PI*(variant?990:660)*p/44100))*Math.fround(.3)):(p%257)/256-.5;
+      const p=offset+n,expected=stereo?Math.fround(Math.fround(Math.sin(2*Math.PI*(variant?990:660)*(segment.sampleStart+n)/44100))*Math.fround(.3)):(p%257)/256-.5;
      const v=pcm.readFloatLE(n*channels*4);assert(Math.abs(v-expected)<1e-7);if(stereo)assert.equal(pcm.readFloatLE((n*2+1)*4),-v*.5);
     }
     offset+=segment.sampleCount;samples+=segment.sampleCount;
@@ -316,7 +316,7 @@ try{
   const claims=JSON.parse(Buffer.from(credentials.token.split('.')[0],'base64url'));claims.participantId=credentials.participantId;const payload=Buffer.from(JSON.stringify(claims)).toString('base64url');credentials.token=payload+'.'+createHmac('sha256',env.ROOM_SIGNING_SECRET).update(payload).digest('base64url');const endpoint=new URL(origin).href,key=digest(endpoint)+'-'+credentials.roomId;
   await mkdir(join(native.directory,'profile','rooms'),{recursive:true});await writeFile(join(native.directory,'profile','rooms',key+'.json'),JSON.stringify({version:1,endpoint,name:'Synthetic source switch',credentials}),{flag:'wx'});native.send({type:'resume',key});await native.wait(s=>s.connected&&s.clock.synchronized&&s.participants.filter(p=>p.connected).every(p=>p.ready),'room and clock');const initialLink=await direct();
   const evidence=[],ownership=[];let lastPreview=-1;
-  async function owners(label,variant,originalOpens,minLive=0,active=1){const until=Date.now()+15000;do{const c=await native.diagnostic(label),a=native.latestAudioOwners;assert.equal(c.maximum,1);assert.equal(a.maximum,withLive?1:0);if(c.active===active&&c.originalOpens===originalOpens&&c.liveOpens>=minLive&&(active===0||c.variant===variant)&&(!withLive||a.active===active&&(active===0||a.variant===variant)&&a.originalOpens===originalOpens)){const value={label,selected:native.selectedVariant,camera:c,audio:a};ownership.push(value);return value;}await delay(20);}while(Date.now()<until);throw Error('source owners '+label);}
+   async function owners(label,variant,originalOpens,minLive=0,active=1){const until=Date.now()+15000;do{const c=await native.diagnostic(label),a=native.latestAudioOwners;assert.equal(c.maximum,1);assert.equal(a.maximum,withLive?1:0);if(c.active===active&&c.originalOpens===originalOpens&&c.liveOpens>=minLive&&(active===0||c.variant===variant)&&(!withLive||a.active===active&&(active===0||a.variant===variant)&&a.originalOpens===0)){const value={label,selected:native.selectedVariant,camera:c,audio:a};ownership.push(value);return value;}await delay(20);}while(Date.now()<until);throw Error('source owners '+label);}
   async function view(label,variant){const until=Date.now()+15000;do{const p=native.preview;if(p?.active&&p.atUs>lastPreview&&p.pixel.slice(0,3).every(v=>variant?v>=245:v>=7&&v<=237)){lastPreview=p.atUs;return p;}await delay(20);}while(Date.now()<until);throw Error('preview source '+label+': '+JSON.stringify({lastPreview,active:native.preview?.active,atUs:native.preview?.atUs,pixel:native.preview?.pixel}));}
   async function snapshot(label,variant){const preview=await view(label,variant),value={label,variant,preview};if(withLive){await native.wait(s=>s.liveCamera.active&&s.liveAudio.active,'new live encoders');value.audio=await liveAudio(variant?990:660);value.video=await liveVideo(variant);}else{const n=await browser.act("const r=[...s.mesh.remotes.values()][0],all=[...await r.pc.getStats()].map(([,v])=>v);return all.filter(x=>x.type==='inbound-rtp'&&(x.kind==='audio'||x.kind==='video')).reduce((n,x)=>n+(x.packetsReceived||0),0);");assert.equal(n,0);assert.equal(native.latest.liveCamera.allowed,false);assert.equal(native.latest.liveAudio.allowed,false);}evidence.push(value);await writeFile(join(native.directory,'source-evidence-progress.json'),JSON.stringify({evidence,ownership})+'\n');return value;}
   if (duringTake) {
@@ -385,13 +385,14 @@ try{
   native.send({type:'sourceVariant',variant:false});current=await owners('idleAAgain',false,0,current.camera.liveOpens+1);await snapshot('idleAAgain',false);
   const takes=[],retainedFiles=[];
   for(const variant of [false,true]){
+    const pinnedMicrophone=current.audio;
    await browser.wait('!s.startBlocked&&!s.groupActive&&!s.recording','host and guest ready for next take');
    await browser.act('await s.record();');const s=await native.wait(s=>s.recorder.phase==='recording','native recording');const take={id:s.recorder.recordingId,participantId:s.participantId};takes.push(take);assert.equal(new Set(takes.map(t=>t.id)).size,takes.length);
    current=await owners('original'+Number(variant),variant,takes.length);await delay(350);
    native.send({type:'sourceVariant',variant:!variant});await native.diagnostic('staged');assert.equal(native.selectedVariant,!variant);await snapshot('stagedDuringTake'+Number(variant),variant);
-   await delay(1700);const held=await owners('pinnedOriginal'+Number(variant),variant,takes.length);assert.equal(held.camera.originalEnds,takes.length-1);assert.equal(native.latest.recorder.recordingId,take.id);assert.equal(await direct(),initialLink);
+    await delay(1700);const held=await owners('pinnedOriginal'+Number(variant),variant,takes.length);assert.equal(held.camera.originalEnds,takes.length-1);assert.deepEqual(held.audio,pinnedMicrophone);assert.equal(native.latest.recorder.recordingId,take.id);assert.equal(await direct(),initialLink);
    await browser.act('await s.record();');await native.wait(s=>s.recorder.phase==='finished'&&s.recorder.status.state==='saved','complete take saved');current=await owners('afterTake'+Number(variant),!variant,takes.length,held.camera.liveOpens+1);await snapshot('afterTake'+Number(variant),!variant);
-   assert.equal(current.camera.originalEnds,takes.length);if(withLive)assert.equal(current.audio.originalEnds,takes.length);retainedFiles.push(...await retained(take));await unchanged(retainedFiles);
+    assert.equal(current.camera.originalEnds,takes.length);if(withLive){assert.equal(current.audio.liveEnds,pinnedMicrophone.liveEnds+1);assert.equal(current.audio.liveOpens,pinnedMicrophone.liveOpens+1);}retainedFiles.push(...await retained(take));await unchanged(retainedFiles);
   }
   // Replacement while paused changes intent without opening a source or granting RTC.
   native.send({type:'idlePreview',enabled:false});if(withLive){native.send({type:'live',enabled:false});native.send({type:'liveAudio',enabled:false});}await delay(250);current=await owners('paused',false,2,0,0);const cameraOpens=current.camera.liveOpens,audioOpens=current.audio.liveOpens;

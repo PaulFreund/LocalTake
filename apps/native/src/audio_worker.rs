@@ -32,7 +32,7 @@ enum WritePhase {
 // durable file I/O holds the consumer. Coalesced blocks remain <=4096 frames.
 const MAX_BLOCKS: usize = 64;
 const MAX_BYTES: usize = 1024 * 1024;
-const MAX_BLOCK_FRAMES: usize = 4096;
+pub(crate) const MAX_BLOCK_FRAMES: usize = 4096;
 const MAX_SAMPLE: u64 = 9_007_199_254_740_991;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -148,6 +148,21 @@ impl SampleClock {
     }
     pub(crate) fn first_sample(&self) -> u64 {
         self.absolute_first
+    }
+    /// Bind an already validated room-origin sample index to this take.
+    pub(crate) fn on_room_clock(start: &StartedTake, settings: Settings, first: u64) -> Result<Self> {
+        settings.validate()?;
+        let ms = first as f64 * 1000. / f64::from(settings.sample_rate);
+        if first > MAX_SAMPLE || (ms - start.local_start_ms()).abs() > 1000. {
+            return Err(Error::Clock);
+        }
+        Ok(Self {
+            id: Uuid::new_v4(),
+            token: start.prepared().token(),
+            rate: settings.sample_rate,
+            device_first: first,
+            absolute_first: first,
+        })
     }
     pub(crate) fn absolute(&self, position: u64) -> Result<u64> {
         position
@@ -386,7 +401,16 @@ impl Input {
         &self,
         clock: &SampleClock,
         position: u64,
+        values: Vec<f32>,
+    ) -> Result<()> {
+        self.samples_with_mute(clock, position, values, false)
+    }
+    pub(crate) fn samples_with_mute(
+        &self,
+        clock: &SampleClock,
+        position: u64,
         mut values: Vec<f32>,
+        muted_at_capture: bool,
     ) -> Result<()> {
         let mut q = self.mailbox.queue.lock().unwrap();
         if q.admission != Admission::Started || q.closing || q.fault.is_some() {
@@ -448,9 +472,10 @@ impl Input {
         q.next = Some(position + frames as u64);
         // Validate the actual provider data first. This gate neither repairs a
         // broken clock nor fills missing samples. Previously queued data stays.
-        if q.original_mute
-            .as_ref()
-            .is_some_and(|m| m.load(Ordering::Acquire))
+        if muted_at_capture
+            || q.original_mute
+                .as_ref()
+                .is_some_and(|m| m.load(Ordering::Acquire))
         {
             values.fill(0.);
             q.muted_frames = q.muted_frames.saturating_add(frames as u64);

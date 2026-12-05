@@ -127,7 +127,7 @@ async fn run(
     let (clock, mut wire, plan) = screen_source::fixture::clock();
     let archive = Arc::new(Archive::open(root.join("original")).unwrap());
     let mut take = Take::default();
-    take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+    take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
     let tracks = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(tracks) = take.tracks().unwrap() {

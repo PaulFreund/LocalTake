@@ -1,9 +1,17 @@
-//! One room-owned live-only microphone between takes. No writer/archive access.
-//! Pause, preparation and shutdown signal both children before actual joins.
-use super::{audio_source, live_audio, media_recorder::Spec};
-use localtake_native_core::live_audio::Audio;
+//! The room owns the live input and encoder. A take can reserve the running
+//! input's validated PCM without moving either room owner.
+use super::{
+    audio_source::{self, Observer},
+    live_audio,
+    media_recorder::Spec,
+};
+use localtake_native_core::{PreparedTake, live_audio::Audio};
 use std::{sync::Arc, time::Instant};
 use tokio::sync::watch;
+
+#[path = "idle_audio/capture.rs"]
+pub(crate) mod capture;
+use capture::Feed;
 
 struct Preparation {
     observer: Arc<dyn audio_source::Observer>,
@@ -13,6 +21,8 @@ struct Preparation {
 pub(crate) struct IdleAudio {
     factory: Option<audio_source::LiveFactory>,
     source: Option<(audio_source::Source, watch::Receiver<audio_source::State>)>,
+    feed: Arc<Feed>,
+    format: Option<audio_source::Format>,
     worker: Option<live_audio::Worker>,
     preparing: Option<Preparation>,
     attempted: Option<u64>,
@@ -23,6 +33,8 @@ impl IdleAudio {
         Self {
             factory: Self::factory(specs),
             source: None,
+            feed: Arc::default(),
+            format: None,
             worker: None,
             preparing: None,
             attempted: None,
@@ -53,6 +65,26 @@ impl IdleAudio {
     pub(crate) fn reuse_error(&self) -> Option<audio_source::Error> {
         self.release_error
     }
+    pub(crate) fn reserve_original(
+        &self,
+        specs: &[Spec],
+        plan: &PreparedTake,
+        audio: &Audio,
+    ) -> Option<(usize, capture::Original)> {
+        let revision = audio.capture_revision()?;
+        if self.attempted != Some(revision) || !audio.state().active {
+            return None;
+        }
+        let current = self.factory.as_ref()?;
+        let index = specs.iter().position(|spec| {
+            matches!(spec, Spec::Audio { live_source: Some(factory), .. } if Arc::ptr_eq(current, factory))
+        })?;
+        let (source, state) = self.source.as_ref()?;
+        let original =
+            self.feed
+                .reserve(plan, self.format?, state.clone(), source.original_mute())?;
+        Some((index, original))
+    }
     pub(crate) async fn reconcile(
         &mut self,
         origin: Instant,
@@ -60,6 +92,14 @@ impl IdleAudio {
         idle: impl Fn() -> bool + Send,
     ) {
         let revision = audio.capture_revision();
+        if self.feed.reserved() {
+            if self.attempted != revision {
+                self.close_live().await;
+                self.attempted = audio.capture_revision();
+                self.advance(audio, true).await;
+            }
+            return;
+        }
         if self.source.is_some() && (!idle() || revision != self.attempted) {
             self.close().await;
         }
@@ -84,7 +124,11 @@ impl IdleAudio {
             return;
         };
         match factory(origin) {
-            Ok(source) => self.source = Some(source),
+            Ok(source) => {
+                self.feed = Arc::default();
+                self.format = None;
+                self.source = Some(source);
+            }
             Err(reason) => {
                 self.block_reuse(reason);
                 audio.failed(revision.unwrap(), &reason.to_string());
@@ -118,13 +162,26 @@ impl IdleAudio {
         let Some((source, state)) = &mut self.source else {
             return;
         };
-        let revision = self.attempted.unwrap();
-        if audio.capture_revision() != Some(revision) {
+        let state_value = *state.borrow_and_update();
+        if let audio_source::State::Ended(result) = state_value {
+            if let Some(revision) = self.attempted {
+                let error = result.err().unwrap_or(audio_source::Error::Unavailable);
+                audio.failed(revision, &format!("Live-Audio: {error}"));
+            }
+            self.close().await;
             return;
         }
-        let state = *state.borrow_and_update();
-        let result = match state {
-            audio_source::State::Prepared(format) if self.worker.is_none() && channel_open => {
+        let Some(revision) = self
+            .attempted
+            .filter(|revision| audio.capture_revision() == Some(*revision))
+        else {
+            return;
+        };
+        if let audio_source::State::Prepared(format) = state_value {
+            self.format = Some(format);
+        }
+        let result = match (self.format, channel_open) {
+            (Some(format), true) if self.worker.is_none() => {
                 #[cfg(all(target_os = "android", debug_assertions))]
                 let prepared_age_ns = source.prepared_age_at(entered).map(|d| d.as_nanos());
                 #[cfg(all(target_os = "android", debug_assertions))]
@@ -149,15 +206,12 @@ impl IdleAudio {
                     }
                     Err(reason) => {
                         audio.failed(revision, &reason);
-                        self.close().await;
+                        self.close_after_live_error().await;
                         return;
                     }
                 }
             }
-            audio_source::State::Ended(result) => {
-                result.and_then(|_| Err(audio_source::Error::Unavailable))
-            }
-            _ if !channel_open => Err(audio_source::Error::Thread),
+            (_, false) => Err(audio_source::Error::Thread),
             _ => Ok(()),
         };
         if let Err(reason) = result {
@@ -178,9 +232,14 @@ impl IdleAudio {
                 if audio.capture_revision() != Some(revision) {
                     return Ok(());
                 }
+                self.feed.set_live(Some(preparation.observer));
                 #[cfg(all(target_os = "android", debug_assertions))]
                 let bind_start = Instant::now();
-                let result = source.start_live(preparation.observer);
+                let result = if state_value == audio_source::State::Running {
+                    Ok(())
+                } else {
+                    source.start_live(self.feed.clone())
+                };
                 #[cfg(all(target_os = "android", debug_assertions))]
                 super::android_platform::audio_diagnostic(&format!(
                     "live armed bind_ns={} accepted={}",
@@ -191,7 +250,7 @@ impl IdleAudio {
             });
             if let Err(reason) = result {
                 audio.failed(revision, &reason);
-                self.close().await;
+                self.close_after_live_error().await;
             }
         }
     }
@@ -201,6 +260,21 @@ impl IdleAudio {
         }
         if let Some(worker) = &self.worker {
             worker.request_close();
+        }
+    }
+    async fn close_live(&mut self) {
+        self.feed.set_live(None);
+        if let Some(worker) = &mut self.worker {
+            worker.close().await;
+        }
+        self.worker.take();
+        self.preparing.take();
+    }
+    async fn close_after_live_error(&mut self) {
+        if self.feed.reserved() {
+            self.close_live().await;
+        } else {
+            self.close().await;
         }
     }
     pub(crate) async fn close(&mut self) {
@@ -213,18 +287,17 @@ impl IdleAudio {
                 }
             }
         }
-        if let Some(worker) = &mut self.worker {
-            worker.close().await;
-        }
+        self.feed.close();
+        self.close_live().await;
         self.source.take();
-        self.worker.take();
-        self.preparing.take();
+        self.format = None;
     }
 }
 impl Drop for IdleAudio {
     fn drop(&mut self) {
         self.request_close();
         self.source.take();
+        self.feed.close();
         self.worker.take();
         self.preparing.take();
     }

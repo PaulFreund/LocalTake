@@ -48,7 +48,7 @@ impl Fixture {
         }
         .with_original_mute(Arc::new(std::sync::atomic::AtomicBool::new(mute)));
         let mut take = Take::default();
-        take.begin(plan.clone(), Quality::P720, &[spec]).unwrap();
+        take.begin(plan.clone(), Quality::P720, &[spec], None).unwrap();
         let tracks = take.tracks().unwrap().unwrap();
         assert!(matches!(
             &tracks[0],

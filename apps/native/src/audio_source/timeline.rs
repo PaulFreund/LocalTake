@@ -239,8 +239,8 @@ impl Timeline {
     }
 }
 
-/// Disposable room-clock samples only. No PreparedTake, writer, archive or
-/// original source can be constructed from this mode.
+/// A running room-clock source sends validated PCM to its observer. The room
+/// owns the live and take-bound destinations independently of the timeline.
 pub(crate) struct LiveTimeline {
     packets: Packets,
     first: Option<(u64, u64)>,

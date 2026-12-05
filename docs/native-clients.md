@@ -1796,25 +1796,24 @@ umgehen. Pause/Fortsetzen wirkt getrennt von der Kamera unmittelbar auf diesen
 Besitzer, auch bei offline/busy; Shutdown pausiert beide tatsächlichen Hubs.
 Die erste Ausbaustufe sendet nur während einer Aufnahme, ohne Quellenwechsel.
 
-`audio_source::Timeline` zweigt dieselben format-/zeitgeprüften F32-Werte vor
-der Übergabe an den Originalwriter ab. `live_audio.rs` mischt ausschließlich die
+`audio_source::Timeline` und `LiveTimeline` prüfen das Format und die Zeit der
+F32-Werte vor der Übergabe an Original- und Livezweige. `live_audio.rs` mischt die
 Kanäle des ersten Mikrofons arithmetisch auf Mono, begrenzt Livewerte auf ±1 und
 filtert/konvertiert auf 48 kHz. Andere Mikrofone bleiben getrennte Originale;
 es gibt keinen stillen Wechsel zur zweiten Quelle. Die WAV-Werte, Kanalzahl,
 Abtastrate und Sampleclock bleiben unverändert. Livefehler erreichen keinen
 Originalwriter; ein Originalfehler beendet weiterhin den betroffenen Capturepfad.
 
-Ein gemeinsam besessener Live-Audiothread pro Take verarbeitet bis zu acht
+Der Live-Audiothread verarbeitet bis zu acht
 Mono-Eingangsblöcke mit je höchstens 4096 F32-Werten (128 KiB Nutzlast). Capture
-übergibt mit `try_send` an einen begrenzten Tokio-Kanal; der Capture-Callback
-übernimmt keinen gemeinsamen Queue-/Steuer-Mutex und wartet auf keine
-Livekapazität. Bei vollem Kanal wird der ankommende Block verworfen und eine
+übergibt mit `try_send` an einen begrenzten Tokio-Kanal. Der Capture-Callback
+wartet auf keine Livekapazität. Bei vollem Kanal wird der ankommende Block verworfen und eine
 Queue-Epoche erhöht. Der Empfänger entfernt damit den alten wartenden Präfix;
 nachfolgender frischer Input startet den Livefilter nach der sichtbaren Lücke
 neu. Ein schon verarbeiteter Block wird dadurch nicht rückwirkend abgebrochen.
 Vor dem Encoder werden außerdem Blöcke entfernt, die seit der eigenen Übergabe
 mehr als 200 ms warten. Das misst weder Hardware- noch Netzlatenz. Pause sperrt
-alte Capture-Revisionen. Stop markiert geschlossen und weckt den wartenden
+alte Capture-Revisionen. Beim Schließen des Livezweigs wird der wartende
 Empfänger mit einer Kanalnachricht; eine volle Queue ist bereits ein Wakeup.
 Der Empfänger und seine Restwerte werden vor dem tatsächlichen Join freigegeben.
 Aktueller Producer-/Consumerblock, FIR-Historie, Container/Allokation und Bibliothekspuffer
@@ -1825,7 +1824,7 @@ Das begrenzt diesen Adapter, keine globale
 Speicher-/Echtzeit-/Thermikgarantie. Anfang ohne vollständige Filterhistorie und
 ein letzter Rest unter 20 ms werden im Livepfad verworfen, ohne Nullen zu ergänzen.
 
-Ein gemeinsam besessener libopus-Encoder pro Take kodiert Mono mit 48 kHz,
+Ein libopus-Encoder pro aktivem Live-Mikrofon kodiert Mono mit 48 kHz,
 20-ms-Paketen (960 Samples), 48 kbit/s Zielbitrate, begrenztem VBR und
 Komplexität 5. DTX und Inband-FEC sind aus. Die Zielbitrate ist keine harte
 Paketgrößen- oder Netzbitratengrenze; ein Paket darf höchstens 1200 Bytes belegen.
@@ -1844,19 +1843,22 @@ im Livepfad. Bereits unterwegs befindliche Pakete können nach Pause noch ankomm
 
 Capture-Revision und Quellen-/Transportgeneration sperren alte Blöcke, Fehler,
 Publikationen und Besitzer nach Pause, Ersatz und Raumwechsel. Ein neuer
-Filter-/Encoderlauf beginnt nach einer Samplelücke; Restpakete werden dabei verworfen.
-Stop sperrt Publikation vor dem tatsächlichen Threadjoin. Nach allen Capture-Joins
-schließen Originalwriter und Abschluss zuerst; Recorder und Raum behalten ihre
-Besitzer bis auch Kamera- und Audio-Livethreads wirklich gejoint sind. Ein
-abgebrochenes Await trennt keinen Thread ab. Livefehler erscheinen lokal bzw.
-beim betroffenen Teilnehmer und lassen Steuer-/Dateikanäle bestehen.
+Filter-/Encoderlauf beginnt nach einer Samplelücke und verwirft die Restpakete.
+Ein laufendes und weiterhin ausgewähltes Live-Mikrofon bleibt beim Vorbereiten,
+Starten und Stoppen eines Takes geöffnet. Der Originalwriter erhält validierte
+PCM-Samples ab dem vereinbarten Start. Ein kurzer PCM-Puffer im Originalzweig
+ermöglicht den Schnitt am bestätigten Stoppsample. Der Livezweig verarbeitet
+die eingehenden Blöcke direkt. Im laufenden Take schaltet eine Live-Pause den
+Encoder ab, während die Originalaufnahme den Eingang weiter nutzt.
 
 `native-live-audio-room-smoke.mjs` prüft tatsächliche WebRTC-/Vue-Pfade mit
 synthetischem 660-Hz- und 6-kHz-Mikrofon, unabhängiger WebCodecs-Opus-Dekodierung, Signalphase gegen
 RTP-Differenzen und Browser-Dekoderstatistik. Eigene Insertable-Streams-Hooks
 reichen Pakete unverändert an den Browserdekoder weiter und werden mitgejoint.
-Sie sind reine Testinstrumentierung. Original-WAV-Werte/Formate und bei gemeinsamem
-Kamerabetrieb auch MP4-Inhalte werden separat geprüft. Ergebnisse im Prüfstand.
+Der Test hält die Freigabe des zweiten Teilnehmers zwei Sekunden zurück und
+prüft die fortlaufenden RTP-Zeitstempel sowie eine Geräteöffnung während des
+Takes. Er vergleicht Samples, Format und beide Grenzen des Original-WAVs mit
+der Take-Zeit. Im gemischten Raum prüft er auch die MP4-Inhalte.
 
 Der Raumhub hält feste lokale Diagnosezähler für Capture-Übergabe, Opus-
 Publikation, verlorene Peercursor-Präfixe und RTP-Schreibversuche. Keine

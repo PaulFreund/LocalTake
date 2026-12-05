@@ -436,9 +436,15 @@ function wav(bytes, rate, channels) {
 async function originals(take, r) {
   assert.equal(r.complete, true);
   assert.equal(r.tracks.length, native.withCamera ? 3 : 2);
+  const completion = JSON.parse(await readFile(join(
+    native.directory, "archive", "local", take.id, take.participantId, "completion.json",
+  ), "utf8"));
+  assert.equal(completion.recordingId, take.id);
+  assert.equal(completion.participantId, take.participantId);
   let sampleFrames = 0,
     channelValues = 0,
     checkedFiles = 0;
+  let sharedWindow;
   const audioMasks=[];
   for (const track of r.tracks.filter((t) => t.kind === "audio")) {
     assert.equal(track.kind, "audio");
@@ -477,7 +483,7 @@ async function originals(take, r) {
           expected = stereo
             ? Math.fround(
                 Math.fround(
-                  Math.sin((2 * Math.PI * native.frequency * position) / 44100),
+                  Math.sin((2 * Math.PI * native.frequency * (first + position)) / 44100),
                 ) * Math.fround(0.3),
               )
             : (position % 257) / 256 - 0.5;
@@ -504,6 +510,14 @@ async function originals(take, r) {
       offset >= rate * 3,
       "original audio continued through live pause/rebuild",
     );
+    if (stereo) {
+      const { startMs, stopMs } = completion.timing;
+      const expectedFirst = Math.ceil(startMs * rate / 1000);
+      const expectedEnd = Math.ceil(stopMs * rate / 1000);
+      assert.equal(first, expectedFirst, "first original frame at agreed take start");
+      assert.equal(first + offset, expectedEnd, "last original frame before agreed take stop");
+      sharedWindow = { first, end: expectedEnd, rate };
+    }
     if(originalMute){assert(masked>=rate*0.5);assert(rawBefore>=rate*0.5&&rawAfter>=rate*0.5);audioMasks.push({trackId:track.trackId,rate,firstMasked,lastMasked,masked,rawBefore,rawAfter});}
   }
   let videoFrames = 0;
@@ -557,13 +571,12 @@ async function originals(take, r) {
   }
   let maskWarnings=[];
   if(originalMute){
-    const completion=JSON.parse(await readFile(join(native.directory,'archive','local',take.id,take.participantId,'completion.json'),'utf8'));
-    assert.equal(completion.recordingId,take.id);assert.equal(completion.participantId,take.participantId);
     maskWarnings=completion.sources.map(s=>({trackId:s.trackId,warning:s.warning}));
     assert.equal(maskWarnings.length,r.tracks.length);
     for(const entry of maskWarnings){assert(r.tracks.some(t=>t.trackId===entry.trackId));assert.match(entry.warning,/Originalmaske: [1-9][0-9]* zugelassene/);}
   }
-  return { sampleFrames, channelValues, checkedFiles, videoFrames, ...(originalMute?{audioMasks,blackFrames,rawVideoBefore,rawVideoAfter,maskWarnings}:{}) };
+  assert(sharedWindow);
+  return { sampleFrames, channelValues, checkedFiles, videoFrames, sharedWindow, ...(originalMute?{audioMasks,blackFrames,rawVideoBefore,rawVideoAfter,maskWarnings}:{}) };
 }
 async function liveVideoDuringMask(){
   const samples=await browser.act(`const r=[...s.mesh.remotes.values()][0],video=document.createElement('video');video.muted=true;video.autoplay=true;video.playsInline=true;video.srcObject=new MediaStream(r.stream.getVideoTracks());document.body.append(video);
@@ -757,9 +770,37 @@ try {
     );
     await native.diagnostic("idleResumed");
     assert.equal(native.latestOwners.liveOpens, 2);
-    // Prepare while the live-only provider is actually active. Native owner
-    // counters prove its return precedes the original provider's open.
+    const sharedOwner = native.latestOwners;
+    // Hold the other participant's actual preparation while retaining the
+    // established RTC connection and the advancing synthetic microphone.
+    await browser.act(`
+      globalThis.audioFrames=[];
+      const store=s.store,preflight=store.preflight;
+      globalThis.peerPreparation={};
+      const gate=new Promise(resolve=>{peerPreparation.release=resolve;});
+      store.preflight=async function(...args) {
+        this.preflight=preflight;
+        peerPreparation.entered=performance.now();
+        await gate;
+        return preflight.apply(this,args);
+      };
+    `);
+    await browser.wait("audioFrames.length>=20", "RTP baseline before Prepare");
     await browser.act("await s.record();");
+    await browser.wait("Number.isFinite(peerPreparation.entered)", "second peer waiting to prepare");
+    await native.wait(
+      (s) => s.recorder.phase === "prepared" && s.liveAudio.active,
+      "native ready with live microphone while the second peer waits",
+    );
+    const waitingFrames = await browser.read("audioFrames.length");
+    await delay(2000);
+    assert.equal(await browser.read("s.room.state.take.phase"), "preparing");
+    assert.equal(native.latest.recorder.phase, "prepared");
+    assert((await browser.read("audioFrames.length")) >= waitingFrames + 80,
+      "two seconds of live media during peer preparation");
+    await native.diagnostic("awaitingPeer");
+    assert.deepEqual(native.latestOwners, sharedOwner);
+    await browser.act("peerPreparation.release();");
     const started = await native.wait(
       (s) => s.recorder.phase === "recording" && s.liveAudio.active,
       "live audio with original capture",
@@ -768,7 +809,8 @@ try {
       id: started.recorder.recordingId,
       participantId: started.participantId,
     };
-    await delay(250);
+    await delay(1250);
+    const startCadence = cadence(await browser.read("audioFrames"));
     await browser.act("globalThis.audioFrames=[];");
     await browser.wait(
       "audioFrames.length>=50",
@@ -776,9 +818,7 @@ try {
     );
     const initialFrames = await browser.read("audioFrames");
     await native.diagnostic("initial", initialFrames);
-    assert.equal(native.latestOwners.liveOpens, native.latestOwners.liveEnds);
-    assert.equal(native.latestOwners.originalOpens, 1);
-    assert.equal(native.latestOwners.active, 1);
+    assert.deepEqual(native.latestOwners, sharedOwner);
     const initialCadence = cadence(initialFrames);
     const getStats = () =>
       browser.act(
@@ -800,7 +840,7 @@ try {
       native.send({type:'originalMute',audio:true,video:true});
       await native.diagnostic('originalMasked');
       assert.deepEqual(native.originalMasks,{audio:true,video:true});
-      assert.equal(native.latestOwners.originalOpens,1);assert.equal(native.latestOwners.active,1);
+      assert.deepEqual(native.latestOwners, sharedOwner);
       const before=await browser.read('audioFrames.length');
       await browser.wait('audioFrames.length>='+String(before+50),'live tone continues through original mute');
       // Full existing strict independent Opus content decoder; no mask exemption
@@ -906,6 +946,7 @@ try {
       "audioFrames.filter(f=>f.link===" + JSON.stringify(rebuilt) + ")",
     );
     await native.diagnostic("rebuilt", rebuiltFrames);
+    assert.deepEqual(native.latestOwners, sharedOwner);
     const rebuiltCadence = cadence(rebuiltFrames);
     assert(finalStats.energy > 0 && finalStats.samples > 4800);
     const frames = await browser.act(
@@ -919,15 +960,15 @@ try {
         s.recorder.phase === "finished" &&
         s.recorder.status.state === "saved" &&
         s.liveAudio.active,
-      "stop joins recording owners then resumes idle microphone",
+      "original saved with live microphone still active",
     );
     await native.diagnostic("afterRecording");
-    assert.equal(
-      native.latestOwners.originalOpens,
-      native.latestOwners.originalEnds,
+    assert.deepEqual(native.latestOwners, sharedOwner);
+    await browser.wait(
+      `audioFrames.length>=${frames.length + 20}`,
+      "RTP advances past Stop on the same connection",
     );
-    assert.equal(native.latestOwners.active, 1);
-    assert.equal(native.latestOwners.liveOpens, 3);
+    const stopCadence = cadence((await browser.read("audioFrames")).filter((f) => f.link === rebuilt));
     await delay(300);
     await browser.act("globalThis.audioFrames=[];");
     await browser.wait(
@@ -1000,6 +1041,8 @@ try {
       withCamera,
       frequency: native.frequency,
       cadence: {
+        prepareAndStart: startCadence,
+        stop: stopCadence,
         idleInitial: idleInitialCadence,
         idleFinal: idleFinalCadence,
         initial: initialCadence,
@@ -1013,7 +1056,7 @@ try {
       afterRecording,
       noOriginalsBeforeTake: true,
       idlePauseClosedInput: true,
-      cutoverJoinedBeforeOriginalOpen: true,
+      microphoneKeptOpenAcrossTake: true,
       afterTakeFilesUnchanged: true,
       sdpOfferer: offerer ? "native" : "web",
       ...checked,
@@ -1057,8 +1100,8 @@ const result = {
   unhandledOrCsp: browser.failures.length,
   remainingOwnedChildren: children.size,
   devicesOpened: false,
-  scope: originalMute ? "Original-only audio silence/camera black during an actual take in both SDP roles and audio-only/mixed layouts. Strict zero/black originals between validated raw prefixes/suffixes; full sample/frame chronology and completion warnings. Actual independently decoded live tone and counter-marked live pictures retained, local preview active, one source owner and same transport. Remaining baseline pause/rebuild/stop/retention checks unchanged. Synthetic/disposable/loopback only, no physical devices or other OS acceptance." :
-    "first synthetic 44.1-kHz stereo microphone to shared Opus 48-kHz mono before/during/after recording, actual coordinator/Vue/WebRTC in both SDP roles with audio-only and mixed layouts. Idle pause closes provider, actual-return counters exclude overlap at prepare/stop, no original files before take or extra take after. Independent Opus decode/content/phase and browser energy; original WAV rates/channels/values unchanged through recording live pause/rebuild. No physical sensor, acoustic quality/AEC, native playback, other OS, thermal or full parity proof.",
+  scope: originalMute ? "Synthetic original-only audio silence and camera black during a take, with independent live decoding and uninterrupted microphone ownership. Exact original sample window verified in both SDP roles and audio-only/mixed layouts." :
+    "Synthetic 44.1-kHz stereo PCM and 48-kHz mono Opus through real coordinator, Vue and WebRTC. A two-second peer preparation delay, continuous RTP through Prepare/Start and Stop, one microphone owner and exact original WAV sample bounds in both SDP roles and audio-only/mixed layouts.",
 };
 await writeFile(
   join(root, "result.json"),

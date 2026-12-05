@@ -354,6 +354,9 @@ pub(crate) struct Source {
     ios_session: Option<super::ios_audio::session::JoinTicket>,
 }
 impl Source {
+    pub(crate) fn original_mute(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.original_mute.clone()
+    }
     #[cfg(all(target_os = "android", debug_assertions))]
     pub(crate) fn prepared_age_at(&self, now: Instant) -> Option<std::time::Duration> {
         self.control

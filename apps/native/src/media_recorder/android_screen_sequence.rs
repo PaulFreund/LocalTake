@@ -39,7 +39,7 @@ impl Sequence {
         assert!(specs.iter().all(Spec::source_ready));
         self.sources.applied = specs.clone();
         self.take
-            .begin(plan.clone(), Quality::P720, &specs)
+            .begin(plan.clone(), Quality::P720, &specs, None)
             .unwrap();
         let worker = media_take::Take::prepare(
             self.archive.clone(),

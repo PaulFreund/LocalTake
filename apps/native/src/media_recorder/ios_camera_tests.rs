@@ -89,7 +89,7 @@ impl Fixture {
             codecs.push(codec);
         }
         let mut take = Take::default();
-        take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+        take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
         let tracks = take.tracks().unwrap().unwrap();
         assert!(matches!(tracks[0], media_take::TrackSpec::IosCamera { .. }));
         let worker = media_take::Take::prepare(

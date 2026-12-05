@@ -411,16 +411,26 @@ impl Spec {
                 source,
                 live_source,
                 label,
-            } => Self::Audio {
-                #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
-                device_id,
-                source: Arc::new(move |plan| {
-                    let (source, state) = source(plan)?;
-                    Ok((source.with_original_mute(mute.clone()), state))
-                }),
-                live_source,
-                label,
-            },
+            } => {
+                let live_source = live_source.map(|factory| {
+                    let mute = mute.clone();
+                    let factory: audio_source::LiveFactory = Arc::new(move |origin| {
+                        let (source, state) = factory(origin)?;
+                        Ok((source.with_original_mute(mute.clone()), state))
+                    });
+                    factory
+                });
+                Self::Audio {
+                    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios", test))]
+                    device_id,
+                    source: Arc::new(move |plan| {
+                        let (source, state) = source(plan)?;
+                        Ok((source.with_original_mute(mute.clone()), state))
+                    }),
+                    live_source,
+                    label,
+                }
+            }
         }
     }
     pub(crate) fn label(&self) -> &str {
@@ -559,6 +569,7 @@ enum Provider {
     ),
     Video(video_source::Source, watch::Receiver<video_source::State>),
     Audio(audio_source::Source, watch::Receiver<audio_source::State>),
+    SharedAudio(super::idle_audio::capture::Original),
 }
 enum CloseError {
     Audio(audio_source::Error),
@@ -591,6 +602,7 @@ impl Provider {
             Self::Screen(_, s) => *s.borrow() == super::screen_source::State::Prepared,
             Self::Video(_, s) => *s.borrow() == video_source::State::Prepared,
             Self::Audio(_, s) => matches!(*s.borrow(), audio_source::State::Prepared(_)),
+            Self::SharedAudio(s) => s.state() == audio_source::State::Running,
         }
     }
     async fn changed(&mut self) -> bool {
@@ -603,6 +615,7 @@ impl Provider {
             Self::Screen(_, s) => s.changed().await.is_ok(),
             Self::Video(_, s) => s.changed().await.is_ok(),
             Self::Audio(_, s) => s.changed().await.is_ok(),
+            Self::SharedAudio(s) => s.changed().await,
         }
     }
     fn ended(&self) -> Option<String> {
@@ -642,14 +655,18 @@ impl Provider {
                 ),
                 _ => None,
             },
-            Self::Audio(_, s) => match *s.borrow() {
-                audio_source::State::Ended(r) => Some(
-                    r.err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "Audioquelle vorzeitig beendet.".into()),
-                ),
-                _ => None,
-            },
+            Self::Audio(_, s) => Self::audio_ended(*s.borrow()),
+            Self::SharedAudio(s) => Self::audio_ended(s.state()),
+        }
+    }
+    fn audio_ended(state: audio_source::State) -> Option<String> {
+        match state {
+            audio_source::State::Ended(result) => Some(
+                result.err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Audioquelle vorzeitig beendet.".into()),
+            ),
+            _ => None,
         }
     }
     fn request_close(&self) {
@@ -662,6 +679,7 @@ impl Provider {
             Self::Screen(s, _) => s.request_close(),
             Self::Video(s, _) => s.request_close(),
             Self::Audio(s, _) => s.request_close(),
+            Self::SharedAudio(s) => s.request_close(),
         }
     }
     fn start(&self, start: StartedTake, input: media_take::Input) -> Result<(), String> {
@@ -682,6 +700,9 @@ impl Provider {
                 s.start(start).map_err(|e| e.to_string())
             }
             (Self::Audio(s, _), media_take::Input::Audio(i)) => {
+                s.start(start, i).map_err(|e| e.to_string())
+            }
+            (Self::SharedAudio(s), media_take::Input::Audio(i)) => {
                 s.start(start, i).map_err(|e| e.to_string())
             }
             _ => Err("Quellen-/Writerformat stimmt nicht überein.".into()),
@@ -711,9 +732,13 @@ impl Provider {
                 .await
                 .map_err(|e| CloseError::Other(e.to_string())),
             Self::Audio(s, _) => s.close().await.map_err(CloseError::Audio),
+            Self::SharedAudio(s) => s.close().await.map_err(CloseError::Audio),
         }
     }
     fn finish(&self, stop: Option<StoppedTake>) -> Result<(), String> {
+        if let (Self::SharedAudio(s), Some(stop)) = (self, &stop) {
+            return s.stop(stop).map_err(|e| e.to_string());
+        }
         #[cfg(any(target_os = "android", test))]
         if let Self::AndroidScreen(s, _) = self {
             if let Some(stop) = stop {
@@ -767,6 +792,7 @@ struct RemovedSource {
     index: usize,
     cutoff: Option<StoppedTake>,
     result: Result<(), CloseError>,
+    room_audio: bool,
 }
 type Removal = Pin<Box<dyn Future<Output = RemovedSource> + Send>>;
 enum RetiringLive {
@@ -818,6 +844,7 @@ impl Take {
         plan: PreparedTake,
         quality: Quality,
         specs: &[Spec],
+        mut shared_audio: Option<(usize, super::idle_audio::capture::Original)>,
     ) -> Result<(), String> {
         if specs.iter().any(|spec| matches!(spec, Spec::Audio { .. })) {
             if let Some(error) = self.audio_release_error {
@@ -867,7 +894,12 @@ impl Take {
                 error: None,
             })
             .collect();
-        for slot in &mut self.slots {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if shared_audio.as_ref().is_some_and(|(slot, _)| *slot == index) {
+                let (_, original) = shared_audio.take().unwrap();
+                slot.provider = Some(Provider::SharedAudio(original));
+                continue;
+            }
             if let Spec::Audio { source, .. } = &slot.spec {
                 let (source, updates) = match source(plan.clone()) {
                     Ok(source) => source,
@@ -999,6 +1031,12 @@ impl Take {
                         settings: format.settings(),
                     }
                 }
+                (Spec::Audio { label, .. }, Some(Provider::SharedAudio(source))) => {
+                    media_take::TrackSpec::Audio {
+                        label: label.clone(),
+                        settings: source.format().settings(),
+                    }
+                }
                 _ => return Ok(None),
             });
         }
@@ -1030,6 +1068,11 @@ impl Take {
         {
             let (video_turn, audio_turn) = (live_video == Some(index), live_audio == Some(index));
             slot.writer = Some(updates);
+            if matches!(slot.provider, Some(Provider::SharedAudio(_))) {
+                audio_assigned = true;
+                slot.sends_live = true;
+                continue;
+            }
             #[cfg(any(target_os = "android", test))]
             if let Spec::AndroidScreen { source, .. } = &slot.spec {
                 let media_take::Input::AndroidScreen(input) = input else {
@@ -1293,7 +1336,14 @@ impl Take {
         slot.removal_pending = true;
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         slot.replacement.take();
-        provider.request_close();
+        let room_audio = matches!(provider, Provider::SharedAudio(_));
+        let stop_result = match (&provider, &cutoff) {
+            (Provider::SharedAudio(source), Some(cutoff)) => source.stop(cutoff),
+            _ => {
+                provider.request_close();
+                Ok(())
+            }
+        };
         if slot.sends_live {
             slot.sends_live = false;
             let live = match slot.spec {
@@ -1311,8 +1361,9 @@ impl Take {
             }
         }
         self.removals.push(Box::pin(async move {
-            let result = provider.close().await;
-            RemovedSource { index, cutoff, result }
+            let closed = provider.close().await;
+            let result = stop_result.map_err(CloseError::Audio).and(closed);
+            RemovedSource { index, cutoff, result, room_audio }
         }));
         true
     }
@@ -1918,12 +1969,16 @@ pub(crate) async fn run_with_sources(
                     }
                     let before_prepare=io.updates.borrow().clone();
                     io.updates.send_replace(current(&plan,Phase::Preparing));
-                    // Never open a second instance of this endpoint while its
-                    // live-only predecessor is still returning from OS code.
-                    idle_audio.request_close();idle_video.request_close();idle_screen.request_close();
+                    let shared_audio = idle_audio.reserve_original(&prepared_sources, &plan, &scope.audio);
+                    let keep_audio = shared_audio.is_some();
+                    if !keep_audio { idle_audio.request_close(); }
+                    idle_video.request_close();
+                    idle_screen.request_close();
                     tokio::join!(
                         idle_screen.reconcile(scope.origin,&scope.screen,||false),
-                        idle_audio.reconcile(scope.origin,&scope.audio,||false),
+                        async {
+                            if !keep_audio { idle_audio.reconcile(scope.origin,&scope.audio,||false).await; }
+                        },
                         idle_video.reconcile(scope.origin,&scope.camera,||false),
                     );
                     if *io.shutdown.borrow() || io.commands.is_closed() { break; }
@@ -1946,10 +2001,10 @@ pub(crate) async fn run_with_sources(
                         }
                     }
                     sources.applied=prepared_sources;
-                    idle_audio.reconfigure(&sources.applied);
+                    if !keep_audio { idle_audio.reconfigure(&sources.applied); }
                     idle_video=IdleVideo::new(&sources.applied,preview.clone());
                     idle_screen=IdleScreen::new(&sources.applied);
-                    if let Err(e)=take.begin(plan,quality,&sources.applied){take.finish(&io.updates,None,e,false).await;}
+                    if let Err(e)=take.begin(plan,quality,&sources.applied,shared_audio){take.finish(&io.updates,None,e,false).await;}
                 }
                 Some(recording::Input::Start(start))=>{
                     if !take.acknowledged || take.plan.as_ref().map(PreparedTake::token)!=Some(start.prepared().token()){break;}
@@ -1988,8 +2043,23 @@ pub(crate) async fn run_with_sources(
                 let result=ready.map_err(|e|e.to_string()).and_then(|w|take.attach(w,&scope.camera,&scope.audio));
                 if let Err(e)=result{take.finish(&io.updates,None,e,false).await;}
             }
-            (index, removed)=removed_source(&mut take.removals)=>{
+            (index, mut removed)=removed_source(&mut take.removals)=>{
                 drop(take.removals.swap_remove(index));
+                if removed.room_audio {
+                    // Keep the removal pending until its former room owner has
+                    // joined, while allowing healthy sources to receive Stop.
+                    let mut owner = std::mem::replace(&mut idle_audio, IdleAudio::new(&sources.applied));
+                    owner.request_close();
+                    removed.room_audio = false;
+                    take.removals.push(Box::pin(async move {
+                        owner.close().await;
+                        if let Some(error) = owner.reuse_error() {
+                            removed.result = Err(CloseError::Audio(error));
+                        }
+                        removed
+                    }));
+                    continue;
+                }
                 take.complete_removal(removed);
                 take.queue_addition(&sources.desired, &scope);
                 io.updates.send_replace(take.recording_snapshot());

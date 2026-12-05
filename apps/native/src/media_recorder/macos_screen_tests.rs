@@ -70,7 +70,7 @@ impl Fixture {
                 codec: Some(Default::default()),
             });
         }
-        take.begin(plan.clone(), Quality::P720, &specs).unwrap();
+        take.begin(plan.clone(), Quality::P720, &specs, None).unwrap();
         let specs = take.tracks().unwrap().unwrap();
         assert!(matches!(specs[0], media_take::TrackSpec::MacScreen { .. }));
         let worker =
