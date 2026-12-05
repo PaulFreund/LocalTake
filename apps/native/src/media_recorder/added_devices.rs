@@ -228,7 +228,7 @@ impl Take {
             };
             for spec in desired {
                 if !spec.is_device()
-                    || self.slots.iter().any(|slot| {
+                    || self.slots.iter().chain(&self.unprepared).any(|slot| {
                         (slot.provider.is_some() || slot.removal_pending)
                             && (slot.spec.same_device_choice(spec) || slot.spec.same_endpoint(spec))
                     })

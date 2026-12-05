@@ -1179,6 +1179,17 @@ impl Take {
             .get(index)
             .and_then(|reason| reason.as_deref())
     }
+    pub(crate) fn record_issue(&mut self, issue: String) {
+        // Completion bounds issues in UTF-16 code units.
+        let issue = issue
+            .chars()
+            .scan(500usize, |remaining, character| {
+                *remaining = remaining.checked_sub(character.len_utf16())?;
+                Some(character)
+            })
+            .collect();
+        self.issues.push(issue);
+    }
     pub(crate) fn source_failed(&mut self, index: usize, reason: String) {
         if self.closing || index >= self.failures.len() {
             return;

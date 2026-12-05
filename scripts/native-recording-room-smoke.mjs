@@ -935,6 +935,113 @@ async function cameraFailureBeforeStart() {
   }
 }
 
+async function microphoneFailureBeforeFormat() {
+  for (const [layout, error, audioSurvives] of [
+    ["mic-open-fault", "Mikrofoneingang nicht verfügbar", true],
+    [
+      "mic-format-fault",
+      "Mikrofonformat oder Audiopaket nicht unterstützt",
+      true,
+    ],
+    ["mic-release-fault", "fixture microphone disposal", false],
+  ]) {
+    native = new Native(join(root, layout), layout);
+    const starts = recordMessages.start;
+    const take = await begin();
+    const kinds = audioSurvives ? ["audio", "video"] : ["video"];
+    const recording = await native.wait(
+      (s) =>
+        s.recorder.recordingId === take.id &&
+        s.recorder.phase === "recording" &&
+        s.recorder.status.sources.length === kinds.length &&
+        s.recorder.status.sources.every((source) => source.segments > 0),
+      "sources with a prepared format save originals after the microphone fails",
+    );
+    assert.match(recording.recorder.reason, /Synthetic microphone 1/);
+    assert(recording.recorder.reason.includes(error));
+    assert.equal(recordMessages.start, starts + 1);
+    assert.equal(await finish(take), "partial");
+    const sources = native.latest.recorder.status.sources;
+    assert.deepEqual(sources.map((source) => source.kind).sort(), kinds);
+    assert(sources.every((source) => source.state === "saved"));
+    await native.close();
+
+    const report = await inventory(take.directory, take);
+    assert.equal(report.complete, false);
+    assert.deepEqual(report.tracks.map((track) => track.kind).sort(), kinds);
+    assert(
+      !report.tracks.some((track) => track.label === "Synthetic microphone 1"),
+    );
+    for (const track of report.tracks) {
+      assert(
+        report.segments.some((segment) => segment.trackId === track.trackId),
+      );
+    }
+    const completion = JSON.parse(
+      await readFile(
+        join(
+          take.directory,
+          "archive",
+          "local",
+          take.id,
+          take.participantId,
+          "completion.json",
+        ),
+        "utf8",
+      ),
+    );
+    assert(
+      completion.issues.some(
+        (issue) =>
+          issue.startsWith("Synthetic microphone 1") && issue.includes(error),
+      ),
+    );
+    if (!audioSurvives) {
+      assert(
+        completion.issues.some(
+          (issue) =>
+            issue.startsWith("Synthetic microphone 2") && issue.includes(error),
+        ),
+      );
+    }
+    cases.push({
+      case: layout,
+      take: take.id,
+      kinds,
+      verifiedSegments: report.segments.length,
+      issues: completion.issues,
+      partial: true,
+    });
+  }
+
+  const layout = "mic-only-early-fault";
+  native = new Native(join(root, layout), layout);
+  await native.wait(ready, "native source/clock readiness");
+  const starts = recordMessages.start;
+  const before = native.send({ type: "prepare", commandId: randomUUID() });
+  const failed = await native.wait(
+    (s) =>
+      s.recorder?.phase === "finished" && s.recorder.status?.state === "failed",
+    "take without a surviving microphone fails before start",
+    before,
+  );
+  assert.equal(recordMessages.start, starts);
+  assert.deepEqual(failed.recorder.status.sources, []);
+  assert.match(failed.recorder.reason, /Synthetic microphone 1/);
+  assert.match(failed.recorder.reason, /Synthetic microphone 2/);
+  await assert.rejects(
+    readdir(
+      join(native.directory, "archive", "local", failed.recorder.recordingId),
+    ),
+    { code: "ENOENT" },
+  );
+  cases.push({
+    case: layout,
+    take: failed.recorder.recordingId,
+    started: false,
+  });
+}
+
 async function standardRecordingCases() {
   native = new Native(join(root, "native"));
   await native.wait(ready, "initial real-clock native readiness");
@@ -1159,6 +1266,8 @@ try {
   if (process.argv[2] === "active-restart") await restartActiveRecording();
   else if (process.argv[2] === "prestart-source-fault")
     await cameraFailureBeforeStart();
+  else if (process.argv[2] === "early-microphone-fault")
+    await microphoneFailureBeforeFormat();
   else await standardRecordingCases();
 } finally {
   let shutdownError;

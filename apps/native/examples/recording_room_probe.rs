@@ -471,7 +471,8 @@ async fn probe(
             for variant in [false, true] {
                 let tone_hz = if variant { tone_hz + 330 } else { tone_hz };
                 let mut specs = vec![];
-                if !["audio-only", "all-fault"].contains(&layout.as_str()) {
+                if !["audio-only", "all-fault", "mic-only-early-fault"].contains(&layout.as_str())
+                {
                     let live_owners = camera_owners.clone();
                     let original_owners = camera_owners.clone();
                     let fail_open = layout == "camera-open-fault";
@@ -519,6 +520,19 @@ async fn probe(
                     for index in 0..2 {
                         let fault = layout == "all-fault" || layout == "audio-fault" && index == 0;
                         let held = layout == "prepare-held" && index == 0;
+                        let open_error = match (layout.as_str(), index) {
+                            ("mic-open-fault" | "mic-only-early-fault", 0) => {
+                                Some(audio_source::Error::Unavailable)
+                            }
+                            ("mic-release-fault", 0) => Some(audio_source::Error::Release(
+                                "fixture microphone disposal", -95,
+                            )),
+                            _ => None,
+                        };
+                        let format_fault = matches!(
+                            (layout.as_str(), index),
+                            ("mic-format-fault", 0) | ("mic-only-early-fault", 1)
+                        );
                         let original_owners = capture_owners.clone();
                         let live_owners = capture_owners.clone();
                         specs.push(media_recorder::Spec::Audio {
@@ -534,9 +548,15 @@ async fn probe(
                                 }) as audio_source::LiveFactory
                             }),
                             source: Arc::new(move |plan| {
+                                if let Some(error) = open_error {
+                                    return Err(error);
+                                }
                                 let owners = original_owners.clone();
                                 audio_source::Source::spawn(plan, move |control| {
                                     let _owner = (index == 0).then(|| owners.enter(false, variant));
+                                    if format_fault {
+                                        return Err(audio_source::Error::Input);
+                                    }
                                     synthetic_audio(
                                         control, index, fault, held, live_audio, tone_hz,
                                     )
@@ -961,6 +981,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "prepare-held",
             "camera-open-fault",
             "prestart-camera-fault",
+            "mic-open-fault",
+            "mic-format-fault",
+            "mic-release-fault",
+            "mic-only-early-fault",
         ]
         .contains(&layout.as_str())
         || server
