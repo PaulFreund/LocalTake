@@ -1,7 +1,7 @@
 //! An explicit Android camera choice belongs to one inventory and one room.
 //! Selecting/binding only constructs Rust factories; no camera opens here.
 use super::{
-    media_recorder::{Spec, quality_settings},
+    media_recorder::{DeviceEndpoint, Spec, quality_settings},
     video_source,
 };
 use localtake_native_core::Lifecycle;
@@ -44,6 +44,7 @@ pub(crate) struct Camera {
     admission: Admission,
     builder: Builder,
     used: bool,
+    room_openings: Option<Arc<AtomicBool>>,
 }
 impl Camera {
     pub(crate) fn new(
@@ -61,6 +62,7 @@ impl Camera {
             admission,
             builder,
             used: false,
+            room_openings: None,
         })
     }
     pub(crate) fn id(&self) -> &str {
@@ -77,7 +79,7 @@ impl Camera {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Video {
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_id: None,
             source: Arc::new(|_, _, _| Err(video_source::Error::Unavailable)),
             live_source: Some(Arc::new(|_| Err(video_source::Error::Unavailable))),
@@ -86,20 +88,32 @@ impl Camera {
         }
     }
     pub(crate) fn bind(&mut self) -> Room {
-        let allowed = Arc::new(AtomicBool::new(self.ready()));
+        let current = self.ready();
+        let allowed = Arc::new(AtomicBool::new(current));
         self.used = true;
         let admission = self.admission.for_room(allowed.clone());
         Room {
             id: self.id.clone(),
             admission,
             allowed,
+            openings: Arc::new(AtomicBool::new(current)),
             builder: self.builder.clone(),
         }
+    }
+    pub(crate) fn bind_for_room(&mut self) -> Arc<Room> {
+        let room = self.bind();
+        self.room_openings = Some(room.openings.clone());
+        Arc::new(room)
     }
 }
 impl Drop for Camera {
     fn drop(&mut self) {
-        self.revoke();
+        match &self.room_openings {
+            // The recorder still owns the active camera while it prepares
+            // the next writer and requests the native close and join.
+            Some(openings) => openings.store(false, Ordering::Release),
+            None => self.revoke(),
+        }
     }
 }
 
@@ -107,30 +121,43 @@ pub(crate) struct Room {
     id: String,
     admission: Admission,
     allowed: Arc<AtomicBool>,
+    openings: Arc<AtomicBool>,
     builder: Builder,
 }
 impl Room {
+    pub(crate) fn revoke(&self) {
+        self.openings.store(false, Ordering::Release);
+        self.allowed.store(false, Ordering::Release);
+        self.admission.revoke();
+    }
+    pub(crate) fn scoped_spec(self: &Arc<Self>) -> Spec {
+        self.spec_with_endpoint(Some(DeviceEndpoint::android_camera(&self.id, self.clone())))
+    }
+    #[cfg(test)]
     pub(crate) fn spec(&self) -> Spec {
+        self.spec_with_endpoint(None)
+    }
+    fn spec_with_endpoint(&self, device_id: Option<DeviceEndpoint>) -> Spec {
         let routes = (self.builder)(self.id.clone(), self.admission.clone());
         let settings = if routes.portrait {
             portrait_quality_settings
         } else {
             quality_settings
         };
-        let (a, b) = (self.admission.clone(), self.admission.clone());
+        let opening = self.admission.for_room(self.openings.clone());
+        let live_opening = opening.clone();
         Spec::Video {
-            #[cfg(any(windows, target_os = "macos", test))]
-            device_id: None,
+            device_id,
             source: Arc::new(move |plan, settings, input| {
-                a.check()?;
+                opening.check()?;
                 let source = (routes.original)(plan, settings, input)?;
-                a.check()?;
+                opening.check()?;
                 Ok(source)
             }),
             live_source: Some(Arc::new(move |origin| {
-                b.check()?;
+                live_opening.check()?;
                 let source = (routes.live)(origin)?;
-                b.check()?;
+                live_opening.check()?;
                 Ok(source)
             })),
             settings,
@@ -140,8 +167,7 @@ impl Room {
 }
 impl Drop for Room {
     fn drop(&mut self) {
-        self.allowed.store(false, Ordering::Release);
-        self.admission.revoke();
+        self.revoke();
     }
 }
 

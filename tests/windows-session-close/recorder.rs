@@ -88,7 +88,7 @@ async fn run(
     if mixed {
         let held = shared.clone();
         specs.push(Spec::Audio {
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_id: None,
             label: "Synthetic held microphone".into(),
             live_source: None,
@@ -108,7 +108,7 @@ async fn run(
         });
         let held = shared.clone();
         specs.push(Spec::Video {
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_id: None,
             label: "Synthetic held camera".into(),
             live_source: None,

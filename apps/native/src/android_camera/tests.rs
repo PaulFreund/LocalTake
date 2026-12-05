@@ -379,11 +379,27 @@ fn replacement_is_exact_slot_only_and_neither_generic_factory_nor_locked_ui_bypa
                 .replace(0, Kind::Camera, "foreign".into(), "other".into())
                 .is_err()
         );
-        let (_, room) = source_choices::freeze(h.selection.clone()).unwrap();
+        let (initial, room) = source_choices::freeze(h.selection.clone()).unwrap();
+        let changes = room.source_updates();
+        h.app.set_source_choice_locked(true);
+        h.app.set_recording_phase(1);
         h.app.invoke_replace_camera(0, 1);
-        assert!(!h.app.get_source_error().is_empty());
+        assert!(!changes.has_changed().unwrap());
         assert_eq!(h.calls.builds.load(Ordering::Acquire), 1);
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+        {
+            h.app.set_recording_phase(2);
+            h.app.invoke_replace_camera(0, 1);
+            assert_eq!(h.app.get_source_error(), "");
+            assert!(changes.has_changed().unwrap());
+            assert_eq!(changes.borrow()[0].label(), initial[0].label());
+            assert_eq!(h.calls.builds.load(Ordering::Acquire), 2);
+            assert_eq!(live(&initial[0])(Instant::now()).err(), Some(video_source::Error::Unavailable));
+            assert_eq!(h.calls.live.load(Ordering::Acquire), 0);
+        }
         drop(room);
+        h.app.set_recording_phase(0);
+        h.app.set_source_choice_locked(false);
         h.app.invoke_replace_camera(0, 1);
         assert_eq!(h.app.get_source_error(), "");
         // A replacement keeps the existing live choice of the first camera.

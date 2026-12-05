@@ -449,7 +449,7 @@ pub(super) fn test(
             Ok((source, state))
         });
         let specs = vec![media_recorder::Spec::Video {
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_id: None,
             source: input,
             live_source: None,

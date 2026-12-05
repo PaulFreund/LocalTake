@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Duration;
 fn spec(factory: Option<video_source::LiveFactory>) -> Spec {
     Spec::Video {
-        #[cfg(any(windows, target_os = "macos", test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
         device_id: None,
         source: Arc::new(|_, _, _| panic!("idle cannot open a recording source")),
         live_source: factory,

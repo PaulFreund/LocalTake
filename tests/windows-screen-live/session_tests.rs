@@ -171,7 +171,7 @@ fn synthetic_choices() -> Selection {
             kind: Kind::Camera,
             label: "Synthetic camera".into(),
             spec: Spec::Video {
-                #[cfg(any(windows, target_os = "macos", test))]
+                #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                 device_id: None,
                 settings: camera_settings,
                 label: String::new(),
@@ -194,7 +194,7 @@ fn synthetic_choices() -> Selection {
             kind: Kind::Input,
             label: "Synthetic microphone".into(),
             spec: Spec::Audio {
-                #[cfg(any(windows, target_os = "macos", test))]
+                #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                 device_id: None,
                 label: String::new(),
                 source: Arc::new(|plan| audio_source::Source::spawn(plan, microphone)),

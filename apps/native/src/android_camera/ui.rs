@@ -37,7 +37,7 @@ impl Ui {
     fn choose(&self, app: &StudioWindow, source: Option<i32>, device: i32) {
         if !self.alive.load(Ordering::Acquire)
             || app.get_busy()
-            || app.get_source_choice_locked()
+            || (app.get_source_choice_locked() && !self.devices.room_devices(app))
             || app.get_devices_busy()
             || app.get_screen_handover_pending()
             || app.get_camera_permission_pending()

@@ -703,7 +703,7 @@ impl Worker {
             localtake_native_core::originals::Kind::Video,
         )
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pub(crate) fn spawn_pending_track(
         archive: Arc<Archive>,
         prepared: PreparedTake,

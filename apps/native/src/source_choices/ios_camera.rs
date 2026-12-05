@@ -25,7 +25,7 @@ fn unavailable() -> LiveFactory {
 }
 fn spec(live: LiveFactory) -> Spec {
     Spec::Video {
-        #[cfg(any(windows, target_os = "macos", test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
         device_id: None,
         // Original video is still gated; never fall through to another OS's
         // normal factory in portable tests or from an unbound choice.
@@ -172,7 +172,7 @@ impl Choices {
             return Err(format!("Höchstens {MAX_TRACKS} Aufnahmequellen freigeben."));
         }
         let choice = Choice {
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_slot: None,
             #[cfg(any(target_os = "android", test))]
             android_camera: None,

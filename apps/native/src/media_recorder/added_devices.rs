@@ -1,45 +1,62 @@
 use super::{Scope, Spec, Take};
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 use super::{
     CloseError, PreparedTake, Provider, Quality, RetiringLive, Slot, audio_source, live_audio,
     live_camera, media_take, preview, video_source,
 };
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Instant,
 };
-#[cfg(any(windows, target_os = "macos"))]
-use tokio::sync::watch;
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
+use tokio::sync::{oneshot, watch};
 
 #[derive(Default)]
 pub(super) struct Additions {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pending: Option<Addition>,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     errors: Vec<(Spec, Option<String>)>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 struct Addition {
     spec: Spec,
     cancel: watch::Sender<bool>,
     task: Pin<Box<dyn Future<Output = Outcome> + Send>>,
+    camera: Option<CameraHandover>,
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
+enum CameraHandover {
+    Preparing {
+        ready: oneshot::Receiver<()>,
+        allow_open: oneshot::Sender<()>,
+    },
+    Retiring(oneshot::Sender<()>),
+}
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
+struct CameraOpening {
+    ready: oneshot::Sender<()>,
+    allowed: oneshot::Receiver<()>,
 }
 
 pub(super) enum Outcome {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    CameraWriterReady,
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     Registered(Provider, media_take::PendingTrack),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     Failed(CloseError),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     Cancelled,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 pub(super) enum Replacement {
     RecordOnly,
     Audio(
@@ -54,19 +71,19 @@ pub(super) enum Replacement {
 
 /// A producer fixes its observer before starting. Install the replacement
 /// live feed after the original writer has accepted real media.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 pub(super) struct DeferredObserver<T: ?Sized> {
     state: Mutex<ObserverState<T>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 enum ObserverState<T: ?Sized> {
     Pending,
     Active(Arc<T>),
     Closed,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl<T: ?Sized> DeferredObserver<T> {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -95,7 +112,7 @@ impl<T: ?Sized> DeferredObserver<T> {
         }
     }
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl audio_source::Observer for DeferredObserver<dyn audio_source::Observer> {
     fn samples(
         &self,
@@ -113,7 +130,7 @@ impl audio_source::Observer for DeferredObserver<dyn audio_source::Observer> {
         }
     }
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl video_source::Observer for DeferredObserver<dyn video_source::Observer> {
     fn frame(
         &self,
@@ -135,22 +152,34 @@ impl video_source::Observer for DeferredObserver<dyn video_source::Observer> {
 
 impl Additions {
     pub(super) async fn changed(&mut self) -> Outcome {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
         if let Some(addition) = &mut self.pending {
+            if let Some(CameraHandover::Preparing { ready, .. }) = &mut addition.camera {
+                tokio::select! {
+                    result = ready => {
+                        if result.is_ok() {
+                            return Outcome::CameraWriterReady;
+                        }
+                        // The writer failed or was cancelled before asking to open.
+                        addition.camera = None;
+                    }
+                    outcome = addition.task.as_mut() => return outcome,
+                }
+            }
             return addition.task.as_mut().await;
         }
         std::future::pending().await
     }
 
     pub(super) fn cancel(&self) {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
         if let Some(addition) = &self.pending {
             addition.cancel.send_replace(true);
         }
     }
 
     pub(super) fn reason(&self) -> impl Iterator<Item = String> + '_ {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
         return self
             .errors
             .iter()
@@ -159,19 +188,19 @@ impl Additions {
                 (!*addition.cancel.borrow())
                     .then(|| format!("{} wird vorbereitet …", addition.spec.label()))
             }));
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
         std::iter::empty::<String>()
     }
 }
 
 impl Take {
     pub(super) fn queue_addition(&mut self, desired: &[Spec], scope: &Scope) -> bool {
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
         {
             let _ = (desired, scope);
             false
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
         {
             if !self.recording || self.closing.is_some() {
                 return false;
@@ -190,7 +219,7 @@ impl Take {
                 {
                     return !addition.cancel.send_replace(true) || errors_changed;
                 }
-                return errors_changed;
+                return self.allow_camera_open() || errors_changed;
             }
             let (Some(worker), Some(archive), Some(plan), Some(quality)) =
                 (&self.worker, &scope.archive, &self.plan, self.quality)
@@ -230,6 +259,19 @@ impl Take {
                         } else {
                             format!("{} ({})", spec.label(), previous + 1)
                         };
+                        let (camera, opening) = if spec.single_camera_owner() {
+                            let (ready_tx, ready) = oneshot::channel();
+                            let (allow_open, allowed) = oneshot::channel();
+                            (
+                                Some(CameraHandover::Preparing { ready, allow_open }),
+                                Some(CameraOpening {
+                                    ready: ready_tx,
+                                    allowed,
+                                }),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         let task = Box::pin(prepare_device(
                             spec.clone(),
                             label,
@@ -237,11 +279,13 @@ impl Take {
                             plan.clone(),
                             quality,
                             cancelled,
+                            opening,
                         ));
                         self.additions.pending = Some(Addition {
                             spec: spec.clone(),
                             cancel,
                             task,
+                            camera,
                         });
                         return true;
                     }
@@ -255,20 +299,62 @@ impl Take {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    fn retire_camera_for_replacement(&mut self, in_recording: bool) {
+        let addition = self.additions.pending.as_mut().unwrap();
+        let Some(CameraHandover::Preparing { allow_open, .. }) = addition.camera.take() else {
+            return;
+        };
+        if !in_recording || *addition.cancel.borrow() {
+            return;
+        }
+        addition.camera = Some(CameraHandover::Retiring(allow_open));
+        let at = Instant::now();
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.spec.single_camera_owner() && slot.provider.is_some() {
+                self.request_device_close(index, at);
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    fn allow_camera_open(&mut self) -> bool {
+        let addition = self.additions.pending.as_mut().unwrap();
+        if !matches!(addition.camera, Some(CameraHandover::Retiring(_)))
+            || *addition.cancel.borrow()
+            || self.slots.iter().any(|slot| {
+                slot.spec.single_camera_owner() && (slot.provider.is_some() || slot.removal_pending)
+            })
+        {
+            return false;
+        }
+        let Some(CameraHandover::Retiring(allow_open)) = addition.camera.take() else {
+            unreachable!()
+        };
+        let _ = allow_open.send(());
+        true
+    }
+
     pub(super) fn complete_addition(&mut self, outcome: Outcome, scope: Option<&Scope>) {
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
         {
             let _ = scope;
             match outcome {}
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
         {
+            if matches!(outcome, Outcome::CameraWriterReady) {
+                self.retire_camera_for_replacement(scope.is_some());
+                return;
+            }
             let addition = self
                 .additions
                 .pending
                 .take()
                 .expect("completion owns a pending device");
             match outcome {
+                Outcome::CameraWriterReady => unreachable!(),
                 Outcome::Failed(error) => {
                     if let Some(blocker) = error.audio_blocker() {
                         self.audio_release_error.get_or_insert(blocker);
@@ -330,7 +416,7 @@ impl Take {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pub(super) fn reject_device(&mut self, index: usize) {
         // The adopted slot already reports this error. Keep its exact request
         // here so an explicit retry can proceed after the device joins.
@@ -340,9 +426,9 @@ impl Take {
     }
 
     pub(super) fn advance_replacement(&mut self, index: usize, desired: &[Spec], scope: &Scope) {
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
         let _ = (index, desired, scope);
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
         {
             let slot = &self.slots[index];
             if slot.replacement.is_none()
@@ -372,7 +458,7 @@ impl Take {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     fn defer_replacement(&mut self, index: usize) -> Result<(), String> {
         let slot = &mut self.slots[index];
         match slot.provider.as_ref().unwrap() {
@@ -403,7 +489,7 @@ impl Take {
         Ok(())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     fn activate_replacement(&mut self, index: usize, replacement: Replacement, scope: &Scope) {
         let slot = &mut self.slots[index];
         match replacement {
@@ -460,14 +546,14 @@ impl Take {
     }
 
     pub(super) async fn finish_addition(&mut self) {
-        #[cfg(any(windows, target_os = "macos"))]
-        if self.additions.pending.is_some() {
+        #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+        while self.additions.pending.is_some() {
             let result = self.additions.changed().await;
             self.complete_addition(result, None);
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     fn bind_added_views(&mut self, index: usize, scope: &Scope) -> Result<(), String> {
         let slot = &mut self.slots[index];
         let chosen = slot.spec.live_choice();
@@ -528,7 +614,7 @@ impl Take {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 #[derive(Default)]
 struct Candidate {
     // Both owners stay here on a cancelled readiness check. The provider
@@ -537,7 +623,7 @@ struct Candidate {
     track: Option<media_take::PendingTrack>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 async fn prepare_device(
     spec: Spec,
     label: String,
@@ -545,11 +631,12 @@ async fn prepare_device(
     plan: PreparedTake,
     quality: Quality,
     mut cancelled: watch::Receiver<bool>,
+    opening: Option<CameraOpening>,
 ) -> Outcome {
     let mut device = Candidate::default();
     let prepared = tokio::select! { biased;
         _ = cancelled.wait_for(|requested| *requested) => Ok(false),
-        ready = device.prepare(spec, label, &setup, plan, quality) => ready.map(|()| true),
+        ready = device.prepare(spec, label, &setup, plan, quality, opening) => ready.map(|()| true),
     };
     let admitted = match prepared {
         Ok(true) => setup
@@ -573,7 +660,7 @@ async fn prepare_device(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl Candidate {
     async fn prepare(
         &mut self,
@@ -582,6 +669,7 @@ impl Candidate {
         setup: &media_take::TrackPreparation,
         plan: PreparedTake,
         quality: Quality,
+        opening: Option<CameraOpening>,
     ) -> Result<(), CloseError> {
         let (track_spec, open_video) = match spec {
             Spec::Audio { source, .. } => {
@@ -649,6 +737,11 @@ impl Candidate {
             .await
             .map_err(|e| CloseError::Other(e.to_string()))?;
         if let Some((source, settings)) = open_video {
+            if let Some(opening) = opening {
+                let closed = || CloseError::Other("Kamerafreigabe beendet.".into());
+                opening.ready.send(()).map_err(|_| closed())?;
+                opening.allowed.await.map_err(|_| closed())?;
+            }
             let media_take::Input::Video(input) = track.input.clone() else {
                 unreachable!()
             };

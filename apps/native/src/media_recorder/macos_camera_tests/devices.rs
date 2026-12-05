@@ -1,123 +1,15 @@
 use super::*;
-use crate::{audio_source::macos_input, macos_camera, source_choices};
-use localtake_native_core::{
-    Command, Credentials, Endpoint, Lifecycle, SavedRoom, Snapshot, Store,
+use crate::{
+    audio_source::macos_input,
+    macos_camera,
+    media_recorder::device_test_room::{Room, record_pcm},
+    source_choices,
 };
+use localtake_native_core::Lifecycle;
 use std::{
     sync::{Mutex, atomic::AtomicBool},
     time::Instant,
 };
-use tokio::sync::mpsc;
-
-struct Room {
-    commands: mpsc::Sender<recording::Input>,
-    snapshots: watch::Receiver<RecorderSnapshot>,
-    shutdown: watch::Sender<bool>,
-    core: mpsc::Sender<Command>,
-    actor: tokio::task::JoinHandle<()>,
-    _socket: tokio::net::TcpStream,
-}
-impl Room {
-    async fn start(
-        root: &std::path::Path,
-        archive: Arc<Archive>,
-        plan: PreparedTake,
-        initial: Vec<Spec>,
-        selections: watch::Receiver<Arc<Vec<Spec>>>,
-    ) -> Self {
-        let profile = root.join("profile");
-        let store = Arc::new(Store::open(&profile, &root.join("locks")).unwrap());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let room = SavedRoom {
-            version: 1,
-            endpoint: Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap()))
-                .unwrap(),
-            name: "Synthetic Mac device changes".into(),
-            credentials: Credentials {
-                room_id: plan.room_id(),
-                participant_id: plan.participant_id(),
-                token: "synthetic-only".into(),
-                invite_token: None,
-            },
-        };
-        fs::write(
-            profile.join("rooms").join(format!("{}.json", room.key())),
-            serde_json::to_vec(&room).unwrap(),
-        )
-        .unwrap();
-        let (created, mut opened) = mpsc::channel(1);
-        let factory: recording::Factory = Arc::new(move |mut scope| {
-            scope.origin = plan.origin();
-            scope.archive = Some(archive.clone());
-            let (commands_tx, commands) = mpsc::channel(4);
-            let (shutdown_tx, shutdown) = watch::channel(false);
-            let (updates, snapshots) = watch::channel(RecorderSnapshot::default());
-            assert!(
-                created
-                    .try_send((commands_tx, snapshots, shutdown_tx))
-                    .is_ok()
-            );
-            let initial = initial.clone();
-            let changes = selections.clone();
-            Recorder::spawn(scope, move |scope, core_io| async move {
-                let _core_io = core_io;
-                let io = recording::Io {
-                    commands,
-                    shutdown,
-                    updates,
-                };
-                run_with_sources(scope, io, initial, None, Some(changes)).await;
-            })
-        });
-        let (core, inputs) = mpsc::channel(4);
-        let (updates, _) = watch::channel(Snapshot::default());
-        let actor = tokio::spawn(localtake_native_core::run_with_recorder(
-            store, inputs, updates, factory,
-        ));
-        core.send(Command::Resume { key: room.key() })
-            .await
-            .unwrap();
-        let (commands, snapshots, shutdown) =
-            tokio::time::timeout(Duration::from_secs(5), opened.recv())
-                .await
-                .unwrap()
-                .unwrap();
-        let socket = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .unwrap()
-            .unwrap()
-            .0;
-        Self {
-            commands,
-            snapshots,
-            shutdown,
-            core,
-            actor,
-            _socket: socket,
-        }
-    }
-    async fn wait(&mut self, ready: impl FnMut(&RecorderSnapshot) -> bool) -> RecorderSnapshot {
-        let snapshot = tokio::time::timeout(Duration::from_secs(5), self.snapshots.wait_for(ready))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|state| state.clone());
-        snapshot.unwrap_or_else(|| {
-            panic!(
-                "synthetic recorder snapshot: {:?}",
-                *self.snapshots.borrow()
-            )
-        })
-    }
-    async fn close(self) {
-        self.shutdown.send_replace(true);
-        self.core.send(Command::Shutdown).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), self.actor)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-}
 
 fn camera(
     id: &str,
@@ -159,25 +51,7 @@ fn microphone(id: &str, fail_preparation: bool) -> macos_input::Input {
                 return Err(audio_source::Error::State);
             };
             audio_source::Source::spawn(plan, move |control| {
-                admission.check()?;
-                control.prepared(audio_source::Format::float(settings)?)?;
-                let Some(start) = control.wait_start() else {
-                    return Ok(());
-                };
-                let first = control.plan.origin()
-                    + Duration::from_secs_f64(start.take.local_start_ms() / 1000.);
-                let clock = crate::audio_worker::SampleClock::new(&start.take, settings, 0, first)?;
-                if !control.wait_until(first) || !control.running()? {
-                    return Ok(());
-                }
-                for block in 0..500 {
-                    if !control.wait_until(first + Duration::from_millis((block + 1) * 10)) {
-                        return Ok(());
-                    }
-                    admission.check()?;
-                    start.samples.samples(&clock, block * 480, vec![0.1; 480])?;
-                }
-                Err(audio_source::Error::Timeout)
+                record_pcm(control, settings, || admission.check())
             })
         }),
     )
@@ -307,7 +181,7 @@ async fn scoped_mac_devices_change_during_one_verified_take() {
         .set_mac_input(None, microphone("private-new-input", false), "Mic".into())
         .unwrap();
     let with_audio = with_fixture_codec(&changes.borrow(), &next_codec);
-    assert!(same_fixed_mac_sources(&initial, &with_audio));
+    assert!(same_fixed_sources(&initial, &with_audio));
     publish.send_replace(Arc::new(with_audio));
     room.wait(|s| s.status.as_ref().is_some_and(|t| t.sources.len() == 3))
         .await;

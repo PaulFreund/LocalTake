@@ -92,7 +92,7 @@ impl Input {
     }
     pub(crate) fn unbound_spec(&self) -> Spec {
         Spec::Audio {
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
             device_id: None,
             source: Arc::new(|_| Err(Error::State)),
             live_source: Some(Arc::new(|_| Err(Error::State))),

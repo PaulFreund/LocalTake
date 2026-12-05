@@ -8,7 +8,7 @@ impl Choices {
         input: Input,
         label: String,
     ) -> Result<(), String> {
-        self.mac_device_editable()?;
+        self.scoped_device_editable()?;
         if !input.ready() {
             return Err("Mac-Mikrofonwahl ist nicht mehr gültig. Eingang neu auswählen.".into());
         }

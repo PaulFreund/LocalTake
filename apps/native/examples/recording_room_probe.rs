@@ -468,7 +468,7 @@ async fn probe(
                     let live_owners = camera_owners.clone();
                     let original_owners = camera_owners.clone();
                     specs.push(media_recorder::Spec::Video {
-                        #[cfg(any(windows, target_os = "macos", test))]
+                        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                         device_id: Some("fixture-camera-a".into()),
                         live_source: Some({
                             Arc::new(move |origin| {
@@ -505,7 +505,7 @@ async fn probe(
                         let original_owners = capture_owners.clone();
                         let live_owners = capture_owners.clone();
                         specs.push(media_recorder::Spec::Audio {
-                            #[cfg(any(windows, target_os = "macos", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                             device_id: Some(format!("fixture-microphone-{index}").into()),
                             live_source: (index == 0 && live_audio).then(|| {
                                 Arc::new(move |origin| {
@@ -679,7 +679,7 @@ async fn probe(
                         let original_owners = camera_owners.clone();
                         let live_owners = camera_owners.clone();
                         media_recorder::Spec::Video {
-                            #[cfg(any(windows, target_os = "macos", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                             device_id: Some(format!("fixture-camera-{}{preparation}", if variant { "b" } else { "a" }).into()),
                             label: label.clone(),
                             settings: *settings,
@@ -710,7 +710,7 @@ async fn probe(
                         let original_owners = capture_owners.clone();
                         let live_owners = capture_owners.clone();
                         media_recorder::Spec::Audio {
-                            #[cfg(any(windows, target_os = "macos", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                             device_id: Some(format!("fixture-microphone-0{}{preparation}", if variant { "-b" } else { "" }).into()),
                             label: label.clone(),
                             source: Arc::new(move |plan| {
@@ -741,7 +741,7 @@ async fn probe(
                 let kind = text("kind")?;
                 let spec = match kind.as_str() {
                     "camera" => media_recorder::Spec::Video {
-                        #[cfg(any(windows, target_os = "macos", test))]
+                        #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                         device_id: Some("fixture-added-camera".into()),
                         source: Arc::new(|plan, settings, frames| {
                             video_source::Source::spawn(plan, settings, frames, |control| {
@@ -759,7 +759,7 @@ async fn probe(
                             else if unavailable { "Synthetic unavailable microphone" }
                             else { "Synthetic added microphone" };
                         media_recorder::Spec::Audio {
-                            #[cfg(any(windows, target_os = "macos", test))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android", test))]
                             device_id: Some(format!("fixture-{kind}").into()),
                             source: Arc::new(move |plan| {
                                 if unavailable {

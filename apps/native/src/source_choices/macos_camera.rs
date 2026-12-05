@@ -8,7 +8,7 @@ impl Choices {
         camera: MacCamera,
         label: String,
     ) -> Result<(), String> {
-        self.mac_device_editable()?;
+        self.scoped_device_editable()?;
         if !camera.ready() {
             return Err("Mac-Kamera aus der aktuellen Liste erneut auswählen.".into());
         }

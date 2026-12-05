@@ -151,7 +151,7 @@ impl Updates {
             Self::Audio(s) => s.borrow().state == audio::State::Prepared,
         }
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pub(crate) fn recording(&self) -> bool {
         match self {
             Self::Audio(updates) => updates.borrow().state == audio::State::Recording,
@@ -260,26 +260,26 @@ pub(crate) struct End {
 struct Requests {
     end: Option<End>,
     clock: Option<(PreparedTake, MeasuredClock)>,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     addition: Option<TrackAddition>,
     closing: bool,
 }
 enum Request {
     Clock(PreparedTake, MeasuredClock),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     Add(TrackAddition),
     End(End),
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 struct TrackAddition {
     track: Track,
     cancelled: watch::Receiver<bool>,
     reply: oneshot::Sender<Result<bool>>,
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 #[derive(Clone)]
 pub(crate) struct TrackRegistration(Arc<(Mutex<Requests>, Condvar)>);
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl TrackRegistration {
     pub(crate) async fn add(&self, track: Track, cancelled: watch::Receiver<bool>) -> Result<bool> {
         let (reply, result) = oneshot::channel();
@@ -344,7 +344,7 @@ impl Finalizer {
         let thread = std::thread::Builder::new()
             .name("localtake-take-owner".into())
             .spawn(move || {
-                #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+                #[cfg_attr(not(any(windows, target_os = "macos", target_os = "android")), allow(unused_mut))]
                 let (mut recording, mut tracks) = (recording, tracks);
                 let prepare = (|| -> Result<_> {
                     let lease = archive.capture_lease(&recording)?;
@@ -370,7 +370,7 @@ impl Finalizer {
                         let request = {
                             let mut slot = mailbox.0.lock().unwrap();
                             loop {
-                                #[cfg(any(windows, target_os = "macos"))]
+                                #[cfg(any(windows, target_os = "macos", target_os = "android"))]
                                 if let Some(addition) = slot.addition.take() {
                                     break Request::Add(addition);
                                 }
@@ -386,7 +386,7 @@ impl Finalizer {
                         };
                         match request {
                             Request::End(end) => break end,
-                            #[cfg(any(windows, target_os = "macos"))]
+                            #[cfg(any(windows, target_os = "macos", target_os = "android"))]
                             Request::Add(TrackAddition { track, cancelled, reply }) => {
                                 if *cancelled.borrow() {
                                     let _ = reply.send(Ok(false));
@@ -564,13 +564,13 @@ struct SourceTiming {
     start: Option<StartedTake>,
     stop_ms: Option<f64>,
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 pub(crate) struct PendingTrack {
     pub(crate) track: Track,
     pub(crate) input: Input,
     worker: Worker,
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl PendingTrack {
     pub(crate) async fn ready(&mut self) -> Result<()> {
         self.worker.prepared().await
@@ -582,14 +582,14 @@ impl PendingTrack {
         let _ = self.worker.close().await;
     }
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 pub(crate) struct TrackPreparation {
     archive: Arc<Archive>,
     plan: PreparedTake,
     recording: Recording,
     pub(crate) registration: TrackRegistration,
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 impl TrackPreparation {
     pub(crate) fn spawn(&self, spec: TrackSpec) -> Result<PendingTrack> {
         let binding = |track: &Track| {
@@ -1172,7 +1172,7 @@ impl Take {
         }
         self.finalizer.observe_clock(&self.plan, sample)
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pub(crate) fn track_preparation(&self, archive: Arc<Archive>) -> Result<TrackPreparation> {
         if self.closing || self.started.is_none() {
             return Err(Error::State);
@@ -1187,7 +1187,7 @@ impl Take {
             registration: TrackRegistration(self.finalizer.request.clone()),
         })
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pub(crate) fn adopt_track(&mut self, pending: PendingTrack) -> (usize, Input, Updates) {
         let index = self.tracks.len();
         let updates = pending.worker.updates();
@@ -1199,7 +1199,7 @@ impl Take {
         self.failures.push(None);
         (index, pending.input, updates)
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     pub(crate) fn start_added_track(&mut self, index: usize) -> Result<StartedTake> {
         let group = self.started.as_ref().ok_or(Error::State)?;
         let start = group.start_source_at(std::time::Instant::now()).map_err(|_| Error::State)?;

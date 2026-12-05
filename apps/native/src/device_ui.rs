@@ -231,7 +231,7 @@ impl DeviceUi {
             app.set_microphone_add_index(ModelRc::new(VecModel::from(index)));
         }
     }
-    /// Camera and microphone admission and removal in a desktop room.
+    /// Camera and microphone admission and removal in an open room.
     pub(crate) fn room_devices(&self, app: &StudioWindow) -> bool {
         matches!(app.get_recording_phase(), 0 | 2)
             && !self.closing.get()
@@ -267,12 +267,8 @@ impl DeviceUi {
         self.selected(app);
     }
     fn replace(&self, app: &StudioWindow, kind: devices::Kind, source: i32, device: i32) {
-        if self.closing.get()
-            || app.get_devices_busy()
-            || app.get_screen_handover_pending()
+        if !(self.editable(app) || self.room_devices(app))
             || !devices::source_selection_supported(kind)
-            || (!matches!(app.get_recording_phase(), 0 | 2)
-                && self.selection.lock().unwrap().devices_in_room())
         {
             return;
         }
@@ -535,7 +531,7 @@ pub(crate) fn bind_with_playback(
         devices::Kind::Input,
     ));
     app.set_output_choice_supported(cfg!(any(target_os = "android", windows, target_os = "macos")));
-    app.set_room_devices_supported(cfg!(any(windows, target_os = "macos")));
+    app.set_room_devices_supported(cfg!(any(windows, target_os = "macos", target_os = "android")));
     #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     {
         let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
