@@ -1,6 +1,6 @@
 // Compare media timestamps with the requested recording window, never the time
 // spent closing files. Small capture/stop scheduling delays are tolerated.
-import type { Inventory } from "./index.js";
+import type { Inventory, RecordingMeta } from "./index.js";
 export type CaptureWindow = { startMs: number; stopMs: number };
 export type MediaCoverage = {
   label: string;
@@ -9,8 +9,16 @@ export type MediaCoverage = {
   savedMs: number;
   frameRate?: number;
 };
-export function inventoryCoverage(inventory: Inventory): MediaCoverage[] {
-  const result = new Map<string, MediaCoverage>();
+export function trackWindow(
+  recording: RecordingMeta,
+  trackId: string,
+): CaptureWindow | undefined {
+  return recording.trackWindows?.find((track) => track.trackId === trackId);
+}
+export function inventoryCoverage(
+  inventory: Inventory,
+): (MediaCoverage & { trackId: string })[] {
+  const result = new Map<string, MediaCoverage & { trackId: string }>();
   const tracks = new Map(
     inventory.tracks.map((track) => [
       `${track.trackId}/${track.epochId}`,
@@ -20,6 +28,7 @@ export function inventoryCoverage(inventory: Inventory): MediaCoverage[] {
   for (const track of inventory.tracks) {
     if (!result.has(track.trackId))
       result.set(track.trackId, {
+        trackId: track.trackId,
         label: track.label,
         frameRate: track.frameRate,
         savedMs: 0,
@@ -70,26 +79,35 @@ export function takeCoverage<T extends Inventory>(
   inventories: T[],
   expectedMs = 0,
 ): T[] {
-  const durations = inventories.flatMap((inventory) =>
-    inventoryCoverage(inventory).map((media) => ({
-      inventory,
-      track: media,
-      ms: media.savedMs,
-    })),
+  const mediaByInventory = inventories.map(inventoryCoverage);
+  const reference = Math.max(
+    expectedMs,
+    0,
+    ...mediaByInventory.flatMap((tracks) =>
+      tracks.map((track) => track.savedMs),
+    ),
   );
-  const reference = Math.max(expectedMs, 0, ...durations.map((d) => d.ms));
-  return inventories.map((inventory) => {
-    const issues = durations
-      .filter(
-        (d) =>
-          d.inventory === inventory &&
-          reference - d.ms >
-            Math.max(500, d.track.frameRate ? 2000 / d.track.frameRate : 0),
-      )
-      .map(
-        (d) =>
-          `${d.track.label}: Aufnahme unvollständig – ${(d.ms / 1000).toFixed(2)} s vorhanden; dieser Take umfasst mindestens ${(reference / 1000).toFixed(2)} s.`,
+  return inventories.map((inventory, index) => {
+    const tracks = mediaByInventory[index];
+    const issues: string[] = [];
+    for (const window of inventory.recording.trackWindows ?? []) {
+      const track = tracks.find((track) => track.trackId === window.trackId);
+      const issue = track
+        ? coverageIssue(track, window)
+        : "Aufnahmezeitraum für eine ausgewählte Quelle ist nicht nachgewiesen.";
+      if (issue) issues.push(issue);
+    }
+    for (const track of tracks) {
+      if (trackWindow(inventory.recording, track.trackId)) continue;
+      const tolerance = Math.max(
+        500,
+        track.frameRate ? 2000 / track.frameRate : 0,
       );
+      if (reference - track.savedMs > tolerance)
+        issues.push(
+          `${track.label}: Aufnahme unvollständig – ${(track.savedMs / 1000).toFixed(2)} s vorhanden; dieser Take umfasst mindestens ${(reference / 1000).toFixed(2)} s.`,
+        );
+    }
     return issues.length
       ? {
           ...inventory,

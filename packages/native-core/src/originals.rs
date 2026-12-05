@@ -3,7 +3,7 @@
 pub use crate::original_finalization::{
     CaptureWindow, Completion, SourceState, SourceStatus, StructuredMetadata,
 };
-pub use crate::original_format::{Clock, Codec, Kind, Recording, Segment, Track};
+pub use crate::original_format::{Clock, Codec, Kind, Recording, Segment, Track, TrackWindow};
 pub use crate::original_clock_observation::{ClockObservation, MeasuredClock};
 pub use crate::original_media::{AudioSegment, AvcSegment};
 pub use crate::original_session::{

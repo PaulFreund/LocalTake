@@ -13,6 +13,14 @@ pub(crate) fn bounded(value: &str, max: usize) -> bool {
     value.encode_utf16().count() <= max
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrackWindow {
+    pub track_id: Uuid,
+    pub start_ms: f64,
+    pub stop_ms: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Recording {
@@ -23,6 +31,8 @@ pub struct Recording {
     pub created_at: String,
     pub app_version: String,
     pub track_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_windows: Vec<TrackWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +50,22 @@ impl Recording {
             || !bounded(&self.app_version, 40)
             || !(1..=16).contains(&self.track_ids.len())
             || self.track_ids.iter().collect::<HashSet<_>>().len() != self.track_ids.len()
+            || self.track_windows.len() > self.track_ids.len()
+            || self
+                .track_windows
+                .iter()
+                .map(|t| t.track_id)
+                .collect::<HashSet<_>>()
+                .len()
+                != self.track_windows.len()
+            || self.track_windows.iter().any(|t| {
+                !self.track_ids.contains(&t.track_id)
+                    || !t.start_ms.is_finite()
+                    || !t.stop_ms.is_finite()
+                    || t.start_ms.abs() > JS_INTEGER as f64
+                    || t.stop_ms.abs() > JS_INTEGER as f64
+                    || t.stop_ms < t.start_ms
+            })
             || self.session_name.as_ref().is_some_and(|s| !bounded(s, 80))
             || self
                 .session_started_at

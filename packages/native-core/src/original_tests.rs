@@ -16,6 +16,7 @@ pub(crate) fn fixture() -> (Recording, Track) {
         created_at: "2026-11-03T00:00:00.000Z".into(),
         app_version: "native-test".into(),
         track_ids: vec![track_id],
+        track_windows: Vec::new(),
         room_id: Some(Uuid::new_v4()),
         session_name: Some("Native original test".into()),
         session_started_at: Some("2026-11-03T00:00:00.000Z".into()),

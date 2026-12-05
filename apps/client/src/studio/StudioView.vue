@@ -220,29 +220,12 @@ const sourceOf = (kind: "audio" | "video") =>
 // Devices used by another source are left out, like the native lists.
 const deviceList = (kind: "audio" | "video") =>
   freeDevices(kind, sourceOf(kind));
-const sourcesLocked = () =>
-  Boolean(
-    studio.value.recording ||
-    studio.value.pendingStart ||
-    studio.value.groupActive ||
-    studio.value.sourcesChanging,
-  );
+const sourcesLocked = () => studio.value.sourceControlsLocked;
 const pickDevice = (kind: "audio" | "video", deviceId: string) => {
   const source = sourceOf(kind);
   if (source && source.settings.deviceId !== deviceId)
     act(() => studio.value.switchSource(source.id, deviceId));
 };
-const progress = computed(() => {
-  const sources =
-    (studio.value.recording || studio.value.lastRecording)?.status.sources ??
-    [];
-  return sources.length
-    ? {
-        saved: Math.min(...sources.map((s) => s.savedSeconds)),
-        captured: Math.max(...sources.map((s) => s.capturedSeconds)),
-      }
-    : { saved: 0, captured: 0 };
-});
 const preparing = computed(
   () =>
     studio.value.pendingStart ||
@@ -512,13 +495,13 @@ const pill =
       />
       <span v-if="studio.recording && !preparing" class="tabular-nums">
         <span class="font-mono">{{
-          duration(studio.recording?.elapsedSeconds ?? progress.captured)
+          duration(studio.recording.elapsedSeconds)
         }}</span>
         <span
           class="text-muted-foreground"
           :class="{ 'text-destructive': failedSources.length }"
         >
-          · gesichert bis {{ duration(progress.saved)
+          · gesichert bis {{ duration(studio.recording.savedThroughSeconds)
           }}{{ failedSources.length ? " · Spur ausgefallen" : "" }}</span
         >
       </span>
@@ -642,15 +625,10 @@ const pill =
                     aria-hidden="true"
                   />{{ d.label || `Mikrofon ${i + 1}` }}
                 </DropdownMenuItem>
-                <p
-                  v-if="sourcesLocked()"
-                  class="px-2 py-1 text-xs text-muted-foreground"
-                >
-                  Nach der Aufnahme änderbar.
-                </p>
               </template>
               <DropdownMenuItem
                 v-else
+                :disabled="sourcesLocked()"
                 @select="act(() => studio.addExtra('audio'))"
                 >Mikrofon hinzufügen</DropdownMenuItem
               >
@@ -700,15 +678,10 @@ const pill =
                     aria-hidden="true"
                   />{{ d.label || `Kamera ${i + 1}` }}
                 </DropdownMenuItem>
-                <p
-                  v-if="sourcesLocked()"
-                  class="px-2 py-1 text-xs text-muted-foreground"
-                >
-                  Nach der Aufnahme änderbar.
-                </p>
               </template>
               <DropdownMenuItem
                 v-else
+                :disabled="sourcesLocked()"
                 @select="act(() => studio.addExtra('video'))"
                 >Kamera hinzufügen</DropdownMenuItem
               >

@@ -638,6 +638,7 @@ impl Take {
             created_at: plan.created_at().into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             track_ids: tracks.iter().map(|t| t.track_id).collect(),
+            track_windows: Vec::new(),
             room_id: Some(plan.room_id()),
             session_name: None,
             session_started_at: None,

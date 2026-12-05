@@ -1,4 +1,8 @@
-import { CaptureManager, type Quality } from "../capture/manager.js";
+import {
+  CaptureManager,
+  type AdmitSource,
+  type Quality,
+} from "../capture/manager.js";
 import { preferredDevice, rememberDevice } from "../capture/preferences.js";
 import {
   LocalStore,
@@ -825,7 +829,21 @@ export class StudioRuntime extends EventTarget {
     );
   }
   get sourcesChanging() {
-    return this.openingDefaults || this.capture.sources.some((s) => s.changing);
+    return (
+      this.editingSources ||
+      this.openingDefaults ||
+      this.capture.sources.some((s) => s.changing)
+    );
+  }
+  private editingSources = false;
+  get sourceControlsLocked() {
+    return (
+      this.storageChoosing ||
+      this.sourcesChanging ||
+      this.pendingStart ||
+      this.stoppingLocal !== null ||
+      (this.recording ? !this.recording.sourcesEditable : this.groupActive)
+    );
   }
   invalidate() {
     this.checkRevision++;
@@ -852,35 +870,53 @@ export class StudioRuntime extends EventTarget {
       /* secure context / permission shown by preflight */
     }
   }
-  private assertSourcesEditable() {
-    if (this.sourcesChanging)
-      throw new Error("Gerätewechsel zuerst abschließen.");
-    if (this.recording || this.pendingStart || this.groupActive)
-      throw new Error("Quellen erst nach Ende der Aufnahme ändern.");
+  private async editSources<T>(operation: (admit?: AdmitSource) => Promise<T>) {
+    if (this.sourceControlsLocked)
+      throw new Error(
+        "Laufenden Gerätewechsel, Aufnahmevorbereitung oder Abschluss abwarten.",
+      );
+    const recorder = this.recording;
+    this.editingSources = true;
+    this.invalidate();
+    try {
+      return await operation(
+        recorder
+          ? (source, previousId) => {
+              if (this.recording !== recorder)
+                throw new Error(
+                  "Die Aufnahme wurde während des Gerätewechsels beendet.",
+                );
+              return recorder.addSource(source, previousId);
+            }
+          : undefined,
+      );
+    } finally {
+      this.editingSources = false;
+      this.publishPresence();
+      this.changed();
+    }
   }
   async add(kind: "audio" | "video", id: string) {
-    this.assertSourcesEditable();
-    this.invalidate();
-    this.error = "";
-    this.notice = `${kind === "video" ? "Kamera" : "Mikrofon"} wird geöffnet. Falls der Browser eine Freigabe anzeigt, bitte bestätigen.`;
-    this.changed();
-    try {
-      const source = id
-        ? await this.capture.add(kind, id, this.quality)
-        : await this.capture.addDefault(kind, this.quality);
-      rememberDevice(source);
-      delete this.sourceErrors[kind];
-      await this.devicesRefresh();
-      this.notice = `${source.label} ist bereit.`;
+    return this.editSources(async (admit) => {
+      this.error = "";
+      this.notice = `${kind === "video" ? "Kamera" : "Mikrofon"} wird geöffnet. Falls der Browser eine Freigabe anzeigt, bitte bestätigen.`;
       this.changed();
-    } catch (error) {
-      this.notice = "";
-      const reason = mediaError(error);
-      if (!this.capture.sources.some((s) => s.kind === kind))
-        this.sourceErrors[kind] = reason;
-      this.changed();
-      throw new Error(reason, { cause: error });
-    }
+      try {
+        const source = id
+          ? await this.capture.add(kind, id, this.quality, admit)
+          : await this.capture.addDefault(kind, this.quality, "", admit);
+        rememberDevice(source);
+        delete this.sourceErrors[kind];
+        await this.devicesRefresh();
+        this.notice = `${source.label} ist bereit.`;
+      } catch (error) {
+        this.notice = "";
+        const reason = mediaError(error);
+        if (!this.capture.sources.some((s) => s.kind === kind))
+          this.sourceErrors[kind] = reason;
+        throw new Error(reason, { cause: error });
+      }
+    });
   }
   // "+" adds another device of this kind; the first unused one is preselected
   // and can then be changed in the source itself.
@@ -904,22 +940,34 @@ export class StudioRuntime extends EventTarget {
     await this.add(kind, unused?.deviceId ?? "");
   }
   async switchSource(id: string, deviceId: string) {
-    this.assertSourcesEditable();
-    this.invalidate();
-    this.error = "";
-    this.notice = "Gerät wird gewechselt …";
-    this.changed();
-    try {
-      const source = await this.capture.switch(id, deviceId, this.quality);
-      rememberDevice(source);
-      await this.devicesRefresh();
-      this.notice = `${source.label} ist bereit.`;
-    } catch (error) {
-      this.notice = "";
-      throw error;
-    } finally {
+    return this.editSources(async (admit) => {
+      this.error = "";
+      this.notice = "Gerät wird gewechselt …";
       this.changed();
-    }
+      try {
+        const source = await this.capture.switch(
+          id,
+          deviceId,
+          this.quality,
+          admit,
+        );
+        rememberDevice(source);
+        await this.devicesRefresh();
+        this.notice = `${source.label} ist bereit.`;
+      } catch (error) {
+        this.notice = "";
+        throw error;
+      }
+    });
+  }
+  removeSource(id: string) {
+    if (this.sourceControlsLocked)
+      throw new Error(
+        "Laufenden Gerätewechsel, Aufnahmevorbereitung oder Abschluss abwarten.",
+      );
+    this.recording?.removeSource(id);
+    this.capture.remove(id);
+    this.invalidate();
   }
   // One camera and one microphone are opened by default once a recording folder
   // is available; further sources are optional extras.
@@ -1899,6 +1947,14 @@ export class StudioRuntime extends EventTarget {
     this.changed();
   }
   async screen() {
+    if (this.recording && this.recordScreen) {
+      const current = this.capture.sources.find(
+        (source) => source.kind === "screen",
+      );
+      if (current) this.removeSource(current.id);
+      else await this.editSources((admit) => this.capture.screen(admit));
+      return;
+    }
     await this.capture.screen();
     if (!this.recording) this.invalidate();
   }

@@ -45,9 +45,7 @@ const deviceGroups = [
   { kind: "video", label: "Video", extra: "Weitere Kamera" },
   { kind: "screen", label: "Bildschirm", extra: "" },
 ] as const;
-const sourceLocked = computed(
-  () => props.locked || studio.value.sourcesChanging,
-);
+const sourceLocked = computed(() => studio.value.sourceControlsLocked);
 const outputs = computed(() => {
   const current = studio.value.output.device;
   const devices = studio.value.devices.filter(

@@ -30,10 +30,10 @@ const CAPTURE_REPLY_MS = 2_000;
 
 type Runner = {
   sourceId: string;
-  worker: Worker;
   stop: (reason?: string) => void;
   finished: Promise<SourceStatus>;
   ready: Promise<void>;
+  enroll: () => void;
   activate: () => void;
   cleanup: () => void;
 };
@@ -48,6 +48,9 @@ export class RecordingSession extends EventTarget {
   private preparation: Promise<void> | null = null;
   private active = false;
   private stopRequested = false;
+  private sourceChange: Promise<void> | null = null;
+  private candidate: Runner | null = null;
+  private readonly sourceTimes = new Map<string, Partial<CaptureWindow>>();
   private timing: CaptureWindow | null = null;
   private readonly mediaStarts = new Map<string, number>();
   private issues: string[] = [];
@@ -61,9 +64,34 @@ export class RecordingSession extends EventTarget {
   get elapsedSeconds() {
     return (performance.now() - this.startedAtMs) / 1000;
   }
+  get savedThroughSeconds() {
+    const progress = this.status.sources.map((source) => ({
+      active: this.hasSource(source.trackId),
+      end:
+        ((this.mediaStarts.get(source.trackId) ??
+          this.sourceTimes.get(source.trackId)?.startMs ??
+          this.startedAtMs) -
+          this.startedAtMs) /
+          1000 +
+        source.savedSeconds,
+    }));
+    const active = progress.filter((source) => source.active);
+    return active.length
+      ? Math.max(0, Math.min(...active.map((source) => source.end)))
+      : Math.max(0, ...progress.map((source) => source.end));
+  }
+  get sourcesEditable() {
+    return this.active && !this.stopRequested && !this.sourceChange;
+  }
+  hasSource(id: string) {
+    return (
+      this.meta.trackIds.includes(id) &&
+      this.sourceTimes.get(id)?.stopMs === undefined
+    );
+  }
   private ended = (event: Event) => {
     const source = (event as CustomEvent<CaptureSource>).detail;
-    if (this.meta.trackIds.includes(source.id)) {
+    if (this.hasSource(source.id)) {
       void this.event("device-ended", { trackId: source.id });
       this.runners
         .find((r) => r.sourceId === source.id)
@@ -110,6 +138,66 @@ export class RecordingSession extends EventTarget {
   private checkOpen() {
     if (this.stopRequested)
       throw new DOMException("Aufnahmevorbereitung abgebrochen.", "AbortError");
+  }
+  async addSource(source: CaptureSource, previousId?: string) {
+    if (!this.sourcesEditable)
+      throw new Error(
+        "Quellenwechsel ist während des Aufnahmeabschlusses nicht möglich.",
+      );
+    if (this.meta.trackIds.includes(source.id))
+      throw new Error("Diese Aufnahmespur wurde bereits verwendet.");
+    if (this.meta.trackIds.length >= 16)
+      throw new Error("Dieser Take enthält bereits 16 Aufnahmespuren.");
+    const operation = this.enrollSource(source, previousId);
+    this.sourceChange = operation;
+    try {
+      await operation;
+    } finally {
+      this.sourceChange = null;
+    }
+  }
+  private async enrollSource(source: CaptureSource, previousId?: string) {
+    const context = await this.capture.audioContext();
+    if (source.kind === "audio") await prepareAudioClock(context);
+    this.checkOpen();
+    const proposed = {
+      ...this.meta,
+      trackIds: [...this.meta.trackIds, source.id],
+    };
+    const runner = this.createRunner(source, context, proposed, false);
+    this.candidate = runner;
+    let committed = false;
+    try {
+      await runner.ready;
+      this.checkOpen();
+      if (source.track.readyState !== "live")
+        throw new Error(`${source.label}: Gerät nicht verfügbar.`);
+      this.meta = await this.store.reviseRecording(this.meta, {
+        add: source.id,
+      });
+      this.runners.push(runner);
+      this.sources.push(source);
+      committed = true;
+      runner.enroll();
+      const startMs = performance.now();
+      this.sourceTimes.set(source.id, { startMs });
+      this.checkOpen();
+      this.capture.updateTrackMute(source);
+      runner.activate();
+      if (previousId) this.removeSource(previousId, startMs);
+    } catch (error) {
+      if (committed)
+        runner.stop(error instanceof Error ? error.message : String(error));
+      else runner.cleanup();
+      throw error;
+    } finally {
+      this.candidate = null;
+    }
+  }
+  removeSource(id: string, at = performance.now()) {
+    if (this.stopRequested || !this.hasSource(id)) return;
+    this.sourceTimes.set(id, { ...this.sourceTimes.get(id), stopMs: at });
+    this.runners.find((runner) => runner.sourceId === id)?.stop();
   }
   private async initialize() {
     if (!this.sources.length)
@@ -186,7 +274,10 @@ export class RecordingSession extends EventTarget {
           void this.writeMetadata(
             this.store.observeClock(
               this.meta,
-              this.clockTracks.filter((t) => this.mediaStarts.has(t.trackId)),
+              this.clockTracks.filter(
+                (t) =>
+                  this.mediaStarts.has(t.trackId) && this.hasSource(t.trackId),
+              ),
               this.clock.snapshot(),
               performance.now(),
             ),
@@ -201,7 +292,12 @@ export class RecordingSession extends EventTarget {
       throw error;
     }
   }
-  private createRunner(source: CaptureSource, context: AudioContext): Runner {
+  private createRunner(
+    source: CaptureSource,
+    context: AudioContext,
+    recording = this.meta,
+    enrolled = true,
+  ): Runner {
     const settings = source.track.getSettings();
     const channels =
       source.kind === "audio"
@@ -314,7 +410,12 @@ export class RecordingSession extends EventTarget {
     const finished = new Promise<SourceStatus>((resolve) => {
       resolveFinished = resolve;
     });
+    let buffered: SourceStatus | undefined;
     const update = (status: SourceStatus) => {
+      if (!enrolled) {
+        buffered = status;
+        return false;
+      }
       const index = this.status.sources.findIndex(
         (s) => s.trackId === status.trackId,
       );
@@ -538,7 +639,7 @@ export class RecordingSession extends EventTarget {
       type: "init",
       root: this.store.root,
       area: this.store.area,
-      recording: this.meta,
+      recording,
       track,
       mainTimeOrigin: performance.timeOrigin,
       deferredStart: true,
@@ -583,10 +684,17 @@ export class RecordingSession extends EventTarget {
     this.clockTracks.push(track);
     return {
       sourceId: source.id,
-      worker,
       finished,
       ready: prepared,
+      enroll: () => {
+        enrolled = true;
+        if (buffered) update(buffered);
+      },
       activate: () => {
+        if (done || stopRequested || source.track.readyState !== "live")
+          throw new Error(
+            `${source.label}: Aufnahmequelle konnte nicht gestartet werden.`,
+          );
         activated = true;
         mediaProgress();
         if (node) node.port.postMessage({ type: "start" });
@@ -663,6 +771,7 @@ export class RecordingSession extends EventTarget {
       if (this.timing)
         this.timing.stopMs = Math.max(this.timing.startMs, expectedStopMs);
       this.runners.forEach((r) => r.stop());
+      this.candidate?.stop();
     }
     return (this.stopping ??= this.finalize());
   }
@@ -672,6 +781,20 @@ export class RecordingSession extends EventTarget {
     this.status.state = "finalizing";
     this.publish();
     await this.preparation?.catch(() => undefined);
+    let sourceChangeSettled = true;
+    try {
+      const change = this.sourceChange;
+      if (change) {
+        await storageDeadline(
+          () => change.catch(() => undefined),
+          "Quellenwechsel abschließen",
+          FINALIZE_METADATA_MS,
+        );
+      }
+    } catch (error) {
+      sourceChangeSettled = false;
+      this.metadataError(error);
+    }
     const sources = await Promise.all(this.runners.map((r) => r.finished));
     try {
       await storageDeadline(
@@ -685,10 +808,28 @@ export class RecordingSession extends EventTarget {
     this.status.sources = sources;
     if (!this.active)
       this.issues.push("Aufnahme wurde vor dem Start abgebrochen.");
+    const trackWindows: NonNullable<RecordingMeta["trackWindows"]> = [];
     if (this.timing)
       for (const source of sources) {
+        const times = this.sourceTimes.get(source.trackId);
+        const start = Math.min(
+          this.timing.stopMs,
+          Math.max(this.timing.startMs, times?.startMs ?? this.timing.startMs),
+        );
+        const stop = Math.max(
+          start,
+          Math.min(this.timing.stopMs, times?.stopMs ?? this.timing.stopMs),
+        );
+        const window = {
+          trackId: source.trackId,
+          startMs: start,
+          stopMs: stop,
+        };
+        if (times) trackWindows.push(window);
         const startMs = this.mediaStarts.get(source.trackId);
-        const capture = this.sources.find((s) => s.id === source.trackId);
+        const track = this.clockTracks.find(
+          (t) => t.trackId === source.trackId,
+        );
         const issue = coverageIssue(
           {
             label: source.label,
@@ -698,9 +839,9 @@ export class RecordingSession extends EventTarget {
                 ? undefined
                 : startMs + source.capturedSeconds * 1000,
             savedMs: source.savedSeconds * 1000,
-            frameRate: capture?.track.getSettings().frameRate,
+            frameRate: track?.frameRate,
           },
-          this.timing,
+          window,
         );
         if (issue) {
           this.issues.push(issue);
@@ -717,9 +858,19 @@ export class RecordingSession extends EventTarget {
         ? "saved"
         : "partial";
     try {
+      if (!sourceChangeSettled) {
+        this.status.state = "partial";
+        return;
+      }
       await storageDeadline(
-        () =>
-          this.store.finish(this.meta, {
+        async (signal) => {
+          if (trackWindows.length) {
+            this.meta = await this.store.reviseRecording(this.meta, {
+              trackWindows,
+            });
+          }
+          signal.throwIfAborted();
+          await this.store.finish(this.meta, {
             formatVersion: 1,
             recordingId: this.meta.recordingId,
             participantId: this.meta.participantId,
@@ -727,7 +878,8 @@ export class RecordingSession extends EventTarget {
             sources,
             issues: this.issues,
             ...(this.timing ? { timing: this.timing } : {}),
-          }),
+          });
+        },
         "Aufnahmeabschluss speichern",
         FINALIZE_METADATA_MS,
       );

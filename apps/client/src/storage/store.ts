@@ -21,6 +21,7 @@ import {
   coverageIssue,
   inventoryCoverage,
   takeCoverage,
+  trackWindow,
 } from "../../../../packages/protocol/src/coverage.js";
 import { takePath } from "./layout.js";
 import {
@@ -99,6 +100,20 @@ export async function verifyExportFiles(
         `Exportdatei verändert oder unvollständig: ${item.name}.`,
       );
   }
+}
+
+function fitsTrackWindows(
+  recording: RecordingMeta,
+  timing: Completion["timing"],
+) {
+  return (
+    recording.trackWindows?.every(
+      (track) =>
+        timing &&
+        track.startMs >= timing.startMs &&
+        track.stopMs <= timing.stopMs,
+    ) ?? true
+  );
 }
 
 function recordingLock(
@@ -388,23 +403,30 @@ export async function writeImmutable(
     }
   };
   stage("Dateisperre");
-  const write = () => writeLocked(dir, name, bytes, stage);
-  // UUID directory names make this lock common to tabs and workers for the same original.
-  // A coincidentally equal name in another root merely serializes two unrelated writes.
-  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
-  if (typeof isSecureContext !== "undefined" && !locks)
-    throw new Error("Sicherer Dateizugriff benötigt die Web Locks API.");
   try {
-    return await (locks
-      ? locks.request(
-          `localtake-file-${dir.name}-${name}`,
-          { signal: storageActivity(dir)?.signal },
-          write,
-        )
-      : write());
+    return await withOriginalFileLock(dir, name, () =>
+      writeLocked(dir, name, bytes, stage),
+    );
   } finally {
     stage();
   }
+}
+function withOriginalFileLock<T>(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  // UUID directory names make this lock common to tabs and workers for the same original.
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (typeof isSecureContext !== "undefined" && !locks)
+    throw new Error("Sicherer Dateizugriff benötigt die Web Locks API.");
+  return locks
+    ? locks.request(
+        `localtake-file-${dir.name}-${name}`,
+        { signal: storageActivity(dir)?.signal },
+        write,
+      )
+    : write();
 }
 async function writeLocked(
   dir: FileSystemDirectoryHandle,
@@ -465,8 +487,8 @@ export async function writeJson(
     progress,
   );
 }
-// Only regenerable metadata/preferences use replacement. Media and segment receipts
-// always go through writeImmutable, including during transfer resumption.
+// Media and segment receipts always go through writeImmutable. An open
+// recorder appends track information through reviseRecording.
 export async function replaceJson(
   dir: FileSystemDirectoryHandle,
   name: string,
@@ -876,6 +898,53 @@ export class LocalStore {
       this.options.onWriteProgress,
     );
   }
+  async reviseRecording(
+    recording: RecordingMeta,
+    change:
+      | { add: string }
+      | { trackWindows: NonNullable<RecordingMeta["trackWindows"]> },
+  ): Promise<RecordingMeta> {
+    const previous = recordingMetaSchema.parse(recording);
+    if (
+      this.area !== "local" ||
+      previous.purpose !== "recording" ||
+      previous.trackWindows ||
+      ("add" in change && previous.trackIds.includes(change.add))
+    )
+      throw new Error("Diese Aufnahmemetadaten können nicht erweitert werden.");
+    const updated = recordingMetaSchema.parse(
+      "add" in change
+        ? { ...previous, trackIds: [...previous.trackIds, change.add] }
+        : { ...previous, trackWindows: change.trackWindows },
+    );
+    const dir = await this.participant(
+      previous.recordingId,
+      previous.participantId,
+    );
+    const name = "recording.json";
+    const read = async () => {
+      const { bytes } = await readStableFile(dir, name);
+      return JSON.stringify(
+        recordingMetaSchema.parse(JSON.parse(new TextDecoder().decode(bytes))),
+      );
+    };
+    const wanted = JSON.stringify(updated);
+    await withOriginalFileLock(dir, name, async () => {
+      const stored = await read();
+      if (stored === wanted) return;
+      if (
+        stored !== JSON.stringify(previous) ||
+        (await existingFile(dir, "completion.json"))
+      )
+        throw new Error("Aufnahmemetadaten wurden zwischenzeitlich geändert.");
+      await replaceJson(dir, name, updated);
+      if ((await read()) !== wanted)
+        throw new Error(
+          "Erweiterte Aufnahmemetadaten konnten nicht bestätigt werden.",
+        );
+    });
+    return updated;
+  }
   async prepareTrack(recording: RecordingMeta, track: TrackMeta) {
     trackMetaSchema.parse(track);
     const base = await this.participant(
@@ -1094,12 +1163,28 @@ export class LocalStore {
   }
   async finish(recording: RecordingMeta, completion: Completion) {
     completionSchema.parse(completion);
-    await writeJson(
-      await this.participant(recording.recordingId, recording.participantId),
-      "completion.json",
-      completion,
-      this.options.onWriteProgress,
+    if (!fitsTrackWindows(recording, completion.timing))
+      throw new Error("Spurzeitraum passt nicht zum Aufnahmeabschluss.");
+    const dir = await this.participant(
+      recording.recordingId,
+      recording.participantId,
     );
+    await withOriginalFileLock(dir, "recording.json", async () => {
+      const stored = recordingMetaSchema.parse(
+        await readJson(dir, "recording.json"),
+      );
+      if (
+        JSON.stringify(stored) !==
+        JSON.stringify(recordingMetaSchema.parse(recording))
+      )
+        throw new Error("Aufnahmemetadaten wurden vor dem Abschluss geändert.");
+      await writeJson(
+        dir,
+        "completion.json",
+        completion,
+        this.options.onWriteProgress,
+      );
+    });
   }
   async segmentFile(segment: Segment): Promise<File> {
     segmentSchema.parse(segment);
@@ -1633,10 +1718,13 @@ export class LocalStore {
       )
         throw new Error("Abschluss passt nicht zur Aufnahme.");
       result.issues.push(...(completion.issues ?? []));
-      result.coverageVerified = !!completion.timing;
-      if (completion.timing) {
+      if (!fitsTrackWindows(recording, completion.timing)) {
+        result.issues.push("Spurzeitraum passt nicht zum Aufnahmeabschluss.");
+      } else if (completion.timing) {
+        result.coverageVerified = true;
         for (const media of inventoryCoverage(result)) {
-          const issue = coverageIssue(media, completion.timing);
+          const window = trackWindow(recording, media.trackId);
+          const issue = coverageIssue(media, window ?? completion.timing);
           if (issue && !result.issues.includes(issue))
             result.issues.push(issue);
         }

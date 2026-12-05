@@ -4,6 +4,7 @@
 use super::{screen_capture, video_encoder::Settings, video_source::DeviceClock};
 use localtake_native_core::Quality;
 use std::time::Instant;
+#[path = "screen_frame/convert.rs"]
 mod convert;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

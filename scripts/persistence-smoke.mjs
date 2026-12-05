@@ -136,6 +136,17 @@ try {
       verify,
       summary,
     });
+  } else if (process.argv[3] === "source-changes") {
+    const { sourceChanges } = await import("./source-lifecycle-cases.mjs");
+    await sourceChanges({
+      host,
+      guest,
+      start,
+      snapshot,
+      collected,
+      verify,
+      summary,
+    });
   } else if (process.argv[3] === "permissions") {
     const revoke = (browser) =>
       browser.act(`globalThis.folderPermission='granted';globalThis.deniedStorageCalls=0;

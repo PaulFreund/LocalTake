@@ -167,6 +167,39 @@ fn old_completion_without_a_time_window_stays_unverified_and_warning_alone_does_
     }
 }
 #[test]
+fn a_changed_web_track_is_verified_against_its_own_intended_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (mut r, mut t) = fixture();
+    r.track_windows.push(TrackWindow {
+        track_id: t.track_id,
+        start_ms: 1000.0,
+        stop_ms: 2000.0,
+    });
+    t.local_start_ms = 1000.0;
+    t.sample_rate = Some(1000);
+    let segment = audio(&archive, &r, &t, 0, 0, &[0.25, 0.5].repeat(1000)).unwrap();
+    let early = completion(&r, &t, std::slice::from_ref(&segment), 1500.0);
+    assert_eq!(
+        archive.finish(&r, &early).err(),
+        Some(OriginalError::Invalid)
+    );
+    let completed = completion(&r, &t, &[segment], 3000.0);
+    let untimed = Completion {
+        timing: None,
+        ..completed.clone()
+    };
+    assert_eq!(
+        archive.finish(&r, &untimed).err(),
+        Some(OriginalError::Invalid)
+    );
+    let report = archive.finish(&r, &completed).unwrap();
+    assert!(
+        report.complete && report.coverage_verified,
+        "{:?}", report.issues
+    );
+}
+#[test]
 fn epoch_overlap_cannot_disguise_missing_recording_time() {
     for offset in [0.0, 1000.0, 1500.0] {
         let dir = tempfile::tempdir().unwrap();

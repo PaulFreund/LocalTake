@@ -111,6 +111,7 @@ if (process.argv[2] === "native-folder") {
         "storage-stall",
         "permissions",
         "source-lifecycle",
+        "source-changes",
       ].includes(process.argv[2])
         ? ["scripts/persistence-smoke.mjs", origin, process.argv[2]]
         : ["scripts/studio-smoke.mjs", origin, "recovery"],

@@ -100,12 +100,16 @@ impl Completion {
                     || s.error.as_ref().is_some_and(|s| !bounded(s, 300))
                     || s.warning.as_ref().is_some_and(|s| !bounded(s, 300))
             })
+            || (self.timing.is_none() && !recording.track_windows.is_empty())
             || self.timing.is_some_and(|t| {
                 !t.start_ms.is_finite()
                     || !t.stop_ms.is_finite()
                     || t.stop_ms < t.start_ms
                     || t.start_ms.abs() > JS_INTEGER as f64
                     || t.stop_ms.abs() > JS_INTEGER as f64
+                    || recording.track_windows.iter().any(|track| {
+                        track.start_ms < t.start_ms || track.stop_ms > t.stop_ms
+                    })
             })
         {
             return Err(Error::Invalid);
@@ -178,6 +182,15 @@ impl Archive {
             .collect::<HashMap<_, _>>();
         let mut issues = Vec::new();
         for id in &report.recording.track_ids {
+            let window = report
+                .recording
+                .track_windows
+                .iter()
+                .find(|t| t.track_id == *id)
+                .map_or(window, |t| CaptureWindow {
+                    start_ms: t.start_ms,
+                    stop_ms: t.stop_ms,
+                });
             let source = completion.sources.iter().find(|s| s.track_id == *id);
             let media = report
                 .segments

@@ -164,6 +164,7 @@ fn step_bitrate(target: Option<u64>, screen: bool, both: bool, step: &Step) -> u
     }
 }
 #[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+#[path = "live_camera/codec.rs"]
 pub(crate) mod codec;
 #[cfg(any(windows, test))]
 #[path = "live_camera/screen_color.rs"]

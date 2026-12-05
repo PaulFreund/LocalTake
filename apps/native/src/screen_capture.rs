@@ -30,6 +30,7 @@ use windows::{
     core::Interface,
 };
 
+#[path = "screen_capture/color.rs"]
 mod color;
 #[path = "screen_capture/windows.rs"]
 mod platform;

@@ -65,10 +65,7 @@ const showLive = () =>
     await studio.value.mesh.refresh();
     studio.value.changed();
   });
-const remove = () => {
-  studio.value.capture.remove(props.source.id);
-  studio.value.invalidate();
-};
+const remove = () => act(() => studio.value.removeSource(props.source.id));
 </script>
 
 <template>

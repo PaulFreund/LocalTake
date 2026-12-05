@@ -32,6 +32,43 @@ function fixture() {
   return { root, handle, store: new LocalStore(handle) };
 }
 describe("output lifecycle", () => {
+  it("appends tracks to the active recording without accepting a stale or completed revision", async () => {
+    const { store } = fixture();
+    const first = meta();
+    await store.initialize(first);
+    const id = crypto.randomUUID();
+    const updated = await store.reviseRecording(first, { add: id });
+    expect(updated.trackIds).toEqual([...first.trackIds, id]);
+    await expect(store.reviseRecording(first, { add: id })).resolves.toEqual(
+      updated,
+    );
+    await expect(
+      store.reviseRecording(first, { add: crypto.randomUUID() }),
+    ).rejects.toThrow("zwischenzeitlich");
+    const completion = {
+      formatVersion: 1 as const,
+      recordingId: first.recordingId,
+      participantId: first.participantId,
+      finishedAt: new Date(now).toISOString(),
+      sources: [],
+    };
+    await expect(store.finish(first, completion)).rejects.toThrow(
+      "vor dem Abschluss",
+    );
+    const finished = await store.reviseRecording(updated, {
+      trackWindows: [{ trackId: id, startMs: 100, stopMs: 200 }],
+    });
+    await expect(store.finish(finished, completion)).rejects.toThrow(
+      "Spurzeitraum",
+    );
+    await store.finish(finished, {
+      ...completion,
+      timing: { startMs: 0, stopMs: 200 },
+    });
+    await expect(
+      store.reviseRecording(updated, { add: crypto.randomUUID() }),
+    ).rejects.toThrow("zwischenzeitlich");
+  });
   it.each(["NotFoundError", "NotAllowedError", "NotReadableError"])(
     "handles concurrent temporary-check disappearance separately from %s failures",
     async (name) => {

@@ -991,6 +991,7 @@ pub(crate) fn metadata(prepared: &PreparedTake, spec: &Spec) -> (Recording, Trac
         created_at: prepared.created_at().into(),
         app_version: env!("CARGO_PKG_VERSION").into(),
         track_ids: vec![id],
+        track_windows: Vec::new(),
         room_id: Some(prepared.room_id()),
         session_name: None,
         session_started_at: None,

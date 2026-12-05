@@ -233,19 +233,46 @@ export type ServerMessage =
   | { type: "chat"; from: string; name: string; text: string; id: string }
   | { type: "error"; message: string; code: string };
 
-export const recordingMetaSchema = z.object({
-  formatVersion: z.literal(1),
-  recordingId: idSchema,
-  participantId: idSchema,
-  participantName: nameSchema,
-  createdAt: z.string().datetime(),
-  appVersion: z.string().max(40),
-  trackIds: z.array(idSchema).min(1).max(16),
-  roomId: idSchema.optional(),
-  sessionName: z.string().max(80).optional(),
-  sessionStartedAt: z.string().datetime().optional(),
-  purpose: z.enum(["recording", "check"]).optional(),
+const trackWindowSchema = z.object({
+  trackId: idSchema,
+  startMs: z
+    .number()
+    .finite()
+    .min(-Number.MAX_SAFE_INTEGER)
+    .max(Number.MAX_SAFE_INTEGER),
+  stopMs: z
+    .number()
+    .finite()
+    .min(-Number.MAX_SAFE_INTEGER)
+    .max(Number.MAX_SAFE_INTEGER),
 });
+export const recordingMetaSchema = z
+  .object({
+    formatVersion: z.literal(1),
+    recordingId: idSchema,
+    participantId: idSchema,
+    participantName: nameSchema,
+    createdAt: z.string().datetime(),
+    appVersion: z.string().max(40),
+    trackIds: z.array(idSchema).min(1).max(16),
+    trackWindows: z.array(trackWindowSchema).min(1).max(16).optional(),
+    roomId: idSchema.optional(),
+    sessionName: z.string().max(80).optional(),
+    sessionStartedAt: z.string().datetime().optional(),
+    purpose: z.enum(["recording", "check"]).optional(),
+  })
+  .refine(
+    (meta) =>
+      !meta.trackWindows ||
+      (new Set(meta.trackWindows.map((track) => track.trackId)).size ===
+        meta.trackWindows.length &&
+        meta.trackWindows.every(
+          (track) =>
+            meta.trackIds.includes(track.trackId) &&
+            track.stopMs >= track.startMs,
+        )),
+    "Spurzeitraum passt nicht zur Aufnahme.",
+  );
 export type RecordingMeta = z.infer<typeof recordingMetaSchema>;
 export const clockMappingSchema = z.object({
   id: idSchema,

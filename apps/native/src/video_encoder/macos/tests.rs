@@ -526,6 +526,7 @@ fn encoded_vfr_packets_enter_the_existing_durable_mp4_archive_without_probe_data
         created_at: "2026-11-09T00:00:00.000Z".into(),
         app_version: "native-test".into(),
         track_ids: vec![track_id],
+        track_windows: Vec::new(),
         room_id: Some(Uuid::new_v4()),
         session_name: Some("Synthetic encoder".into()),
         session_started_at: Some("2026-11-09T00:00:00.000Z".into()),

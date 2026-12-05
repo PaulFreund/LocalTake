@@ -10,8 +10,10 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { TestBrowser } from "./browser-test-driver.mjs";
+import { syntheticReplacementDevices } from "./source-lifecycle-cases.mjs";
 
 assert.equal(process.platform, "win32");
+const changeSources = process.argv[2] === "source-changes";
 await mkdir(resolve("work"), { recursive: true });
 const root = await mkdtemp(resolve("work/capture-transfer-"));
 const children = new Set(),
@@ -62,11 +64,11 @@ async function ready(url, child) {
 }
 const origin = `http://127.0.0.1:${await port()}`;
 class Native {
-  constructor(directory, startup = "create") {
+  constructor(directory, startup = "create", layout = "mixed") {
     this.directory = directory;
     this.child = launch(
       resolve("target/debug/examples/recording_room_probe.exe"),
-      [directory, origin, "mixed", startup],
+      [directory, origin, layout, startup],
       process.env,
       true,
     );
@@ -240,7 +242,7 @@ async function receipts(native, id, participantId, area = "transfers") {
   }
 }
 let native;
-try {
+async function startServices() {
   const backend = await port();
   const env = {
     ...process.env,
@@ -272,7 +274,8 @@ try {
     env,
   );
   await ready(origin, vite);
-  await browser.start();
+}
+async function nativeToWeb() {
   await browser.open(origin);
   await webSources();
   await browser.act(
@@ -444,9 +447,15 @@ try {
   console.log(JSON.stringify(cases.at(-1)));
   await native.close();
   await browser.act("await s.leave(true);");
+}
+try {
+  await startServices();
+  await browser.start();
+  if (!changeSources) await nativeToWeb();
 
-  // Opposite roles: actual Web recorder and AutomaticSync -> native receiver.
-  native = new Native(join(root, "native-target"));
+  // Actual Web recorder and AutomaticSync -> native receiver.
+  const nativeLayout = changeSources ? "audio-only" : "mixed";
+  native = new Native(join(root, "native-target"), "create", nativeLayout);
   await native.wait(
     (s) => s.connected && s.clock.synchronized,
     "native host creates room",
@@ -477,10 +486,24 @@ try {
   );
   const secondId = second.recorder.recordingId;
   await browser.wait(
-    `s.recording?.meta.recordingId===${JSON.stringify(secondId)}`,
+    `s.recording?.meta.recordingId===${JSON.stringify(secondId)}&&s.recording.sourcesEditable`,
     "actual Web guest capture",
   );
-  await delay(3500);
+  let addedTrack;
+  if (changeSources) {
+    await syntheticReplacementDevices(browser);
+    await browser.act("await s.add('audio','extra-audio');");
+    addedTrack = await browser.read(
+      "s.capture.sources.find(x=>x.settings.deviceId==='extra-audio').id",
+    );
+    await browser.wait(
+      `s.recording.status.sources.some(x=>x.trackId===${JSON.stringify(addedTrack)}&&x.segments>0)`,
+      "Web microphone added to the active mixed-platform take",
+    );
+    await browser.act(`s.removeSource(${JSON.stringify(addedTrack)});`);
+  } else {
+    await delay(3500);
+  }
   assert.equal(
     await browser.read("wire.outgoing.filter(m=>m.type==='offer').length"),
     0,
@@ -506,7 +529,13 @@ try {
     true,
     JSON.stringify(webOriginals.inventory.issues),
   );
-  assert.equal(webOriginals.inventory.tracks.length, 2);
+  assert.equal(webOriginals.inventory.tracks.length, changeSources ? 3 : 2);
+  const windows = webOriginals.inventory.recording.trackWindows;
+  if (changeSources) {
+    assert.equal(windows.length, 1);
+    assert.equal(windows[0].trackId, addedTrack);
+    assert(windows[0].stopMs > windows[0].startMs);
+  }
   assert.deepEqual(await receipts(native, secondId, webId, "received"), []);
   await stop(native.child);
   await browser.wait(
@@ -517,7 +546,7 @@ try {
   assert.equal(partialTarget.segments.length, 1);
   assert.equal(partialTarget.complete, false);
   await browser.act("wire.pause=false;");
-  native = new Native(native.directory, "reopen");
+  native = new Native(native.directory, "reopen", nativeLayout);
   native.send({ type: "resume", key: targetKey });
   await native.wait(
     (s) => s.connected && s.participantId === targetId,
@@ -531,13 +560,15 @@ try {
   await native.close();
   const target = await report(native, secondId, webId);
   assert.equal(target.complete, true, JSON.stringify(target.issues));
+  assert.equal(target.coverageVerified, true);
+  assert.deepEqual(target.recording.trackWindows, windows);
   const nativeHostCapture = await report(native, secondId, targetId);
   assert.equal(
     nativeHostCapture.complete,
     true,
     JSON.stringify(nativeHostCapture.issues),
   );
-  assert.equal(nativeHostCapture.tracks.length, 3);
+  assert.equal(nativeHostCapture.tracks.length, changeSources ? 2 : 3);
   assert.deepEqual(
     target.segments.map((s) => s.sha256).sort(),
     webOriginals.inventory.segments.map((s) => s.sha256).sort(),
@@ -601,7 +632,9 @@ try {
   `);
   assert(webDecoded.frames >= 60 && webDecoded.audioFrames > 100_000);
   cases.push({
-    case: "fresh Web MP4 + WAV -> actual native host, receiver process stop/resume",
+    case: changeSources
+      ? "Web MP4 and WAVs (including an in-take microphone) -> native host with interrupted and resumed delivery"
+      : "fresh Web MP4 + WAV -> actual native host, receiver process stop/resume",
     tracks: target.tracks.length,
     segments: target.segments.length,
     files: webReceipt.files,
@@ -637,8 +670,9 @@ const result = {
   unhandledOrCsp: browser.failures.length,
   remainingOwnedChildren: children.size,
   devicesOpened: false,
-  scope:
-    "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
+  scope: changeSources
+    ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
+    : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
 };
 await writeFile(
   join(root, "result.json"),

@@ -22,6 +22,9 @@ mod devices;
 #[path = "../src/idle_audio.rs"]
 #[allow(dead_code)]
 mod idle_audio;
+#[path = "../src/idle_screen.rs"]
+#[allow(dead_code)]
+mod idle_screen;
 #[path = "../src/idle_video.rs"]
 #[allow(dead_code)]
 mod idle_video;
@@ -37,6 +40,9 @@ mod media_recorder;
 #[path = "../src/media_take.rs"]
 #[allow(dead_code)]
 mod media_take;
+#[cfg(windows)]
+#[path = "../src/mmcss.rs"]
+mod mmcss;
 #[path = "../src/opus_encoder.rs"]
 #[allow(dead_code)]
 mod opus_encoder;
@@ -197,7 +203,9 @@ fn synthetic(
         return Ok(());
     };
     let mut timeline = video_source::Timeline::new(&start, control.settings)?;
-    timeline.set_color(video_source::Color::Bt709Limited);
+    timeline.set_color(video_source::Color::Bt709Limited(
+        video_source::Transfer::Bt709,
+    ));
     let mut at_us = (start.local_start_ms() * 1000.).round() as u64;
     for index in 0..600 {
         if !control.wait_until(control.plan.origin() + Duration::from_micros(at_us)) {
@@ -242,7 +250,9 @@ fn synthetic_idle_video(control: video_source::Control, variant: bool) -> video_
         return Ok(());
     };
     let mut timeline = video_source::Timeline::live(start_us, control.settings)?;
-    timeline.set_color(video_source::Color::Bt709Limited);
+    timeline.set_color(video_source::Color::Bt709Limited(
+        video_source::Transfer::Bt709,
+    ));
     let mut at_us = start_us;
     for index in 0..1800 {
         if !control.wait_until(control.plan.origin() + Duration::from_micros(at_us)) {
@@ -515,9 +525,10 @@ async fn probe(
                 let specs = specs
                     .into_iter()
                     .map(|spec| {
-                        let mute = match &spec {
-                            media_recorder::Spec::Video { .. } => original_video_mute.clone(),
-                            media_recorder::Spec::Audio { .. } => original_audio_mute.clone(),
+                        let mute = if matches!(&spec, media_recorder::Spec::Audio { .. }) {
+                            original_audio_mute.clone()
+                        } else {
+                            original_video_mute.clone()
                         };
                         spec.with_original_mute(mute)
                     })

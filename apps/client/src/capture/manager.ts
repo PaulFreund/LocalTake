@@ -14,6 +14,10 @@ export type CaptureSource = {
   synthetic?: boolean;
   cleanup?: () => void;
 };
+export type AdmitSource = (
+  source: CaptureSource,
+  previousId?: string,
+) => Promise<void>;
 export const profiles: Record<
   Quality,
   { width: number; height: number; frameRate: number; bitrate: number }
@@ -52,8 +56,18 @@ export class CaptureManager extends EventTarget {
     kind: "video" | "audio",
     quality: Quality,
     preferredDeviceId = "",
+    admit?: AdmitSource,
   ): Promise<CaptureSource> {
-    if (preferredDeviceId) return this.add(kind, preferredDeviceId, quality);
+    const source = await this.openDefault(kind, quality, preferredDeviceId);
+    return this.register(source, undefined, false, admit);
+  }
+  private async openDefault(
+    kind: "video" | "audio",
+    quality: Quality,
+    preferredDeviceId: string,
+  ): Promise<CaptureSource> {
+    if (preferredDeviceId)
+      return this.openInput(kind, preferredDeviceId, quality);
     const deviceKind = kind === "video" ? "videoinput" : "audioinput";
     const devices = await this.devices();
     const first =
@@ -62,7 +76,7 @@ export class CaptureManager extends EventTarget {
         : "";
     let failure: unknown;
     try {
-      return await this.add(kind, first, quality);
+      return await this.openInput(kind, first, quality);
     } catch (error) {
       if (!deviceStartError(error)) throw error;
       failure = error;
@@ -74,7 +88,7 @@ export class CaptureManager extends EventTarget {
       if (device.kind !== deviceKind || tried.has(device.deviceId)) continue;
       tried.add(device.deviceId);
       try {
-        return await this.add(kind, device.deviceId, quality);
+        return await this.openInput(kind, device.deviceId, quality);
       } catch (error) {
         if (!deviceStartError(error)) throw error;
         failure = error;
@@ -83,6 +97,19 @@ export class CaptureManager extends EventTarget {
     throw failure;
   }
   async add(
+    kind: "video" | "audio",
+    deviceId: string,
+    quality: Quality,
+    admit?: AdmitSource,
+  ): Promise<CaptureSource> {
+    return this.register(
+      await this.openInput(kind, deviceId, quality),
+      undefined,
+      false,
+      admit,
+    );
+  }
+  private async openInput(
     kind: "video" | "audio",
     deviceId: string,
     quality: Quality,
@@ -96,11 +123,14 @@ export class CaptureManager extends EventTarget {
       )
     )
       throw new Error("Dieses Gerät ist bereits ausgewählt.");
-    return this.register(await this.open(kind, deviceId, quality));
+    return this.open(kind, deviceId, quality);
   }
-  // Switches a camera or microphone in place, keeping its position in the list.
-  // The previous device is released first: many systems cannot open two cameras.
-  async switch(id: string, deviceId: string, quality: Quality) {
+  async switch(
+    id: string,
+    deviceId: string,
+    quality: Quality,
+    admit?: AdmitSource,
+  ) {
     const previous = this.sources.find((s) => s.id === id);
     if (!previous || previous.kind === "screen")
       throw new Error("Quelle nicht gefunden.");
@@ -116,6 +146,16 @@ export class CaptureManager extends EventTarget {
       throw new Error("Dieses Gerät ist bereits ausgewählt.");
     const live = this.selectedCamera === id;
     previous.changing = true;
+    if (admit) {
+      try {
+        const source = await this.open(kind, deviceId, quality, previous.id);
+        return await this.register(source, undefined, false, admit, previous);
+      } finally {
+        previous.changing = false;
+        this.dispatchEvent(new Event("change"));
+      }
+    }
+    // Between takes, free the device first for cameras with exclusive access.
     this.detach(previous, true);
     this.dispatchEvent(new Event("change"));
     let source: CaptureSource;
@@ -236,7 +276,7 @@ export class CaptureManager extends EventTarget {
       settings: track.getSettings(),
     };
   }
-  async screen() {
+  async screen(admit?: AdmitSource) {
     const existing = this.sources.find((s) => s.kind === "screen");
     if (existing) {
       this.remove(existing.id);
@@ -249,39 +289,73 @@ export class CaptureManager extends EventTarget {
       audio: false,
     });
     const track = stream.getVideoTracks()[0];
-    return this.register({
-      id: crypto.randomUUID(),
-      label: "Bildschirmfreigabe",
-      kind: "screen",
-      track,
-      stream,
-      settings: track.getSettings(),
-    });
+    return this.register(
+      {
+        id: crypto.randomUUID(),
+        label: "Bildschirmfreigabe",
+        kind: "screen",
+        track,
+        stream,
+        settings: track.getSettings(),
+      },
+      undefined,
+      false,
+      admit,
+    );
+  }
+  updateTrackMute(source: CaptureSource) {
+    source.track.enabled =
+      source.kind === "audio"
+        ? !this.micMuted
+        : source.kind === "screen" || !this.camMuted;
   }
   private async register(
     source: CaptureSource,
     index = this.sources.length,
     live = false,
+    admit?: AdmitSource,
+    previous?: CaptureSource,
   ) {
-    source.track.enabled =
-      source.kind === "audio"
-        ? !this.micMuted
-        : source.kind === "screen" || !this.camMuted;
+    let node: MediaStreamAudioSourceNode | undefined;
+    let analyser: AnalyserNode | undefined;
+    try {
+      this.updateTrackMute(source);
+      if (source.kind === "audio") {
+        const context = await this.audioContext();
+        this.mix ??= context.createMediaStreamDestination();
+        node = context.createMediaStreamSource(source.stream);
+        analyser = context.createAnalyser();
+        analyser.fftSize = 256;
+        node.connect(analyser);
+      }
+      if (admit) await admit(source, previous?.id);
+    } catch (error) {
+      node?.disconnect();
+      source.track.stop();
+      source.cleanup?.();
+      throw error;
+    }
+    this.updateTrackMute(source);
+    if (previous) {
+      const position = this.sources.indexOf(previous);
+      if (position >= 0) {
+        index = position;
+        live = this.selectedCamera === previous.id;
+        source.slotId = previous.slotId || previous.id;
+        this.detach(previous, true);
+        this.sources.splice(index, 1);
+        this.dispatchEvent(new CustomEvent("ended", { detail: previous }));
+      }
+    }
     this.sources.splice(index, 0, source);
     if (source.kind === "video" && (live || !this.selectedCamera))
       this.selectedCamera = source.id;
     source.track.addEventListener("ended", () =>
       this.dispatchEvent(new CustomEvent("ended", { detail: source })),
     );
-    if (source.kind === "audio") {
-      const context = await this.audioContext();
-      this.mix ??= context.createMediaStreamDestination();
-      const node = context.createMediaStreamSource(source.stream);
+    if (node && analyser) {
       // Average the live mix to avoid clipping multiple microphones; originals remain unscaled.
       this.mixInputs.set(source.id, node);
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 256;
-      node.connect(analyser);
       this.monitor.set(source.id, { node, analyser });
       this.rebuildMix();
     }

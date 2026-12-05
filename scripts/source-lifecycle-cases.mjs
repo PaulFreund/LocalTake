@@ -92,3 +92,115 @@ export async function sourceLifecycleCases(api) {
     console.log(result);
   }
 }
+
+export async function syntheticReplacementDevices(browser) {
+  await browser.act(`
+    const make=async (kind,id)=>{
+      if(id==='unavailable') throw new DOMException('Synthetic device unavailable','NotReadableError');
+      let stream, cleanup;
+      if(kind==='audio'){
+        const context=await s.capture.audioContext(), oscillator=context.createOscillator(), gain=context.createGain(), sink=context.createMediaStreamDestination();
+        oscillator.frequency.value=870;gain.gain.value=.04;oscillator.connect(gain);gain.connect(sink);oscillator.start();
+        stream=sink.stream;cleanup=()=>{oscillator.stop();gain.disconnect();};
+      }else{
+        const canvas=document.createElement('canvas');canvas.width=640;canvas.height=360;
+        const ctx=canvas.getContext('2d');let frame=0;
+        const draw=()=>{ctx.fillStyle=kind==='screen'?'#345e93':'#722e51';ctx.fillRect(0,0,640,360);ctx.fillStyle='#eee';ctx.fillRect((frame++%50)*11,40,40,40);};
+        draw();const timer=setInterval(draw,35);stream=canvas.captureStream(30);cleanup=()=>clearInterval(timer);
+      }
+      const track=stream.getTracks()[0], stop=track.stop.bind(track), settings=track.getSettings.bind(track);
+      track.stop=()=>{cleanup();stop();};
+      track.getSettings=()=>({...settings(),deviceId:id});
+      return stream;
+    };
+    navigator.mediaDevices.getUserMedia=({video,audio})=>make(video?'video':'audio',(video||audio).deviceId?.exact);
+    navigator.mediaDevices.getDisplayMedia=()=>make('screen','own-screen');
+  `);
+}
+
+export async function sourceChanges({
+  host,
+  guest,
+  start,
+  snapshot,
+  collected,
+  verify,
+  summary,
+}) {
+  await guest.act("s.recordScreen=true;");
+  const id = await start();
+  const before = [await snapshot(host), await snapshot(guest)];
+  const original = await guest.read(
+    "s.capture.sources.find(x=>x.kind==='video').id",
+  );
+  await guest.act("globalThis.activeRecorder=s.recording;");
+  await syntheticReplacementDevices(guest);
+  await assert.rejects(
+    guest.act(
+      `await s.switchSource(${JSON.stringify(original)},'unavailable');`,
+    ),
+    /Synthetic device unavailable/,
+  );
+  assert.equal(
+    await guest.read(
+      `s.recording===activeRecorder&&s.capture.sources.some(x=>x.id===${JSON.stringify(original)}&&x.track.readyState==='live')`,
+    ),
+    true,
+  );
+  await guest.act("await s.add('audio','extra-audio');");
+  await guest.wait(
+    "s.recording.status.sources.some(x=>x.trackId===s.capture.sources.find(t=>t.settings.deviceId==='extra-audio')?.id&&x.segments>0)",
+    "Added microphone commits segments in the same take",
+  );
+  const added = await guest.read(
+    "s.capture.sources.find(t=>t.settings.deviceId==='extra-audio').id",
+  );
+  await guest.act(
+    `await s.switchSource(${JSON.stringify(original)},'switched-video');`,
+  );
+  await guest.wait(
+    "s.recording.status.sources.some(x=>x.trackId===s.capture.sources.find(t=>t.settings.deviceId==='switched-video')?.id&&x.segments>0)",
+    "Replacement camera commits segments",
+  );
+  const camera = await guest.read(
+    "s.capture.sources.find(t=>t.settings.deviceId==='switched-video').id",
+  );
+  assert.equal(
+    await guest.read(
+      `s.capture.sources.find(t=>t.settings.deviceId==='switched-video').slotId===${JSON.stringify(original)}`,
+    ),
+    true,
+  );
+  await guest.act(`s.removeSource(${JSON.stringify(added)});await s.screen();`);
+  await guest.wait(
+    "s.recording.status.sources.some(x=>x.kind==='screen'&&x.segments>0)",
+    "Screen added with recording consent commits segments",
+  );
+  const screen = await guest.read(
+    "s.capture.sources.find(t=>t.kind==='screen').id",
+  );
+  await guest.act("await s.screen();");
+  await guest.wait(
+    `s.recording===activeRecorder&&s.recording.status.sources.filter(x=>${JSON.stringify([original, added, screen])}.includes(x.trackId)).every(x=>x.state==='saved')`,
+    "Detached sources saved and unchanged recorder remains active",
+  );
+  const after = await snapshot(guest);
+  assert(after.segments.some((segment) => segment.trackId === camera));
+  assert(after.segments.some((segment) => segment.trackId === screen));
+  await host.act("await s.record();");
+  await collected(id);
+  await verify(id, [before[0], before[1], after], []);
+  const stored = await host.read(
+    `s.library.find(i=>i.recording.recordingId===${JSON.stringify(id)}&&i.recording.participantId===${JSON.stringify(after.owner)}).recording`,
+  );
+  assert.equal(stored.trackIds.length, 5);
+  assert.deepEqual(
+    new Set(stored.trackWindows.map((x) => x.trackId)),
+    new Set([original, added, camera, screen]),
+  );
+  assert(stored.trackWindows.every((x) => x.stopMs > x.startMs));
+  const result =
+    "Guest adds and removes a microphone and screen, swaps a camera, then delivers five verified tracks in the original take";
+  summary.push(result);
+  console.log(result);
+}

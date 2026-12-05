@@ -5,7 +5,10 @@ import {
   takeCoverage,
 } from "../packages/protocol/src/coverage.js";
 import { buildSessions } from "../apps/client/src/core/sessions.js";
-import type { Inventory } from "../packages/protocol/src/index.js";
+import {
+  recordingMetaSchema,
+  type Inventory,
+} from "../packages/protocol/src/index.js";
 
 const window = { startMs: 1000, stopMs: 5000 };
 it.each([
@@ -124,6 +127,20 @@ it("recognizes an old one-frame clip as partial beside the other originals witho
 it("checks a known take duration even when all sources of a late participant are equally short", () => {
   const phone = inventory(33);
   expect(takeCoverage([phone], 4000)[0].complete).toBe(false);
+});
+it("uses the declared source window for a track added during the take", () => {
+  const guest = inventory(1000);
+  const track = guest.tracks[0];
+  guest.recording.trackWindows = [
+    { trackId: track.trackId, startMs: 2000, stopMs: 3000 },
+  ];
+  track.localStartMs = 2000;
+  expect(recordingMetaSchema.safeParse(guest.recording).success).toBe(true);
+  expect(takeCoverage([guest], 4000)[0].complete).toBe(true);
+  guest.segments[0].mediaDurationUs = 400_000;
+  expect(takeCoverage([guest], 4000)[0].complete).toBe(false);
+  guest.recording.trackWindows[0].trackId = crypto.randomUUID();
+  expect(recordingMetaSchema.safeParse(guest.recording).success).toBe(false);
 });
 it("labels legacy bytes as duration-unverified when no shared window can be established", () => {
   const old = inventory(4000);

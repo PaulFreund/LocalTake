@@ -36,6 +36,7 @@ fn recording(plan: &PreparedTake, track: &Track) -> Recording {
         created_at: plan.created_at().into(),
         app_version: "test".into(),
         track_ids: vec![track.track_id],
+        track_windows: Vec::new(),
         room_id: Some(plan.room_id()),
         session_name: None,
         session_started_at: None,
