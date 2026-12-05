@@ -6,6 +6,7 @@ import {
 import { preferredDevice, rememberDevice } from "../capture/preferences.js";
 import {
   LocalStore,
+  UnfinishedRecordingUnavailableError,
   retrying,
   type StoredInventory,
 } from "../storage/store.js";
@@ -71,6 +72,11 @@ import {
 // re-verified rarely, because each check records a few seconds to disk.
 const RECHECK_MS = 5 * 60_000;
 const GROUP_START_MAX_DELAY_MS = 5000;
+type RecoveryTake = {
+  roomId: string;
+  participantId: string;
+  take: RoomTake;
+};
 // Draining after stop proves durability, but hides an accumulating write queue.
 // Require two independently confirmed segments from every source while capture
 // is still running. A late catch-up alone must never arm a slow configuration.
@@ -210,14 +216,13 @@ export class StudioRuntime extends EventTarget {
     session?: RecordingSession;
     ready: boolean;
   } | null = null;
-  private unreportedRecovery: {
-    roomId: string;
-    participantId: string;
-    take: RoomTake;
-    inspectingStore?: LocalStore;
-    verifiedStore?: LocalStore;
-    retryNeeded?: true;
-  } | null = null;
+  private takeRecovery:
+    | (RecoveryTake & {
+        inspection?: { store: LocalStore };
+        verifiedStore?: LocalStore;
+        retryNeeded?: true;
+      })
+    | null = null;
   private pendingGroupStop: {
     roomId: string;
     recordingId: string;
@@ -646,33 +651,28 @@ export class StudioRuntime extends EventTarget {
   get recoveryNeedingFolder() {
     if (this.store || this.storageRestoring || this.directoryToReconnect)
       return null;
-    const unreported = this.currentUnreportedTake();
-    return (
-      this.interruptedTake ??
-      (unreported?.phase === "recording" ? unreported : null)
-    );
+    const take = this.currentRecoveryTake();
+    return take?.phase === "recording" ? take : null;
   }
   get recoveryReadState() {
-    const recovery = this.unreportedRecovery;
+    const recovery = this.takeRecovery;
     if (
       !this.store ||
       !recovery ||
-      this.currentUnreportedTake()?.phase !== "recording"
+      this.currentRecoveryTake()?.phase !== "recording"
     )
       return null;
-    if (recovery.inspectingStore === this.store) return "checking";
+    if (recovery.inspection?.store === this.store) return "checking";
     return recovery.retryNeeded ? "retry" : null;
   }
   private resumableTake(state: RoomState, participantId: string) {
-    return interruptedActiveTake(
-      state,
-      participantId,
-      Boolean(
-        this.store &&
-        this.unreportedRecovery?.verifiedStore === this.store &&
-        this.currentUnreportedTake() === state.take,
-      ),
-    );
+    if (
+      !this.store ||
+      this.takeRecovery?.verifiedStore !== this.store ||
+      this.currentRecoveryTake() !== state.take
+    )
+      return null;
+    return interruptedActiveTake(state, participantId, true);
   }
   get resumeBlocked() {
     if (this.optedOut) return "Lokale Aufnahmefreigabe einschalten.";
@@ -682,7 +682,12 @@ export class StudioRuntime extends EventTarget {
     if (this.sourcesChanging) return "Gerätewechsel zuerst abschließen.";
     if (!this.sources.length) return "Kamera oder Mikrofon wählen.";
     if (!this.resumeClockReady()) return "Raumzeit wird gemessen.";
-    if (this.stoppingLocal || this.storageChoosing || this.pendingStart)
+    if (
+      this.stoppingLocal ||
+      this.storageChoosing ||
+      this.pendingStart ||
+      this.busy
+    )
       return "Laufenden Vorgang abwarten.";
     return "";
   }
@@ -1133,8 +1138,7 @@ export class StudioRuntime extends EventTarget {
       throw new Error(
         "Dieser Browser bietet keine direkte Ordnerauswahl an. Bitte Desktop-Chrome oder Edge über HTTPS oder localhost verwenden.",
       );
-    const recovery = this.recoveryNeedingFolder;
-    const credentials = this.room.credentials;
+    const recovery = this.recoveryNeedingFolder ? this.takeRecovery : null;
     this.beginStorageChange();
     this.notice = "Aufnahmeordner im Auswahldialog wählen …";
     this.changed();
@@ -1149,18 +1153,17 @@ export class StudioRuntime extends EventTarget {
       const store = new LocalStore(root);
       if (
         recovery &&
-        credentials === this.room.credentials &&
-        credentials &&
-        this.room.state?.take?.id === recovery.id &&
-        this.room.state.take.phase === "recording"
+        this.takeRecovery === recovery &&
+        this.currentRecoveryTake()?.phase === "recording"
       ) {
         stage = "Originalordner für die Wiederaufnahme prüfen";
-        await store.unfinishedRecording({
-          recordingId: recovery.id,
-          participantId: credentials.participantId,
-          roomId: credentials.roomId,
-          sessionStartedAt: recovery.createdAt,
-        });
+        const status = await this.checkRecoveryArchive(store, recovery);
+        if (status !== "open")
+          throw new Error(
+            status === "retry"
+              ? "Die Originale sind gerade nicht vollständig lesbar. Bitte erneut versuchen."
+              : "Der Ordner enthält keine verifizierten offenen Originale für diesen Take.",
+          );
       }
       stage = `Schreibtest für „${root.name}“`;
       await this.checkFolder(store);
@@ -1370,7 +1373,7 @@ export class StudioRuntime extends EventTarget {
     this.storageChoosing = false;
     this.publishPresence();
     this.changed();
-    void this.inspectUnreportedRecording().catch((error) => this.report(error));
+    void this.inspectRecoveryOriginals().catch((error) => this.report(error));
   }
   private assertStorageChange(
     ownSelection = false,
@@ -1725,8 +1728,8 @@ export class StudioRuntime extends EventTarget {
       });
       void this.stopLocal().catch((error) => this.report(error));
     }
-    if (!value && this.interruptedTake)
-      this.reportInterrupted(this.interruptedTake.id);
+    const recovery = this.currentRecoveryTake();
+    if (!value && recovery) this.reportInterrupted(recovery.id);
     this.publishPresence();
     this.changed();
   }
@@ -1845,7 +1848,7 @@ export class StudioRuntime extends EventTarget {
     this.mesh.close();
     this.chat = [];
     this.lastRecording = null;
-    this.unreportedRecovery = null;
+    this.takeRecovery = null;
     this.presenceSent = "";
     this.uploadSent = "";
     this.exportPending = false;
@@ -2093,7 +2096,8 @@ export class StudioRuntime extends EventTarget {
         this.changed();
         return;
       }
-      if (this.interruptedTake) this.reportInterrupted(this.interruptedTake.id);
+      const recovery = this.currentRecoveryTake();
+      if (recovery) this.reportInterrupted(recovery.id);
       await this.stopLocal();
       return;
     }
@@ -2125,8 +2129,8 @@ export class StudioRuntime extends EventTarget {
   }
   private reportInterrupted(recordingId?: string) {
     if (!this.room.connected) return;
-    if (recordingId && this.currentUnreportedTake()?.id === recordingId) {
-      this.finishUnreportedRecording(recordingId, "partial");
+    if (recordingId && this.currentRecoveryTake()?.id === recordingId) {
+      this.finishInterruptedRecording(recordingId, "partial");
       return;
     }
     const previous = this.room.state?.peers.find(
@@ -2136,8 +2140,8 @@ export class StudioRuntime extends EventTarget {
     const status = reconnectedRecordingStatus(undefined, previous);
     if (status) this.publishInterrupted(status);
   }
-  private currentUnreportedTake() {
-    const recovery = this.unreportedRecovery;
+  private currentRecoveryTake() {
+    const recovery = this.takeRecovery;
     const { connected, credentials, state } = this.room;
     if (
       !recovery ||
@@ -2152,7 +2156,9 @@ export class StudioRuntime extends EventTarget {
       this.lastRecording?.meta.recordingId === recovery.take.id
     )
       return null;
-    const take = unreportedAdmittedTake(state, recovery.participantId);
+    const take =
+      interruptedActiveTake(state, recovery.participantId, true) ??
+      unreportedAdmittedTake(state, recovery.participantId);
     return take?.id === recovery.take.id &&
       take.commandId === recovery.take.commandId &&
       take.createdAt === recovery.take.createdAt &&
@@ -2160,16 +2166,16 @@ export class StudioRuntime extends EventTarget {
       ? take
       : null;
   }
-  private finishUnreportedRecording(
+  private finishInterruptedRecording(
     recordingId: string,
     state: "failed" | "partial",
   ) {
-    this.unreportedRecovery = null;
+    this.takeRecovery = null;
     this.publishInterrupted({ recordingId, state, sources: [] });
   }
-  private hasRecoveryOriginals(
+  private matchesRecoveryRecording(
     inventory: Inventory,
-    recovery: NonNullable<StudioRuntime["unreportedRecovery"]>,
+    recovery: RecoveryTake,
   ) {
     const { recording } = inventory;
     return (
@@ -2177,89 +2183,108 @@ export class StudioRuntime extends EventTarget {
       recording.recordingId === recovery.take.id &&
       recording.participantId === recovery.participantId &&
       recording.roomId === recovery.roomId &&
-      recording.sessionStartedAt === recovery.take.createdAt &&
-      inventory.segments.length > 0
+      recording.sessionStartedAt === recovery.take.createdAt
     );
   }
-  async inspectUnreportedRecording() {
-    const recovery = this.unreportedRecovery;
-    if (!recovery) return;
-    await this.storageRestored;
-    const store = this.store;
-    if (
-      !store ||
-      this.storageChoosing ||
-      this.unreportedRecovery !== recovery ||
-      recovery.inspectingStore === store ||
-      recovery.verifiedStore === store ||
-      this.currentUnreportedTake()?.phase !== "recording"
-    )
-      return;
-    recovery.inspectingStore = store;
-    this.changed();
+  private async checkRecoveryArchive(
+    store: LocalStore,
+    recovery: RecoveryTake,
+    inventory?: StoredInventory,
+  ) {
     const request = {
       roomId: recovery.roomId,
       participantId: recovery.participantId,
       recordingId: recovery.take.id,
       sessionStartedAt: recovery.take.createdAt,
     };
+    return backgroundStorage(
+      [store.root],
+      "Originale für die Wiederaufnahme prüfen",
+      async (activity) => {
+        const scoped = store.withActivity(activity);
+        const originals =
+          inventory ??
+          (await scoped
+            .scan(request.recordingId, request.participantId)
+            .catch((error: unknown) => {
+              if ((error as Error).name === "NotFoundError") return null;
+              throw error;
+            }));
+        if (!originals || !this.matchesRecoveryRecording(originals, recovery))
+          return "empty";
+        if (!originals.segments.length)
+          return originals.incompleteRead ? "retry" : "empty";
+        try {
+          await scoped.unfinishedRecording(request);
+          return "open";
+        } catch (error) {
+          if (error instanceof UnfinishedRecordingUnavailableError)
+            return "closed";
+          throw error;
+        }
+      },
+    );
+  }
+  async inspectRecoveryOriginals(fresh = false) {
+    const recovery = this.takeRecovery;
+    if (!recovery) return;
+    await this.storageRestored;
+    const store = this.store;
+    if (
+      !store ||
+      this.storageChoosing ||
+      this.takeRecovery !== recovery ||
+      recovery.inspection?.store === store ||
+      recovery.verifiedStore === store ||
+      this.currentRecoveryTake()?.phase !== "recording"
+    )
+      return;
+    const inspection = { store };
+    recovery.inspection = inspection;
+    this.changed();
     const relevant = () =>
-      this.unreportedRecovery === recovery &&
+      this.takeRecovery === recovery &&
+      recovery.inspection === inspection &&
       this.store === store &&
-      this.currentUnreportedTake()?.phase === "recording";
+      this.currentRecoveryTake()?.phase === "recording";
     try {
-      const { hasOriginals, open, incompleteRead } = await backgroundStorage(
-        [store.root],
-        "Originale für die Wiederaufnahme prüfen",
-        async (activity) => {
-          const scoped = store.withActivity(activity);
-          const inventory =
-            this.library.find(
-              (item) =>
-                !item.archive && this.hasRecoveryOriginals(item, recovery),
-            ) ??
-            (await scoped.scan(request.recordingId, request.participantId));
-          const hasOriginals = this.hasRecoveryOriginals(inventory, recovery);
-          if (!hasOriginals)
-            return {
-              hasOriginals,
-              open: false,
-              incompleteRead: inventory.incompleteRead,
-            };
-          try {
-            await scoped.unfinishedRecording(request);
-            return { hasOriginals, open: true, incompleteRead: false };
-          } catch (error) {
-            if ((error as Error).name === "InvalidStateError")
-              return { hasOriginals, open: false, incompleteRead: false };
-            throw error;
-          }
-        },
+      const inventory = fresh
+        ? undefined
+        : this.library.find(
+            (item) =>
+              !item.archive && this.matchesRecoveryRecording(item, recovery),
+          );
+      const status = await this.checkRecoveryArchive(
+        store,
+        recovery,
+        inventory,
       );
       if (!relevant()) return;
-      if (open) {
+      if (status === "open") {
         recovery.verifiedStore = store;
         recovery.retryNeeded = undefined;
-      } else if (incompleteRead) {
+      } else if (status === "retry") {
         recovery.retryNeeded = true;
       } else {
-        this.finishUnreportedRecording(
-          request.recordingId,
-          hasOriginals ? "partial" : "failed",
+        const reported = this.room.state?.peers.some(
+          (peer) =>
+            peer.id === recovery.participantId &&
+            peer.recording?.recordingId === recovery.take.id,
+        );
+        this.finishInterruptedRecording(
+          recovery.take.id,
+          reported || status === "closed" ? "partial" : "failed",
         );
       }
     } catch (error) {
       if (!relevant()) return;
-      if ((error as Error).name === "NotFoundError")
-        this.finishUnreportedRecording(request.recordingId, "failed");
-      else {
-        recovery.retryNeeded = true;
-        throw error;
-      }
+      recovery.retryNeeded = true;
+      throw error;
     } finally {
-      if (recovery.inspectingStore === store)
-        recovery.inspectingStore = undefined;
-      if (this.unreportedRecovery === recovery) this.changed();
+      if (recovery.inspection === inspection) {
+        recovery.inspection = undefined;
+        if (this.takeRecovery === recovery) this.changed();
+      }
     }
   }
   private publishInterrupted(status: RecordingStatus) {
@@ -2290,30 +2315,38 @@ export class StudioRuntime extends EventTarget {
       if (local && !local.resumePending)
         this.room.send({ type: "record.status", status: local.status });
       const current = this.room.state;
-      const unreported =
+      const authenticated =
         this.room.connected &&
         this.room.credentials?.participantId === message.participantId &&
         current?.roomId === message.state.roomId &&
-        current.take?.id === message.state.take?.id &&
-        unreportedAdmittedTake(current, message.participantId);
-      if (unreported) {
-        if (this.preparation?.take.id === unreported.id) {
-          this.scheduleGroupRecording(unreported, true);
-        } else if (local?.meta.recordingId !== unreported.id) {
-          if (unreported.phase === "stopping") {
-            this.finishUnreportedRecording(unreported.id, "partial");
-          } else {
-            this.unreportedRecovery = {
-              roomId: current.roomId,
-              participantId: message.participantId,
-              take: unreported,
-            };
-            void this.inspectUnreportedRecording().catch((error) =>
-              this.report(error),
-            );
-          }
-        }
-      } else if (!interruptedActiveTake(message.state, message.participantId)) {
+        current.take?.id === message.state.take?.id;
+      const unreported =
+        authenticated && unreportedAdmittedTake(current, message.participantId);
+      const recoverable =
+        authenticated &&
+        interruptedActiveTake(current, message.participantId, true);
+      if (unreported && this.preparation?.take.id === unreported.id) {
+        this.scheduleGroupRecording(unreported, true);
+      } else if (
+        recoverable &&
+        local?.meta.recordingId !== recoverable.id &&
+        this.preparation?.take.id !== recoverable.id
+      ) {
+        this.takeRecovery = {
+          roomId: current.roomId,
+          participantId: message.participantId,
+          take: recoverable,
+        };
+        void this.inspectRecoveryOriginals().catch((error) =>
+          this.report(error),
+        );
+      } else if (unreported) {
+        if (local?.meta.recordingId !== unreported.id)
+          this.finishInterruptedRecording(
+            unreported.id,
+            unreported.phase === "stopping" ? "partial" : "failed",
+          );
+      } else if (authenticated && !recoverable) {
         const previous = message.state.peers.find(
           (peer) => peer.id === message.participantId,
         )?.recording;
@@ -2999,20 +3032,13 @@ export class StudioRuntime extends EventTarget {
       this.lastHousekeepingAt = Date.now();
       if (this.store === store) {
         this.library = this.coveredLibrary(library, manifests);
-        const recovery = this.unreportedRecovery;
-        if (recovery && this.currentUnreportedTake()?.phase === "recording") {
-          if (
-            recovery.verifiedStore === store &&
-            !library.some(
-              (item) =>
-                !item.archive && this.hasRecoveryOriginals(item, recovery),
-            )
-          )
-            recovery.verifiedStore = undefined;
-          if (!recovery.verifiedStore)
-            void this.inspectUnreportedRecording().catch((error) =>
-              this.report(error),
-            );
+        const recovery = this.takeRecovery;
+        if (recovery && this.currentRecoveryTake()?.phase === "recording") {
+          recovery.verifiedStore = undefined;
+          recovery.inspection = undefined;
+          void this.inspectRecoveryOriginals().catch((error) =>
+            this.report(error),
+          );
         }
         void this.loadSessionMarkers();
         if (

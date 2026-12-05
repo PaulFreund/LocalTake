@@ -544,7 +544,7 @@ const pill =
             studio.storageChoosing ||
             !!studio.busy
           "
-          @click="act(() => studio.inspectUnreportedRecording())"
+          @click="act(() => studio.inspectRecoveryOriginals(true))"
           >Originale erneut prüfen</Button
         >
       </template>

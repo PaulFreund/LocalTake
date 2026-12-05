@@ -46,6 +46,14 @@ export type StoredInventory = ScannedInventory & {
   archive?: Catalog;
   transferredTo?: string;
 };
+export class UnfinishedRecordingUnavailableError extends Error {
+  constructor() {
+    super(
+      "Der Aufnahmeordner enthält keinen offenen Originalbestand für diesen Take.",
+    );
+    this.name = "UnfinishedRecordingUnavailableError";
+  }
+}
 export type Catalog = {
   formatVersion: 1;
   type: "archive" | "transfer";
@@ -924,10 +932,7 @@ export class LocalStore {
       previous.trackWindows ||
       (await existingFile(dir, "completion.json"))
     )
-      throw new DOMException(
-        "Der Aufnahmeordner enthält keinen offenen Originalbestand für diesen Take.",
-        "InvalidStateError",
-      );
+      throw new UnfinishedRecordingUnavailableError();
     return previous;
   }
   async reviseRecording(

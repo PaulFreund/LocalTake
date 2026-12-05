@@ -1,11 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   interruptedActiveTake,
   lostCoordinatedTake,
   reconnectedRecordingStatus,
   unreportedAdmittedTake,
 } from "../apps/client/src/room/recovery.js";
-import { LocalStore } from "../apps/client/src/storage/store.js";
+import {
+  LocalStore,
+  UnfinishedRecordingUnavailableError,
+} from "../apps/client/src/storage/store.js";
 import type {
   RecordingMeta,
   RecordingStatus,
@@ -163,6 +166,27 @@ it("extends only the authenticated room's unfinished originals and refuses stale
     store.unfinishedRecording({ ...original, sessionStartedAt: undefined }),
   ).rejects.toThrow();
   const previous = await store.unfinishedRecording(original);
+  const directory = await store.participant(
+    original.recordingId,
+    original.participantId,
+  );
+  const openFile = directory.getFileHandle.bind(directory);
+  const temporary = new DOMException(
+    "Temporary metadata I/O error",
+    "InvalidStateError",
+  );
+  const lookup = vi
+    .spyOn(directory, "getFileHandle")
+    .mockImplementation((name, options) =>
+      name === "completion.json"
+        ? Promise.reject(temporary)
+        : openFile(name, options),
+    );
+  try {
+    await expect(store.unfinishedRecording(original)).rejects.toBe(temporary);
+  } finally {
+    lookup.mockRestore();
+  }
   const fresh = [crypto.randomUUID(), crypto.randomUUID()];
   await expect(
     store.reviseRecording(previous, { add: [fresh[0], fresh[0]] }),
@@ -192,7 +216,9 @@ it("extends only the authenticated room's unfinished originals and refuses stale
     finishedAt: recordedAt,
     sources: [],
   });
-  await expect(store.unfinishedRecording(original)).rejects.toThrow();
+  await expect(store.unfinishedRecording(original)).rejects.toBeInstanceOf(
+    UnfinishedRecordingUnavailableError,
+  );
   await expect(
     store.reviseRecording(previous, { add: fresh }),
   ).rejects.toThrow();
