@@ -408,6 +408,9 @@ async fn probe(
     let (sender, commands) = mpsc::channel(16);
     let (updates, mut snapshots) = watch::channel(Snapshot::default());
     let preview = preview::Hub::new();
+    // The headless probe supplies a preview box in place of the desktop UI.
+    let preview_size = settings(Quality::P720);
+    preview.set_target(preview_size.width, preview_size.height);
     let recorder_preview = preview.clone();
     let camera = Arc::new(std::sync::Mutex::new(
         None::<localtake_native_core::live::Camera>,
