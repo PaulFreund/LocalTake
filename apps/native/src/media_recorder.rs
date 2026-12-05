@@ -1774,6 +1774,11 @@ impl SourcePlan {
             .as_ref()
             .is_none_or(|s| Arc::ptr_eq(&s.borrow(), &self.applied))
     }
+    fn current_audio(&self) -> bool {
+        self.changes
+            .as_ref()
+            .is_none_or(|s| IdleAudio::same_selection(&self.applied, &s.borrow()))
+    }
     async fn changed(&mut self) {
         let Some(changes) = &mut self.changes else {
             return std::future::pending().await;
@@ -1799,19 +1804,45 @@ impl SourcePlan {
         if Arc::ptr_eq(&desired, &self.applied) {
             return true;
         }
-        // Both publications/producers retire before either actual join.
-        audio.request_close();
+        // Retire changed inputs before joining them. A camera-only update
+        // keeps the selected microphone and its live encoder open.
+        let mut audio_closed = !IdleAudio::same_selection(&self.applied, &desired);
+        if audio_closed {
+            audio.request_close();
+        }
         video.request_close();
         screen.request_close();
-        tokio::join!(audio.close(), video.close(), screen.close());
+        tokio::join!(
+            async {
+                if audio_closed {
+                    audio.close().await;
+                }
+            },
+            video.close(),
+            screen.close()
+        );
         if !eligible() {
             return false;
         }
-        let Some(latest) = self.pin() else {
+        let Some(mut latest) = self.pin() else {
             return false;
         };
+        if !audio_closed && !IdleAudio::same_selection(&self.applied, &latest) {
+            // The microphone choice can change while the video owner joins.
+            audio.close().await;
+            audio_closed = true;
+            if !eligible() {
+                return false;
+            }
+            let Some(desired) = self.pin() else {
+                return false;
+            };
+            latest = desired;
+        }
         self.applied = latest;
-        audio.reconfigure(&self.applied);
+        if audio_closed {
+            audio.reconfigure(&self.applied);
+        }
         *video = IdleVideo::new(&self.applied, preview);
         *screen = IdleScreen::new(&self.applied);
         // Explicit replacement/reconfirmation permits another preparation
@@ -1928,7 +1959,7 @@ pub(crate) async fn run_with_sources(
             idle_audio.reconcile(scope.origin, &scope.audio, || idle
                 && !*io.shutdown.borrow()
                 && !io.commands.is_closed()
-                && sources.current()),
+                && sources.current_audio()),
             idle_video.reconcile(scope.origin, &scope.camera, || idle
                 && !*io.shutdown.borrow()
                 && !io.commands.is_closed()

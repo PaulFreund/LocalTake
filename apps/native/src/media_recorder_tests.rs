@@ -80,6 +80,48 @@ async fn replacement_opened(counts: &ReplacementCounts) {
     .unwrap();
 }
 #[tokio::test(flavor = "current_thread")]
+async fn changing_only_the_camera_keeps_the_room_microphone_open() {
+    let gate = Arc::new((Mutex::new(true), Condvar::new()));
+    let mic_calls = Arc::new(ReplacementCounts::default());
+    let mic = replacement_specs("Mic", mic_calls.clone(), gate.clone())[1].clone();
+    let camera = |name| replacement_specs(name, Arc::default(), gate.clone())[0].clone();
+    let before = Arc::new(vec![camera("A"), mic.clone()]);
+    let after = Arc::new(vec![camera("B"), mic]);
+    let (choices, rx) = watch::channel(before.clone());
+    let mut plan = SourcePlan::new((*before).clone(), Some(rx)).unwrap();
+    let (state, _) = watch::channel(RecorderSnapshot::default());
+    let audio = localtake_native_core::live_audio::Audio::default();
+    audio.set_enabled(true);
+    let origin = Instant::now();
+    let mut owner = IdleAudio::new(&before);
+    let mut video = IdleVideo::new(&before, None);
+    let mut screen = IdleScreen::new(&before);
+    owner.reconcile(origin, &audio, || true).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mic_calls.opens.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    choices.send_replace(after.clone());
+    assert!(!plan.current());
+    assert!(plan.current_audio());
+    owner.reconcile(origin, &audio, || plan.current_audio()).await;
+    assert!(
+        plan.reconcile_idle(&mut owner, &mut video, &mut screen, None, &state, || true)
+            .await
+    );
+    owner.reconcile(origin, &audio, || plan.current_audio()).await;
+    let stops = mic_calls.stops.load(Ordering::Acquire);
+    let opens = mic_calls.opens.load(Ordering::Acquire);
+    owner.close().await;
+    assert!(Arc::ptr_eq(&plan.applied, &after));
+    assert_eq!((opens, stops), (1, 0));
+    assert_eq!(mic_calls.stops.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn source_replacement_signals_both_owners_and_rereads_latest_after_cancelled_actual_joins() {
     let a = Arc::new(ReplacementCounts::default());
     let b = Arc::new(ReplacementCounts::default());

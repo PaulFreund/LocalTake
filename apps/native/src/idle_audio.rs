@@ -31,7 +31,7 @@ pub(crate) struct IdleAudio {
 impl IdleAudio {
     pub(crate) fn new(specs: &[Spec]) -> Self {
         Self {
-            factory: Self::factory(specs),
+            factory: Self::factory(specs).cloned(),
             source: None,
             feed: Arc::default(),
             format: None,
@@ -41,19 +41,26 @@ impl IdleAudio {
             release_error: None,
         }
     }
-    fn factory(specs: &[Spec]) -> Option<audio_source::LiveFactory> {
+    fn factory(specs: &[Spec]) -> Option<&audio_source::LiveFactory> {
         // The chosen live microphone carries the only live factory.
         specs.iter().find_map(|s| match s {
             Spec::Audio {
                 live_source: Some(live),
                 ..
-            } => Some(live.clone()),
+            } => Some(live),
             _ => None,
         })
     }
+    pub(crate) fn same_selection(left: &[Spec], right: &[Spec]) -> bool {
+        match (Self::factory(left), Self::factory(right)) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
     pub(crate) fn reconfigure(&mut self, specs: &[Spec]) {
         debug_assert!(self.source.is_none() && self.worker.is_none() && self.preparing.is_none());
-        self.factory = Self::factory(specs);
+        self.factory = Self::factory(specs).cloned();
         self.attempted = None;
         // A choice change cannot acknowledge native disposal or clear this.
     }
@@ -100,7 +107,9 @@ impl IdleAudio {
             }
             return;
         }
-        if self.source.is_some() && (!idle() || revision != self.attempted) {
+        // A paused input can survive while the original is attached. Close
+        // the provider when the reservation ends, even if both revisions are None.
+        if self.source.is_some() && (!idle() || revision.is_none() || revision != self.attempted) {
             self.close().await;
         }
         // The user can change consent while an OS/provider join is pending.

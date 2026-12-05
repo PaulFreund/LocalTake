@@ -19,6 +19,53 @@ fn format() -> audio_source::Format {
     audio_source::Format::parse(&[3, 0, 1, 0, 128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 32, 0, 0, 0])
         .unwrap()
 }
+#[tokio::test(flavor = "current_thread")]
+async fn paused_input_closes_after_the_original_reservation_retires() {
+    let factory: audio_source::LiveFactory = Arc::new(|origin| {
+        audio_source::Source::spawn_live(origin, move |control| {
+            control.prepared(format())?;
+            if let Some(audio_source::CaptureStart::Live(observer)) = control.wait_capture() {
+                control.running()?;
+                let settings = format().settings();
+                let mut sample = 0u64;
+                let origin = Instant::now();
+                while control.wait_until(origin + Duration::from_millis(sample / 48)) {
+                    observer.samples(settings, sample, &[0.1; 960]);
+                    sample += 960;
+                }
+            }
+            Ok(())
+        })
+    });
+    let specs = [spec(Some(factory))];
+    let audio = Audio::default();
+    audio.set_enabled(true);
+    let origin = Instant::now();
+    let mut idle = IdleAudio::new(&specs);
+    idle.reconcile(origin, &audio, || true).await;
+    running(&mut idle, &audio).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !audio.state().active {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, plan, _, _) = crate::media_take::tests::plans();
+    let (_, mut original) = idle.reserve_original(&specs, &plan, &audio).unwrap();
+    audio.set_enabled(false);
+    idle.reconcile(origin, &audio, || false).await;
+    assert!(idle.source.is_some(), "original still owns the input");
+    assert!(!audio.state().active);
+    original.close().await.unwrap();
+    drop(original);
+
+    idle.reconcile(origin, &audio, || true).await;
+    let still_open = idle.source.is_some();
+    idle.close().await;
+    assert!(!still_open, "room kept the paused input after the original ended");
+}
+
 async fn running(idle: &mut IdleAudio, audio: &Audio) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while idle
