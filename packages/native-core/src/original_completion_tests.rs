@@ -114,6 +114,61 @@ fn capture_owner_blocks_finalization_between_writers_and_cannot_reopen_a_complet
         Some(OriginalError::Conflict)
     );
 }
+
+#[test]
+fn resuming_an_unfinished_recording_keeps_the_old_segments_and_requires_an_exclusive_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (previous, old, original, mut finish) = one_second(&archive);
+    let media = epoch(dir.path(), &previous, &old).join(&original.file_name);
+    let original_bytes = fs::read(&media).unwrap();
+    let mut new = old.clone();
+    new.track_id = uuid::Uuid::new_v4();
+    new.epoch_id = uuid::Uuid::new_v4();
+    new.clock.id = uuid::Uuid::new_v4();
+    new.clock.offset_ms = 3990.;
+    let request = Recording {
+        track_ids: vec![new.track_id],
+        ..previous.clone()
+    };
+    let tracks = std::slice::from_ref(&new);
+
+    let handle = archive.capture_lease(&previous).unwrap();
+    assert_eq!(
+        archive.resume_capture(&request, tracks),
+        Err(OriginalError::Busy)
+    );
+    drop(handle);
+    let wrong_room = Recording {
+        room_id: Some(uuid::Uuid::new_v4()),
+        ..request.clone()
+    };
+    assert_eq!(
+        archive.resume_capture(&wrong_room, tracks),
+        Err(OriginalError::Conflict)
+    );
+
+    drop(archive);
+    let archive = Archive::open(dir.path()).unwrap();
+    let continued = archive.resume_capture(&request, tracks).unwrap();
+    assert_eq!(continued.track_ids, vec![old.track_id, new.track_id]);
+    let appended = audio(&archive, &continued, &new, 0, 0, &[0.5, 0.25].repeat(1000)).unwrap();
+    finish.timing = None;
+    finish.sources[0].state = SourceState::Partial;
+    finish
+        .sources
+        .extend(completion(&continued, &new, std::slice::from_ref(&appended), 1000.).sources);
+    let result = archive.finish(&continued, &finish).unwrap();
+    assert!(!result.complete);
+    assert!(!result.coverage_verified);
+    assert!(result.segments.contains(&original));
+    assert!(result.segments.contains(&appended));
+    assert_eq!(fs::read(media).unwrap(), original_bytes);
+    assert_eq!(
+        archive.resume_capture(&request, tracks),
+        Err(OriginalError::Conflict)
+    );
+}
 #[test]
 fn finishing_an_intentionally_removed_source_seals_only_the_expected_manifest() {
     let dir = tempfile::tempdir().unwrap();

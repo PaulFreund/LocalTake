@@ -71,6 +71,10 @@ pub enum Command {
         command_id: Uuid,
         recording_id: Uuid,
     },
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    RecordResume {
+        recording_id: Uuid,
+    },
     /// Mark the running take now (Paul 04.12.): kind 'A', 'B' or 'C' and the
     /// participant's own name for it. Ignored outside a recording take.
     Marker {
@@ -174,12 +178,36 @@ pub struct Snapshot {
     pub original_repair: crate::OriginalRepairState,
     #[cfg(all(feature = "rtc", feature = "originals"))]
     pub recorder: crate::recording::RecorderSnapshot,
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    pub resumable_take: Option<Uuid>,
     // Capability URL belongs in the user's invite field, never diagnostics.
     #[serde(skip_serializing)]
     pub invite_link: String,
 }
 
 impl Snapshot {
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    pub fn resume_recording_id(&self) -> Option<Uuid> {
+        self.resumable_take.filter(|id| {
+            self.session_open
+                && self.connected
+                && !self.busy
+                && !self.lifecycle.suspended
+                && !self.lifecycle.dialog
+                && !self.lifecycle.reopen_required
+                && self.archive.available
+                && self.clock.synchronized
+                && self.recorder.source_ready
+                && matches!(
+                    self.recorder.phase,
+                    crate::recording::Phase::Idle | crate::recording::Phase::Finished
+                )
+                && self
+                    .room_take
+                    .as_ref()
+                    .is_some_and(|take| take.id == *id && take.phase == "recording")
+        })
+    }
     /// Only the connected host may stop the current shared preparation/capture.
     /// A failed, absent or retired local recorder does not finish other peers.
     pub fn stop_recording_id(&self) -> Option<Uuid> {
@@ -251,6 +279,8 @@ enum Control {
     Quality(Quality),
     RecordPrepare(Uuid),
     RecordStop(RecordStop),
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    RecordResume(Uuid),
     Marker {
         recording_id: Uuid,
         kind: char,
@@ -705,6 +735,18 @@ async fn run_inner(
                 };
                 if let Err(e) = result {
                     state.send_modify(|s| s.error = e.to_string());
+                }
+                continue;
+            }
+            #[cfg(all(feature = "rtc", feature = "originals"))]
+            Command::RecordResume { recording_id } => {
+                let result = if state.borrow().resume_recording_id() == Some(recording_id) {
+                    send_control(&running, &state, Control::RecordResume(recording_id))
+                } else {
+                    Err(Error::NoActiveTake)
+                };
+                if let Err(error) = result {
+                    state.send_modify(|s| s.error = error.to_string());
                 }
                 continue;
             }
@@ -1345,6 +1387,8 @@ async fn open_room(
         state.send_modify(|s| {
             s.connected = false;
             s.room_take = None;
+            #[cfg(all(feature = "rtc", feature = "originals"))]
+            { s.resumable_take = None; }
             s.clock.synchronized = false;
             s.busy = true;
             s.status = "Verbinde gespeicherte Raumidentität …".into();
@@ -2093,12 +2137,36 @@ async fn connection(
                 }
                 if !welcomed { state.send_modify(|s| s.error = Error::Network.to_string()); continue; }
                 #[cfg(all(feature = "rtc", feature = "originals"))]
+                if let Control::RecordResume(id) = command {
+                    let result = {
+                        let snapshot = state.borrow();
+                        if snapshot.resume_recording_id() != Some(id)
+                            || pending_stop.as_ref().is_some_and(|stop| stop.recording_id == id)
+                        {
+                            Err(Error::NoActiveTake.to_string())
+                        } else {
+                            recorder.resume(
+                                snapshot.room_take.as_ref().unwrap().clone(), clock,
+                                room.credentials.room_id, room.credentials.participant_id,
+                                snapshot.quality.unwrap_or(Quality::P1080), snapshot.archive.available,
+                            )
+                        }
+                    };
+                    if let Err(error) = result {
+                        state.send_modify(|s| s.error = error);
+                    }
+                    flush_recorder(&mut socket,clock,state,advertised_archive,&mut advertised_ready,recorder).await?;
+                    continue;
+                }
+                #[cfg(all(feature = "rtc", feature = "originals"))]
                 if matches!(command,Control::SyncArchive) { mesh.refresh_sender(); continue; }
                 let message = match command {
                     Control::Chat(text) => json!({"type":"chat","text":text}),
                     Control::Quality(quality) => json!({"type":"room.quality","quality":quality}),
                     Control::RecordPrepare(command_id) => json!({"type":"record.prepare","commandId":command_id}),
                     Control::RecordStop(_) => unreachable!(),
+                    #[cfg(all(feature = "rtc", feature = "originals"))]
+                    Control::RecordResume(_) => unreachable!(),
                     Control::Marker {..} if !marker_supported => continue,
                     Control::Marker {recording_id,kind,name,pressed} => {
                         // The press instant on the room clock; no network delay.
@@ -2167,7 +2235,10 @@ async fn flush_recorder(
             send(socket, message).await?;
         }
         let available = state.borrow().archive.available;
-        state.send_modify(|s| s.recorder = recorder.snapshot());
+        state.send_modify(|s| {
+            s.recorder = recorder.snapshot();
+            s.resumable_take = recorder.resume_id();
+        });
         recorder.readiness(clock, available)
     };
     #[cfg(not(all(feature = "rtc", feature = "originals")))]

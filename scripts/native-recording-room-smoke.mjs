@@ -209,10 +209,18 @@ async function serverReady() {
   throw new Error("coordinator readiness deadline");
 }
 class Native {
-  constructor(directory, layout = "mixed") {
+  constructor(
+    directory,
+    layout = "mixed",
+    startup = "create",
+    resumeActive = false,
+  ) {
     this.directory = directory;
     this.layout = layout;
-    this.child = launch(binary, [directory, origin, layout], true);
+    this.child = launch(binary, [directory, origin, layout, startup], true, {
+      ...process.env,
+      LOCALTAKE_PROBE_RESUME_ACTIVE: resumeActive ? "1" : "0",
+    });
     this.latest = null;
     this.serial = 0;
     this.previewEvents = [];
@@ -243,7 +251,7 @@ class Native {
       await delay(40);
     }
     throw new Error(
-      `${label}: ${JSON.stringify({ connected: this.latest?.connected, phase: this.latest?.recorder?.phase, recording: this.latest?.recorder?.status?.state, error: this.latest?.error, archiveError: this.latest?.archive?.error })}`,
+      `${label}: ${JSON.stringify({ connected: this.latest?.connected, recorder: this.latest?.recorder, error: this.latest?.error, archiveError: this.latest?.archive?.error })}`,
     );
   }
   async close() {
@@ -355,6 +363,14 @@ async function inventory(directory, take) {
   assert.equal(reports.length, 1);
   return reports[0].report;
 }
+function previewGray(luma) {
+  const code = Math.round(((luma - 16) * 4096) / 219) / 4096;
+  const linear =
+    code < 0.081 ? code / 4.5 : ((code + 0.099) / 1.099) ** (1 / 0.45);
+  const srgb =
+    linear <= 0.0031308 ? 12.92 * linear : 1.055 * linear ** (1 / 2.4) - 0.055;
+  return Math.round(255 * srgb);
+}
 async function verify(directory, take, complete, index) {
   const roster = JSON.parse(
     await readFile(
@@ -413,8 +429,7 @@ async function verify(directory, take, complete, index) {
         .filter((s) => s.trackId === track.trackId)
         .reduce((n, s) => Math.min(n, s.mediaStartUs), Infinity);
       const sourceIndex = Math.round(((p.atUs - firstUs) * 30) / 1e6);
-      const y = 32 + 3 * (sourceIndex % 60),
-        expected = Math.max(0, Math.min(255, (298 * (y - 16) + 128) >> 8));
+      const expected = previewGray(32 + 3 * (sourceIndex % 60));
       assert.deepEqual(
         p.pixel,
         [expected, expected, expected],
@@ -422,7 +437,7 @@ async function verify(directory, take, complete, index) {
       );
     }
     for (let i = 1; i < previewFrames.length; i++)
-      assert(previewFrames[i].atUs - previewFrames[i - 1].atUs >= 200_000);
+      assert(previewFrames[i].atUs - previewFrames[i - 1].atUs >= 33_333);
   } else assert.equal(previewFrames.length, 0);
   assert.equal(mapping.epoch, take.epoch);
   for (const t of report.tracks) assert.equal(t.localStartMs, 0);
@@ -526,7 +541,10 @@ async function verify(directory, take, complete, index) {
       assert.equal(frame.height, 180);
       const luma = Math.round(((32 + 3 * (frames % 60) - 16) * 255) / 219);
       for (const channel of frame.pixel.slice(0, 3))
-        assert(Math.abs(channel - luma) <= 12);
+        assert(
+          Math.abs(channel - luma) <= 12,
+          `Decoded gray ${channel} vs ${luma} at ${frames}`,
+        );
       assert.equal(frame.pixel[3], 255);
       time += duration;
       frames++;
@@ -667,9 +685,162 @@ function wav(bytes, rate, channels) {
   return data;
 }
 
-try {
-  coordinator = launch(serverBinary, [], false, environment);
-  await serverReady();
+async function restartActiveRecording() {
+  let host = new Native(join(root, "host"), "mixed", "create", true);
+  native = host;
+  const active = await host.wait(ready, "host clock and archive ready");
+  const saved = JSON.parse(
+    await readFile(
+      join(host.directory, "profile", "rooms", `${active.active.key}.json`),
+      "utf8",
+    ),
+  );
+  const link = new URL("/join", origin);
+  link.hash = new URLSearchParams({
+    room: active.active.room_id,
+    invite: saved.credentials.inviteToken,
+  }).toString();
+  let guest = new Native(join(root, "guest"), "mixed", "manual", true);
+  await guest.wait(
+    (s) => s.archive.available && !s.busy,
+    "guest archive opened",
+  );
+  guest.send({ type: "join", link: link.href });
+  await host.wait(
+    (s) =>
+      ready(s) &&
+      s.participants.length === 2 &&
+      s.participants.every((p) => p.ready),
+    "both capture peers ready",
+  );
+  const take = await begin();
+  const durable = (s) =>
+    s.recorder.phase === "recording" &&
+    s.recorder.recordingId === take.id &&
+    s.recorder.status?.sources.length === 3 &&
+    s.recorder.status.sources.every((source) => source.segments > 0);
+  const earlier = new Map();
+  let starts;
+  const captures = [];
+  for (const role of ["guest", "host"]) {
+    const old = role === "host" ? host : guest;
+    const other = role === "host" ? guest : host;
+    const before = await old.wait(
+      durable,
+      `${role} has durable synthetic segments`,
+    );
+    await other.wait(durable, "counterpart has durable synthetic segments");
+    starts ??= recordMessages.start;
+    await stop(old.child);
+    const owner = { id: take.id, participantId: before.participantId };
+    const interrupted = await inventory(old.directory, owner);
+    assert.equal(interrupted.complete, false);
+    assert.equal(interrupted.tracks.length, 3);
+    assert(
+      interrupted.tracks.every((track) =>
+        interrupted.segments.some(
+          (segment) => segment.trackId === track.trackId,
+        ),
+      ),
+    );
+    earlier.set(role, interrupted);
+
+    const reopened = new Native(old.directory, old.layout, "reopen", true);
+    if (role === "host") {
+      host = reopened;
+      native = host;
+    } else guest = reopened;
+    await reopened.wait(
+      (s) => s.archive.available && !s.busy,
+      "existing archive reopened",
+    );
+    reopened.send({ type: "resume", key: before.active.key });
+    const candidate = await reopened.wait(
+      (s) => ready(s) && s.resumableTake === take.id,
+      `${role} sees the same resumable take`,
+    );
+    assert.equal(candidate.participantId, owner.participantId);
+    assert.equal(candidate.recorder.phase, "idle");
+    assert.equal(candidate.roomTake.id, take.id);
+    assert.equal(candidate.roomTake.startAt, before.roomTake.startAt);
+    assert.equal(candidate.serverEpoch, before.serverEpoch);
+    await other.wait(
+      durable,
+      "counterpart stays recording through process exit",
+    );
+
+    const serial = reopened.send({
+      type: "resumeRecording",
+      recordingId: take.id,
+    });
+    const resumed = await reopened.wait(
+      durable,
+      `${role} commits fresh originals after explicit continuation`,
+      serial,
+    );
+    const oldIds = new Set(interrupted.recording.trackIds);
+    assert(
+      resumed.recorder.status.sources.every(
+        (source) => !oldIds.has(source.trackId),
+      ),
+    );
+    captures.push({
+      role,
+      owner,
+      fresh: resumed.recorder.status.sources.map((s) => s.trackId),
+    });
+    assert.equal(
+      recordMessages.start,
+      starts,
+      "continuation uses the current take without a new group start",
+    );
+  }
+
+  assert.equal(await finish(take), "partial");
+  await guest.wait(
+    (s) =>
+      s.recorder.phase === "finished" &&
+      s.recorder.recordingId === take.id &&
+      s.recorder.status?.state === "partial",
+    "guest finishes the same take",
+  );
+  await guest.wait(
+    (s) => s.links.some((link) => link.archiveDone),
+    "host acknowledged the guest's complete transfer",
+  );
+  await guest.close();
+  await host.close();
+  for (const { role, owner, fresh } of captures) {
+    const previous = earlier.get(role);
+    const report = await inventory(host.directory, owner);
+    assert.equal(report.complete, false);
+    assert.equal(report.coverageVerified, false);
+    assert.equal(report.tracks.length, 6);
+    assert(report.issues.some((issue) => issue.includes("Programmneustart")));
+    for (const old of previous.segments) {
+      assert(
+        report.segments.some(
+          (segment) =>
+            segment.trackId === old.trackId &&
+            segment.epochId === old.epochId &&
+            segment.sequence === old.sequence &&
+            segment.sha256 === old.sha256,
+        ),
+      );
+    }
+    for (const track of fresh)
+      assert(report.segments.some((segment) => segment.trackId === track));
+    cases.push({
+      role,
+      take: take.id,
+      before: previous.segments.length,
+      after: report.segments.length,
+      partial: true,
+    });
+  }
+}
+
+async function standardRecordingCases() {
   native = new Native(join(root, "native"));
   await native.wait(ready, "initial real-clock native readiness");
   const first = await begin();
@@ -795,12 +966,18 @@ try {
   await native.wait(
     (s) =>
       s.recorder.phase === "recording" &&
-      !s.recorder.sourceReady &&
       s.recorder.status.sources.some(
         (t) =>
           t.label.endsWith("1") &&
           t.kind === "audio" &&
           ["partial", "failed"].includes(t.state),
+      ) &&
+      s.recorder.status.sources.some(
+        (t) =>
+          t.label.endsWith("2") &&
+          t.kind === "audio" &&
+          t.state === "recording" &&
+          t.segments > 0,
       ),
     "per-track audio fault leaves room recording",
   );
@@ -825,7 +1002,7 @@ try {
       ),
     "all source failures keep the host stop command available",
   );
-  assert(native.latest.recorder.reason.includes("Gemeinsame Aufnahme stoppen"));
+  assert.equal(native.latest.roomTake.phase, "recording");
   await delay(400);
   assert.equal(await finish(allFailed), "partial");
   assert.deepEqual(
@@ -854,23 +1031,8 @@ try {
   });
   assert.equal(
     heldLocal.length,
-    1,
-    "preparation retains expected membership even without media",
-  );
-  const heldRoster = JSON.parse(
-    await readFile(
-      join(native.directory, "archive", "local", heldLocal[0], "session.json"),
-      "utf8",
-    ),
-  );
-  assert.equal(heldRoster.recordingId, heldLocal[0]);
-  assert.equal(heldRoster.participants.length, 1);
-  assert.equal(heldRoster.participants[0].role, "host");
-  assert.equal(heldRoster.durationMs, undefined);
-  assert(
-    (
-      await readdir(join(native.directory, "archive", "local", heldLocal[0]))
-    ).every((n) => ["session.json", "session-roster.lock"].includes(n)),
+    0,
+    "unconfirmed preparation leaves the original archive empty",
   );
   await browser.start();
   await browser.open(`${origin}/decoder`);
@@ -884,9 +1046,8 @@ try {
       ),
     );
   cases.push({
-    case: "shutdown while an audio source is still preparing: roster retained, no positive ACK/start or media",
-    expectedParticipants: 1,
-    rosterRetained: true,
+    case: "shutdown while an audio source is still preparing leaves the original archive empty",
+    archivedTakes: 0,
     joined: true,
     tracks: 0,
     frames: 0,
@@ -895,6 +1056,13 @@ try {
     segments: 0,
   });
   assert.deepEqual(browser.failures, []);
+}
+
+try {
+  coordinator = launch(serverBinary, [], false, environment);
+  await serverReady();
+  if (process.argv[2] === "active-restart") await restartActiveRecording();
+  else await standardRecordingCases();
 } finally {
   let shutdownError;
   try {

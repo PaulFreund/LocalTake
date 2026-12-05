@@ -47,6 +47,49 @@ fn sample(clock: &SessionClock, plan: &PreparedTake, at: f64) -> MeasuredClock {
     plan.measured_clock(clock, at).unwrap()
 }
 
+#[tokio::test]
+async fn cancelled_resume_preparation_keeps_the_predecessor_unfinished() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = Arc::new(Archive::open(root.path()).unwrap());
+    let (_, plan, _) = prepared_plan();
+    let settings = audio::Settings {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let first = settings.track(&plan, "Earlier microphone".into()).unwrap();
+    let original = recording(&plan, &first);
+    archive.prepare(&original, &first).unwrap();
+    let mut writer = archive.audio(&original, &first, 0, 0).unwrap();
+    writer.samples(&[0.25, 0.5].repeat(4800)).unwrap();
+    let segment = writer.finish(|_| {}).unwrap();
+    let candidate = settings
+        .track(&plan, "Replacement microphone".into())
+        .unwrap();
+    let requested = recording(&plan, &candidate);
+    let (mut owner, ready) =
+        Finalizer::spawn_capture(archive.clone(), requested, vec![candidate], true).unwrap();
+    ready.await.unwrap().unwrap();
+    owner.request(End {
+        sources: vec![],
+        timing: None,
+        track_windows: vec![],
+        issues: vec![],
+    });
+    let report = owner.join().await.unwrap();
+    assert_eq!(report.segments, vec![segment]);
+    assert!(
+        !directory(root.path(), &original)
+            .join("completion.json")
+            .exists()
+    );
+    let fresh = settings.track(&plan, "Retried microphone".into()).unwrap();
+    let appended = archive
+        .resume_capture(&recording(&plan, &fresh), std::slice::from_ref(&fresh))
+        .unwrap();
+    assert_eq!(appended.track_ids.first(), Some(&first.track_id));
+    assert_eq!(appended.track_ids.last(), Some(&fresh.track_id));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn periodic_clock_take_persists_each_track_and_rejects_replayed_plan_and_closed_take() {
     let root = tempfile::tempdir().unwrap();

@@ -269,6 +269,68 @@ fn clock() -> SessionClock {
     }
     clock
 }
+
+#[tokio::test]
+async fn authenticated_interruption_starts_only_after_local_resume_and_preparation() {
+    for stop_during_preparation in [false, true] {
+        let mut f = Fixture::new().await;
+        f.session.port.as_mut().unwrap().supports_resume = true;
+        let mut previous = take(&f.room);
+        previous.phase = "recording".into();
+        previous.ready = previous.participants.clone();
+        previous.start_at = Some(1.);
+        let mut room = state(&f.room, Some(previous.clone()));
+        room.peers[0].recording = Some(wire_recording(previous.id, "recording"));
+        let own = f.room.credentials.participant_id;
+
+        f.session.reconcile(&room, &f.clock, own);
+        assert_eq!(f.session.resume_id(), Some(previous.id));
+        assert!(f.session.flush(&f.clock).is_empty());
+        assert!(f.io.commands.is_empty());
+
+        f.session
+            .resume(
+                previous.clone(),
+                &f.clock,
+                room.room_id,
+                own,
+                Quality::P1080,
+                true,
+            )
+            .unwrap();
+        let Input::Prepare { plan, .. } = f.io.commands.try_recv().unwrap() else {
+            panic!("expected local preparation");
+        };
+        assert!(plan.resumed());
+        assert_eq!(plan.recording_id(), previous.id);
+        assert!(f.session.resume_id().is_none());
+        assert!(f.io.commands.is_empty());
+
+        if stop_during_preparation {
+            let take = room.take.as_mut().unwrap();
+            take.phase = "stopping".into();
+            take.stop_at = Some(250.);
+        }
+        f.session.reconcile(&room, &f.clock, own);
+        f.io.updates.send_replace(f.prepared(&plan));
+        let wire = f.session.flush(&f.clock);
+        assert_eq!(wire.len(), 1);
+        assert_eq!(wire[0]["type"], "record.status");
+        if stop_during_preparation {
+            assert!(matches!(f.io.commands.try_recv(), Ok(Input::Interrupt(_))));
+            assert_eq!(wire[0]["status"]["state"], "partial");
+        } else {
+            let Input::Start(start) = f.io.commands.try_recv().unwrap() else {
+                panic!("expected local start");
+            };
+            assert_eq!(start.server_start_ms(), 1.);
+            assert!(start.local_start_ms() >= 0. && start.local_start_ms() <= f.clock.now_ms());
+            assert_eq!(wire[0]["status"]["state"], "recording");
+        }
+        assert!(f.io.commands.is_empty());
+        f.close().await;
+    }
+}
 #[tokio::test]
 async fn stale_own_capture_after_process_restart_becomes_partial_without_capture_and_allows_new_take()
  {

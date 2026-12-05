@@ -83,6 +83,7 @@ pub struct Recorder {
     updates: watch::Receiver<RecorderSnapshot>,
     task: Option<tokio::task::JoinHandle<()>>,
     ended: bool,
+    supports_resume: bool,
 }
 impl Scope {
     pub(crate) fn new(
@@ -139,7 +140,14 @@ impl Recorder {
             updates: snapshots,
             task: Some(task),
             ended: false,
+            supports_resume: false,
         }
+    }
+    /// Opt in only when the adapter can append to a verified predecessor disk
+    /// manifest and can start fresh tracks on a resumed plan.
+    pub fn with_take_resume(mut self) -> Self {
+        self.supports_resume = true;
+        self
     }
     fn send(&self, input: Input) -> bool {
         if self.commands.try_send(input).is_ok() {
@@ -224,6 +232,8 @@ pub(crate) struct Session {
     failure: Option<RecorderSnapshot>,
     restored_status: Option<TakeStatus>,
     missed_take: Option<Uuid>,
+    resume_take: Option<Uuid>,
+    unstarted_resume: Option<Uuid>,
 }
 impl Session {
     pub(crate) fn new(port: Option<Recorder>) -> Self {
@@ -239,6 +249,8 @@ impl Session {
             failure: None,
             restored_status: None,
             missed_take: None,
+            resume_take: None,
+            unstarted_resume: None,
         }
     }
     /// An actual joined predecessor from this authenticated room/identity. This
@@ -267,6 +279,10 @@ impl Session {
             snapshot.source_ready &= self.port.as_ref().is_some_and(Recorder::alive);
             snapshot
         });
+        if self.unstarted_resume.is_some() && self.unstarted_resume == snapshot.token {
+            snapshot.status = None;
+            snapshot.token = None;
+        }
         if self.active.is_none()
             && let Some(status) = self
                 .restored_status
@@ -280,6 +296,10 @@ impl Session {
             snapshot.reason = "Die lokale Aufnahme wurde durch den Programmneustart unterbrochen. Gesicherte Originale bleiben im Archiv; ungesicherte Enden können fehlen.".into();
         }
         snapshot
+    }
+    pub(crate) fn resume_id(&self) -> Option<Uuid> {
+        self.resume_take
+            .filter(|_| self.active.is_none() && self.port.as_ref().is_some_and(Recorder::alive))
     }
     pub(crate) async fn changed(&mut self) {
         match &mut self.port {
@@ -326,7 +346,10 @@ impl Session {
     ) {
         if let Some(active) = &self.active {
             if active.take == take && !active.retired {
-                if active.acknowledged && active.prepared.current(clock).is_ok() {
+                if !active.prepared.resumed()
+                    && active.acknowledged
+                    && active.prepared.current(clock).is_ok()
+                {
                     self.pending.push(json!({"type":"record.ready","recordingId":take.id,"ready":true,"prepared":true}));
                 }
             } else {
@@ -350,14 +373,44 @@ impl Session {
                 return;
             }
         };
+        if let Err(reason) = self.admit(take.clone(), plan, quality) {
+            self.reject(take.id, reason);
+        }
+    }
+    pub(crate) fn resume(
+        &mut self,
+        take: RecorderTake,
+        clock: &SessionClock,
+        room_id: Uuid,
+        participant_id: Uuid,
+        quality: Quality,
+        available: bool,
+    ) -> Result<(), String> {
+        if self.resume_id() != Some(take.id) {
+            return Err("Der bestätigte laufende Take ist nicht mehr verfügbar.".into());
+        }
+        let (ready, reason) = self.readiness(clock, available);
+        if !ready {
+            return Err(reason);
+        }
+        let plan = clock
+            .resume_take(room_id, participant_id, take.clone())
+            .map_err(|error| error.to_string())?;
+        self.admit(take, plan, quality).map_err(str::to_owned)
+    }
+    fn admit(
+        &mut self,
+        take: RecorderTake,
+        plan: PreparedTake,
+        quality: Quality,
+    ) -> Result<(), &'static str> {
         if !self.port.as_ref().is_some_and(|p| {
             p.send(Input::Prepare {
                 plan: plan.clone(),
                 quality,
             })
         }) {
-            self.reject(take.id, "Recorderauftrag konnte nicht übernommen werden.");
-            return;
+            return Err("Recorderauftrag konnte nicht übernommen werden.");
         }
         self.missed_take = None;
         self.active = Some(Active {
@@ -369,6 +422,7 @@ impl Session {
             retired: false,
             last_clock_ms: None,
         });
+        Ok(())
     }
     pub(crate) fn start(&mut self, take: RecorderTake, clock: &SessionClock) {
         let Some(active) = &mut self.active else {
@@ -384,7 +438,9 @@ impl Session {
             return;
         }
         if !active.acknowledged {
-            self.interrupt("Aufnahmebeginn ohne gültige bestätigte Vorbereitung.");
+            if !active.prepared.resumed() {
+                self.interrupt("Aufnahmebeginn ohne gültige bestätigte Vorbereitung.");
+            }
             return;
         }
         let plan = match active.prepared.start(&take, clock) {
@@ -410,10 +466,16 @@ impl Session {
         });
     }
     pub(crate) fn stop(&mut self, id: Uuid, at: Option<f64>, clock: &SessionClock) {
+        self.resume_take = self.resume_take.filter(|take| *take != id);
         let Some(active) = &mut self.active else {
             return;
         };
         if active.prepared.recording_id() != id || active.stopping || active.retired {
+            return;
+        }
+        if active.prepared.resumed() && active.started.is_none() {
+            self.retire_interrupted(id);
+            self.interrupt("Der gemeinsame Stopp hat die Wiederaufnahme beendet.");
             return;
         }
         let plan = active
@@ -458,6 +520,7 @@ impl Session {
             self.interrupt("Vorbereitung durch Signalisierungsabbruch unterbrochen.");
         }
         self.pending.clear();
+        self.resume_take = None;
         self.last_wire = None;
     }
     pub(crate) fn connected(&mut self) {
@@ -470,6 +533,39 @@ impl Session {
         participant_id: Uuid,
     ) {
         self.epoch = clock.state(clock.now_ms()).epoch;
+        let interrupted = state
+            .take
+            .as_ref()
+            .filter(|take| {
+                matches!(take.phase.as_str(), "recording" | "stopping" | "done")
+                    && take.participants.contains(&participant_id)
+                    && self.last_finished.is_none_or(|(id, _)| id != take.id)
+            })
+            .and_then(|take| {
+                let previous = state
+                    .peers
+                    .iter()
+                    .find(|peer| peer.id == participant_id && peer.connected)?
+                    .recording
+                    .as_ref()?;
+                (previous.recording_id == Some(take.id)
+                    && matches!(previous.state.as_str(), "recording" | "finalizing"))
+                .then_some((take, previous.state.as_str()))
+            });
+        self.resume_take = interrupted
+            .filter(|(take, previous)| {
+                self.port
+                    .as_ref()
+                    .is_some_and(|port| port.supports_resume && port.alive())
+                    && *previous == "recording"
+                    && take.phase == "recording"
+                    && take.start_at.is_some()
+                    && take.stop_at.is_none()
+                    && take.participants.iter().all(|id| take.ready.contains(id))
+                    && !take.excluded.contains_key(&participant_id)
+                    && !self.recent.contains(&take.id)
+            })
+            .map(|(take, _)| take.id);
         let Some(active) = &self.active else {
             if let Some(status) = self
                 .restored_status
@@ -483,31 +579,10 @@ impl Session {
                 .cloned()
             {
                 self.status(status);
-            } else if let Some(take) = state.take.as_ref().filter(|take| {
-                matches!(take.phase.as_str(), "recording" | "stopping" | "done")
-                    && take.participants.contains(&participant_id)
-                    && self.last_finished.is_none_or(|(id, _)| id != take.id)
-                    && state.peers.iter().any(|peer| {
-                        peer.id == participant_id
-                            && peer.connected
-                            && peer.recording.as_ref().is_some_and(|status| {
-                                status.recording_id == Some(take.id)
-                                    && matches!(status.state.as_str(), "recording" | "finalizing")
-                            })
-                    })
-            }) {
-                // The authenticated participant still advertises capture from
-                // a former process, but this process owns no active plan. Only
-                // retire that stale wire status; do not invent source counts,
-                // completion.json, an archive inventory or a capture command.
-                let status = TakeStatus {
-                    recording_id: take.id,
-                    state: SourceState::Partial,
-                    sources: vec![],
-                };
-                self.restore_final_status(status.clone());
-                self.missed_take = Some(take.id);
-                self.status(status);
+            } else if let Some((take, _)) = interrupted
+                && self.resume_take != Some(take.id)
+            {
+                self.retire_interrupted(take.id);
             }
             if let Some(take) = state
                 .take
@@ -539,11 +614,31 @@ impl Session {
         match take.phase.as_str() {
             "preparing" if active.started.is_none() => {}
             "recording" if active.started.is_some() => {}
+            "recording"
+                if active.prepared.resumed()
+                    && self.resume_take == Some(take.id)
+                    && take.command_id == active.take.command_id
+                    && take.created_at == active.take.created_at
+                    && take.start_at == active.take.start_at => {}
             "stopping" | "done" if active.started.is_some() => {
+                self.stop(take.id, take.stop_at, clock)
+            }
+            "stopping" | "done" if active.prepared.resumed() => {
                 self.stop(take.id, take.stop_at, clock)
             }
             _ => self.interrupt("Aufnahmeauftrag beendet oder Aufnahmebeginn verpasst."),
         }
+    }
+    fn retire_interrupted(&mut self, id: Uuid) {
+        // A stale wire report proves neither media counts nor a disk completion.
+        let status = TakeStatus {
+            recording_id: id,
+            state: SourceState::Partial,
+            sources: vec![],
+        };
+        self.restore_final_status(status.clone());
+        self.missed_take = Some(id);
+        self.status(status);
     }
     fn status(&mut self, status: TakeStatus) {
         let wire = json!({"type":"record.status","status":status});
@@ -575,6 +670,7 @@ impl Session {
             }
         }
         let snapshot = self.snapshot();
+        let mut resume_start = None;
         if let Some(active) = &mut self.active {
             let matches = snapshot.token == Some(active.prepared.token())
                 && snapshot.recording_id == Some(active.prepared.recording_id());
@@ -585,13 +681,19 @@ impl Session {
             {
                 if snapshot.source_ready && active.prepared.current(clock).is_ok() {
                     active.acknowledged = true;
-                    self.pending.push(json!({"type":"record.ready","recordingId":active.prepared.recording_id(),"ready":true,"prepared":true}));
+                    if active.prepared.resumed() {
+                        resume_start = Some(active.take.clone());
+                    } else {
+                        self.pending.push(json!({"type":"record.ready","recordingId":active.prepared.recording_id(),"ready":true,"prepared":true}));
+                    }
                 } else {
-                    let id = active.prepared.recording_id();
-                    self.reject(
-                        id,
-                        "Recorder erst nach Ende der gültigen Vorbereitung bereit.",
-                    );
+                    if !active.prepared.resumed() {
+                        let id = active.prepared.recording_id();
+                        self.reject(
+                            id,
+                            "Recorder erst nach Ende der gültigen Vorbereitung bereit.",
+                        );
+                    }
                     self.interrupt("Vorbereitung nicht mehr aktuell.");
                 }
             }
@@ -605,6 +707,10 @@ impl Session {
                 })
             {
                 let active = self.active.take().unwrap();
+                if active.prepared.resumed() && active.started.is_none() {
+                    self.unstarted_resume = Some(active.prepared.token());
+                    return std::mem::take(&mut self.pending);
+                }
                 if !active.acknowledged {
                     self.reject(
                         active.prepared.recording_id(),
@@ -619,6 +725,9 @@ impl Session {
                 self.last_finished =
                     Some((active.prepared.recording_id(), active.prepared.token()));
             }
+        }
+        if let Some(take) = resume_start {
+            self.start(take, clock);
         }
         if let Some(status) = snapshot.status {
             let expected = self

@@ -79,6 +79,7 @@ pub struct PreparedTake {
     origin: Instant,
     clock: ClockMapping,
     prepared_ms: f64,
+    resumed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct StartedTake {
@@ -166,6 +167,40 @@ impl SessionClock {
             origin: self.origin(),
             clock,
             prepared_ms: now,
+            resumed: false,
+        })
+    }
+
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    pub(crate) fn resume_take(
+        &self,
+        room_id: Uuid,
+        participant_id: Uuid,
+        take: RecorderTake,
+    ) -> Result<PreparedTake> {
+        let now = self.now_ms();
+        take.validate(participant_id, "recording")?;
+        if room_id.is_nil()
+            || take.stop_at.is_some()
+            || !take.participants.iter().all(|id| take.ready.contains(id))
+        {
+            return Err(RecorderError::Take);
+        }
+        let clock = self.mapping(now).ok_or(RecorderError::Clock)?;
+        let start = take.start_at.ok_or(RecorderError::Timing)?;
+        let server_now = clock.local_ms + clock.offset_ms + (now - clock.local_ms) * clock.drift;
+        if !valid_time(server_now) || start > server_now {
+            return Err(RecorderError::Timing);
+        }
+        Ok(PreparedTake {
+            token: Uuid::new_v4(),
+            room_id,
+            participant_id,
+            take,
+            origin: self.origin(),
+            clock,
+            prepared_ms: now,
+            resumed: true,
         })
     }
 }
@@ -190,6 +225,9 @@ impl PreparedTake {
     }
     pub fn clock(&self) -> &ClockMapping {
         &self.clock
+    }
+    pub fn resumed(&self) -> bool {
+        self.resumed
     }
     pub fn start(&self, take: &RecorderTake, clock: &SessionClock) -> Result<StartedTake> {
         self.start_at(take, clock, clock.now_ms())
@@ -225,6 +263,18 @@ impl PreparedTake {
         }
         self.current_at(clock, now)?;
         let server_start_ms = take.start_at.ok_or(RecorderError::Timing)?;
+        if self.resumed {
+            if self.take.start_at != take.start_at || !valid_time(now) {
+                return Err(RecorderError::Timing);
+            }
+            // The original start can predate our monotonic origin. The new
+            // capture starts only now, on this process's measured mapping.
+            return Ok(StartedTake {
+                prepared: self.clone(),
+                server_start_ms,
+                local_start_ms: now,
+            });
+        }
         let local_start_ms = self.local(server_start_ms)?;
         // The coordinator schedules one second ahead. Never disguise a missed
         // start as a newly captured, complete recording.

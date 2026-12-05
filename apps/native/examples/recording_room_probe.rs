@@ -444,6 +444,7 @@ async fn probe(
         None::<watch::Sender<recording::RecorderSnapshot>>,
     ));
     let recording_readiness = source_readiness.clone();
+    let resume_capture = std::env::var("LOCALTAKE_PROBE_RESUME_ACTIVE").as_deref() == Ok("1");
     let factory: recording::Factory = Arc::new(move |scope| {
         scope.camera.set_enabled(live);
         scope.audio.set_enabled(live_audio);
@@ -458,7 +459,7 @@ async fn probe(
         let source_switch = recording_switch.clone();
         let selected_variant = recording_variant.clone();
         let source_readiness = recording_readiness.clone();
-        Recorder::spawn(scope, move |scope, io| {
+        let recorder = Recorder::spawn(scope, move |scope, io| {
             *source_readiness.lock().unwrap() = Some(io.updates.clone());
             let mut variants = Vec::new();
             for variant in [false, true] {
@@ -554,7 +555,12 @@ async fn probe(
                 Some(preview),
                 Some(receiver),
             )
-        })
+        });
+        if resume_capture {
+            recorder.with_take_resume()
+        } else {
+            recorder
+        }
     });
     let lifecycle = localtake_native_core::Lifecycle::default();
     let actor = tokio::spawn(localtake_native_core::run_with_lifecycle(
@@ -848,6 +854,9 @@ async fn probe(
             },
             Some("stop") => Command::RecordStop {
                 command_id: id("commandId")?,
+                recording_id: id("recordingId")?,
+            },
+            Some("resumeRecording") => Command::RecordResume {
                 recording_id: id("recordingId")?,
             },
             Some("chat") => Command::chat(value["text"].as_str().ok_or("missing text")?)?,

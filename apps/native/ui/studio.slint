@@ -465,6 +465,7 @@ export component StudioWindow inherits Window {
     private property <bool> room-edit-ios-input: root.ios-room-inputs-supported && !root.ios-input-changing && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
     private property <bool> room-edit-input: root.room-edit-devices || root.room-edit-ios-input;
     in property <bool> can-prepare;
+    in property <string> resume-recording-id;
     in property <bool> can-stop;
     in property <string> recording-status;
     in property <string> recording-id;
@@ -665,6 +666,7 @@ export component StudioWindow inherits Window {
     callback toggle-original-audio();
     callback toggle-original-video();
     callback prepare-recording();
+    callback resume-recording();
     callback stop-recording();
 
     // View state only; it never grants, opens or records a source.
@@ -1587,6 +1589,10 @@ export component StudioWindow inherits Window {
                                 Hint { text: root.clock-status; }
                                 if !root.archive-available: Hint { text: "Der Aufnahmeordner wird vor dem Beitreten gewählt. Zum Ändern den Raum verlassen."; color: Tone.warning; }
                             }
+                        }
+                        if root.resume-recording-id != "": HorizontalLayout {
+                            alignment: center;
+                            ActionButton { has-icon: false; text: "Aufnahme fortsetzen"; clicked => { root.resume-recording(); } }
                         }
                         // Control bar: one pattern, record left, leave right.
                         HorizontalLayout {

@@ -514,16 +514,8 @@ impl Archive {
     /// Append to exactly the expected unfinished capture. Publish the track's
     /// immutable headers before the manifest that makes it visible to readers.
     pub fn append_capture_track(&self, expected: &Recording, track: &Track) -> Result<Recording> {
-        expected.validate()?;
-        if !expected.track_windows.is_empty() || expected.track_ids.contains(&track.track_id) {
-            return Err(OriginalError::Conflict);
-        }
-        if expected.track_ids.len() >= MAX_RECORDING_TRACKS {
-            return Err(OriginalError::Limit);
-        }
-        let mut next = expected.clone();
-        next.track_ids.push(track.track_id);
-        track.validate(&next)?;
+        let tracks = std::slice::from_ref(track);
+        let next = Self::recording_with_tracks(expected, tracks)?;
         let _lease = self.recording_lease(expected.recording_id, expected.participant_id, false)?;
         let _layout = self.layout.lock().map_err(|_| OriginalError::Storage)?;
         let base = self.participant(expected.recording_id, expected.participant_id, false)?;
@@ -540,6 +532,64 @@ impl Archive {
         } else {
             // A retry can follow a replacement whose directory sync failed.
             sync_directory(&base)?;
+        }
+        Ok(next)
+    }
+
+    /// Register fresh tracks under the same authenticated take after all
+    /// predecessor capture owners have gone. Preserve every committed file
+    /// and publish the expanded manifest only after writing the new headers.
+    pub fn resume_capture(&self, request: &Recording, tracks: &[Track]) -> Result<Recording> {
+        request.validate()?;
+        if request.room_id.is_none_or(|id| id.is_nil())
+            || request.purpose.as_deref() != Some("recording")
+            || tracks
+                .iter()
+                .map(|t| t.track_id)
+                .ne(request.track_ids.iter().copied())
+        {
+            return Err(OriginalError::Invalid);
+        }
+        let (id, participant) = (request.recording_id, request.participant_id);
+        let base = self.participant(id, participant, false)?;
+        let _lease = self.recording_lease(id, participant, true)?;
+        let _layout = self.layout.lock().map_err(|_| OriginalError::Storage)?;
+        let previous: Recording = read_json(&base.join("recording.json"))?;
+        if previous.recording_id != id
+            || previous.participant_id != participant
+            || previous.room_id != request.room_id
+            || previous.created_at != request.created_at
+            || previous.purpose != request.purpose
+            || !matches!(
+                CompletionMetadata::read(&base, &previous),
+                CompletionMetadata::Missing
+            )
+        {
+            return Err(OriginalError::Conflict);
+        }
+        let next = Self::recording_with_tracks(&previous, tracks)?;
+        for track in tracks {
+            self.prepare_track_files(&next, track)?;
+        }
+        replace_recording(&base, &next)?;
+        Ok(next)
+    }
+
+    fn recording_with_tracks(expected: &Recording, tracks: &[Track]) -> Result<Recording> {
+        expected.validate()?;
+        if !expected.track_windows.is_empty() || tracks.is_empty() {
+            return Err(OriginalError::Conflict);
+        }
+        if expected.track_ids.len() + tracks.len() > MAX_RECORDING_TRACKS {
+            return Err(OriginalError::Limit);
+        }
+        let mut next = expected.clone();
+        for track in tracks {
+            if next.track_ids.contains(&track.track_id) {
+                return Err(OriginalError::Conflict);
+            }
+            next.track_ids.push(track.track_id);
+            track.validate(&next)?;
         }
         Ok(next)
     }

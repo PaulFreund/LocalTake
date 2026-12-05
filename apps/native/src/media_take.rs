@@ -15,8 +15,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{oneshot, watch};
+use uuid::Uuid;
 
 pub(crate) const MAX_TRACKS: usize = 8;
+const RESUMED_GAP: &str = "Die lokale Aufnahme wurde durch einen Programmneustart unterbrochen.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     Input,
@@ -263,12 +265,13 @@ struct Requests {
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     addition: Option<TrackAddition>,
     closing: bool,
+    resumed_started: bool,
 }
 enum Request {
     Clock(PreparedTake, MeasuredClock),
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     Add(TrackAddition),
-    End(End),
+    End(End, bool),
 }
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 struct TrackAddition {
@@ -310,6 +313,7 @@ pub(crate) enum FinalizerStage {
     BeforeReturn,
 }
 impl Finalizer {
+    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn spawn(
         archive: Arc<Archive>,
         recording: Recording,
@@ -319,6 +323,24 @@ impl Finalizer {
             archive,
             recording,
             tracks,
+            false,
+            |_| (),
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+    fn spawn_capture(
+        archive: Arc<Archive>,
+        recording: Recording,
+        tracks: Vec<Track>,
+        resumed: bool,
+    ) -> Result<(Self, oneshot::Receiver<Result<Recording>>)> {
+        Self::spawn_inner(
+            archive,
+            recording,
+            tracks,
+            resumed,
+            Recording::clone,
             #[cfg(test)]
             |_| {},
         )
@@ -330,23 +352,33 @@ impl Finalizer {
         tracks: Vec<Track>,
         progress: impl FnMut(FinalizerStage) + Send + 'static,
     ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
-        Self::spawn_inner(archive, recording, tracks, progress)
+        Self::spawn_inner(archive, recording, tracks, false, |_| (), progress)
     }
-    fn spawn_inner(
+    fn spawn_inner<T: Send + 'static>(
         archive: Arc<Archive>,
         recording: Recording,
         tracks: Vec<Track>,
+        resumed: bool,
+        prepared_value: impl FnOnce(&Recording) -> T + Send + 'static,
         #[cfg(test)] mut progress: impl FnMut(FinalizerStage) + Send + 'static,
-    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+    ) -> Result<(Self, oneshot::Receiver<Result<T>>)> {
         let (ready, prepared) = oneshot::channel();
         let request = Arc::new((Mutex::new(Requests::default()), Condvar::new()));
         let mailbox = request.clone();
         let thread = std::thread::Builder::new()
             .name("localtake-take-owner".into())
             .spawn(move || {
+                let mut recording = recording;
                 #[cfg_attr(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")), allow(unused_mut))]
-                let (mut recording, mut tracks) = (recording, tracks);
+                let mut tracks = tracks;
+                let mut predecessor_count = 0;
                 let prepare = (|| -> Result<_> {
+                    if resumed {
+                        archive.check_writable()?;
+                        recording = archive.resume_capture(&recording, &tracks)?;
+                        predecessor_count = recording.track_ids.len() - tracks.len();
+                        return Ok(archive.capture_lease(&recording)?);
+                    }
                     let lease = archive.capture_lease(&recording)?;
                     archive.check_writable()?;
                     for track in &tracks {
@@ -356,7 +388,7 @@ impl Finalizer {
                 })();
                 let lease = match prepare {
                     Ok(lease) => {
-                        let _ = ready.send(Ok(()));
+                        let _ = ready.send(Ok(prepared_value(&recording)));
                         lease
                     }
                     Err(e) => {
@@ -365,7 +397,7 @@ impl Finalizer {
                     }
                 };
                 let mut clock_issue = None;
-                let mut end =
+                let (mut end, resumed_started) =
                     loop {
                         let request = {
                             let mut slot = mailbox.0.lock().unwrap();
@@ -379,13 +411,13 @@ impl Finalizer {
                                     break Request::Clock(plan, sample);
                                 }
                                 if let Some(end) = slot.end.take() {
-                                    break Request::End(end);
+                                    break Request::End(end, slot.resumed_started);
                                 }
                                 slot = mailbox.1.wait(slot).unwrap();
                             }
                         };
                         match request {
-                            Request::End(end) => break end,
+                            Request::End(end, resumed_started) => break (end, resumed_started),
                             #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
                             Request::Add(TrackAddition { track, cancelled, reply }) => {
                                 if *cancelled.borrow() {
@@ -435,6 +467,24 @@ impl Finalizer {
                     };
                 if let Some(issue) = clock_issue {
                     end.issues.push(issue);
+                }
+                if resumed {
+                    let previous =
+                        archive.scan(recording.recording_id, recording.participant_id)?;
+                    // Closing a cancelled preparation preserves the open
+                    // archive so a fresh room authorization can try again.
+                    if !resumed_started {
+                        return Ok(previous);
+                    }
+                    end.sources.extend(interrupted_sources(
+                        &previous,
+                        &recording.track_ids[..predecessor_count],
+                    ));
+                    end.issues.push(RESUMED_GAP.into());
+                    // Track clocks belong to different process origins. Keep
+                    // all media metadata without claiming a common local window.
+                    end.timing = None;
+                    end.track_windows.clear();
                 }
                 // Child writers have joined. Until this point even the idle gaps
                 // between segments remain protected against external completion.
@@ -487,6 +537,9 @@ impl Finalizer {
             slot.end = Some(end);
             self.request.1.notify_one();
         }
+    }
+    fn mark_resumed_started(&self) {
+        self.request.0.lock().unwrap().resumed_started = true;
     }
     fn observe_clock(&self, plan: &PreparedTake, sample: MeasuredClock) -> bool {
         if !sample.matches_plan(plan) {
@@ -558,6 +611,7 @@ pub(crate) struct Take {
     issues: Vec<String>,
     failures: Vec<Option<String>>,
     final_sources: Option<Vec<SourceStatus>>,
+    predecessor_count: usize,
 }
 #[derive(Clone, Default)]
 struct SourceTiming {
@@ -822,8 +876,12 @@ impl Take {
             session_started_at: None,
             purpose: Some("recording".into()),
         };
-        let (finalizer, prepared) =
-            Finalizer::spawn(archive.clone(), recording.clone(), tracks.clone())?;
+        let (finalizer, prepared) = Finalizer::spawn_capture(
+            archive.clone(),
+            recording.clone(),
+            tracks.clone(),
+            plan.resumed(),
+        )?;
         // Construct before awaiting: cancelling preparation still closes/joins
         // every actual owner instead of dropping a bare thread handle.
         let mut take = Self {
@@ -840,8 +898,10 @@ impl Take {
             issues: Vec::new(),
             failures: vec![None; specs.len()],
             final_sources: None,
+            predecessor_count: 0,
         };
-        prepared.await.map_err(|_| Error::Thread)??;
+        take.recording = prepared.await.map_err(|_| Error::Thread)??;
+        take.predecessor_count = take.recording.track_ids.len() - take.tracks.len();
         for (spec, track) in specs.into_iter().zip(take.tracks.iter().cloned()) {
             let binding = video::Binding {
                 recording: take.recording.clone(),
@@ -1180,6 +1240,9 @@ impl Take {
         if self.closing || self.started.is_some() || start.prepared().token() != self.plan.token() {
             return Err(Error::State);
         }
+        if self.plan.resumed() {
+            self.finalizer.mark_resumed_started();
+        }
         self.started = Some(start.clone());
         for input in &self.inputs {
             input.start(start.clone())?;
@@ -1202,7 +1265,8 @@ impl Take {
         if self.closing || self.started.is_none() {
             return Err(Error::State);
         }
-        if self.tracks.len() >= localtake_native_core::originals::MAX_RECORDING_TRACKS {
+        if self.recording.track_ids.len() >= localtake_native_core::originals::MAX_RECORDING_TRACKS
+        {
             return Err(Error::Archive(OriginalError::Limit));
         }
         Ok(TrackPreparation {
@@ -1371,19 +1435,14 @@ impl Take {
         // checks actual media coverage; never call a late/short track complete
         // in the UI just because its writer accepted a valid shared Stop.
         if let Some(window) = self.timing {
-            for source in self.final_sources.as_mut().unwrap() {
+            let windows = (0..self.tracks.len())
+                .map(|index| self.window_for(index, window))
+                .collect::<Vec<_>>();
+            for (source, window) in self.final_sources.as_mut().unwrap().iter_mut().zip(windows)
+            {
                 if source.state != SourceState::Saved {
                     continue;
                 }
-                let window = report
-                    .recording
-                    .track_windows
-                    .iter()
-                    .find(|t| t.track_id == source.track_id)
-                    .map_or(window, |t| CaptureWindow {
-                        start_ms: t.start_ms,
-                        stop_ms: t.stop_ms,
-                    });
                 let tracks = report
                     .tracks
                     .iter()
@@ -1437,8 +1496,46 @@ impl Take {
                 }
             }
         }
+        if self.predecessor_count > 0 {
+            self.final_sources
+                .as_mut()
+                .unwrap()
+                .extend(interrupted_sources(
+                    &report,
+                    &self.recording.track_ids[..self.predecessor_count],
+                ));
+        }
         Ok(report)
     }
+}
+
+fn interrupted_sources(report: &Report, track_ids: &[Uuid]) -> Vec<SourceStatus> {
+    track_ids
+        .iter()
+        .filter_map(|id| {
+            let track = report.tracks.iter().find(|t| t.track_id == *id)?;
+            let (segments, bytes, duration) = report
+                .segments
+                .iter()
+                .filter(|s| s.track_id == *id)
+                .fold((0, 0, 0), |(n, bytes, us), s| {
+                    (n + 1, bytes + s.byte_length, us + s.media_duration_us)
+                });
+            let saved_seconds = duration as f64 / 1e6;
+            Some(SourceStatus {
+                track_id: *id,
+                kind: track.kind,
+                label: track.label.clone(),
+                state: SourceState::Partial,
+                bytes,
+                segments,
+                saved_seconds,
+                captured_seconds: saved_seconds,
+                error: Some(RESUMED_GAP.into()),
+                warning: None,
+            })
+        })
+        .collect()
 }
 impl Drop for Take {
     fn drop(&mut self) {

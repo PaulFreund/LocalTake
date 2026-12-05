@@ -981,6 +981,19 @@ pub(crate) fn bind(
             );
         }
     });
+    let (weak_resume, tx) = (app.as_weak(), sender.clone());
+    app.on_resume_recording(move || {
+        if let Some(app) = weak_resume.upgrade()
+            && let Ok(recording_id) = uuid::Uuid::parse_str(app.get_resume_recording_id().as_str())
+        {
+            submit(
+                &weak_resume,
+                &tx,
+                Command::RecordResume { recording_id },
+                false,
+            );
+        }
+    });
     let (weak_stop, tx) = (app.as_weak(), sender.clone());
     app.on_stop_recording(move || {
         let Some(app) = weak_stop.upgrade() else {
@@ -1060,6 +1073,13 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         .iter()
         .any(|p| Some(p.id) == state.participant_id && p.role == "host");
     let stop_recording_id = state.stop_recording_id();
+    let resume_recording_id = state.resume_recording_id();
+    app.set_resume_recording_id(
+        resume_recording_id
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+            .into(),
+    );
     #[cfg(target_os = "macos")]
     app.set_macos_screen_take_active(matches!(
         state.recorder.phase,
@@ -1198,7 +1218,9 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         .find(|p| p.connected && !p.ready && Some(p.id) != state.participant_id);
     let (short, tone) = if let Some(source) = failed {
         (format!("Spur ausgefallen: {}", source.label), 3)
-    } else if phase == 1 {
+    } else if resume_recording_id.is_some() {
+        ("Lokale Aufnahme unterbrochen".into(), 2)
+    } else if phase == 1 || matches!(state.recorder.phase, Phase::Preparing | Phase::Prepared) {
         ("Aufnahme wird vorbereitet …".into(), 0)
     } else if phase == 2 {
         ("Aufnahme läuft".into(), 0)

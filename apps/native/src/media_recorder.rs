@@ -442,10 +442,16 @@ impl Spec {
 pub(crate) fn factory(selection: Selection, preview: Option<preview::Hub>) -> recording::Factory {
     Arc::new(move |scope| {
         let preview = preview.clone();
+        let resumable = scope.archive.is_some();
         let selected = selected(&scope, selection.clone());
-        Recorder::spawn(scope, move |scope, io| async move {
+        let recorder = Recorder::spawn(scope, move |scope, io| async move {
             run_selected(scope, io, selected, preview).await;
-        })
+        });
+        if resumable {
+            recorder.with_take_resume()
+        } else {
+            recorder
+        }
     })
 }
 pub(crate) fn selected(

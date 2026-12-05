@@ -15,6 +15,7 @@ import { syntheticReplacementDevices } from "./source-lifecycle-cases.mjs";
 assert.equal(process.platform, "win32");
 const changeSources = process.argv[2] === "source-changes";
 const restartWeb = process.argv[2] === "web-restart";
+const restartNative = process.argv[2] === "native-restart";
 const addNativeSources = process.argv[2] === "native-additions";
 const switchNativeSources = process.argv[2] === "native-switch";
 const removeAllNativeSources = process.argv[2] === "native-remove-all";
@@ -75,7 +76,10 @@ class Native {
     this.child = launch(
       resolve("target/debug/examples/recording_room_probe.exe"),
       [directory, origin, layout, startup],
-      process.env,
+      {
+        ...process.env,
+        LOCALTAKE_PROBE_RESUME_ACTIVE: restartNative ? "1" : "0",
+      },
       true,
     );
     this.serial = 0;
@@ -601,6 +605,63 @@ function verifyResumedOriginals(expected, actual) {
   assert.equal(actual.complete, false);
   verifyResumedSegments(expected, actual);
 }
+async function restartNativeCapture(id, key) {
+  const durable = (s) =>
+    s.recorder.phase === "recording" &&
+    s.recorder.recordingId === id &&
+    s.recorder.status?.sources.length === 3 &&
+    s.recorder.status.sources.every((source) => source.segments > 0);
+  const started = await native.wait(
+    durable,
+    "Native original sources committed before restart",
+  );
+  const identity = started.participantId;
+  await stop(native.child);
+  const before = await report(native, id, identity);
+  assert.equal(before.tracks.length, 3);
+  assert.equal(before.complete, false);
+
+  native = new Native(native.directory, "reopen");
+  await native.wait(
+    (s) => s.archive.available && !s.busy,
+    "Native archive reopened",
+  );
+  native.send({ type: "resume", key });
+  await native.wait(
+    (s) =>
+      s.connected &&
+      s.clock.synchronized &&
+      s.participantId === identity &&
+      s.resumableTake === id &&
+      s.recorder.phase === "idle",
+    "Native process rejoined with the old take but no recorder",
+  );
+  await browser.wait(
+    `s.recording?.meta.recordingId===${JSON.stringify(id)} && s.recording.sourcesEditable`,
+    "Web recorder continues on the same take",
+  );
+  const serial = native.send({ type: "resumeRecording", recordingId: id });
+  const continued = await native.wait(
+    durable,
+    "Native process commits fresh tracks",
+    serial,
+  );
+  const fresh = continued.recorder.status.sources.map((t) => t.trackId);
+  assert(fresh.every((id) => !before.recording.trackIds.includes(id)));
+  return { before, fresh };
+}
+function verifyResumedNative({ before, fresh }, actual) {
+  assert.equal(actual.recording.recordingId, before.recording.recordingId);
+  assert.equal(actual.recording.participantId, before.recording.participantId);
+  assert.deepEqual(actual.recording.trackIds, [
+    ...before.recording.trackIds,
+    ...fresh,
+  ]);
+  assert.equal(actual.complete, false);
+  verifyResumedSegments(before, actual);
+  for (const track of fresh)
+    assert(actual.segments.some((segment) => segment.trackId === track));
+}
 async function nativeToWeb() {
   await browser.open(origin);
   await webSources();
@@ -630,6 +691,32 @@ async function nativeToWeb() {
     `s.recording?.meta.recordingId===${JSON.stringify(id)}`,
     "Web host captures the same take",
   );
+  if (restartNative) {
+    const expected = await restartNativeCapture(id, key);
+    await browser.act("wire.pause=false; await s.record();");
+    await native.wait(
+      (s) => s.recorder.status?.state === "partial",
+      "Resumed native guest joins the shared stop",
+    );
+    await native.wait(
+      (s) => s.links.some((link) => link.archiveDone),
+      "Web host acknowledged the expanded archive",
+    );
+    await browser.wait(
+      `!s.recording && s.library.some(item=>item.recording.recordingId===${JSON.stringify(id)} && item.recording.participantId===${JSON.stringify(sourceId)})`,
+      "Web host receives both native capture intervals",
+    );
+    verifyResumedNative(
+      expected,
+      await browser.read(
+        `await s.store.scan(${JSON.stringify(id)},${JSON.stringify(sourceId)})`,
+      ),
+    );
+    cases.push({ nativeRole: "guest", take: id, earlierAndNewOriginals: true });
+    await native.close();
+    await browser.act("await s.leave(true);");
+    return;
+  }
   if (restartWeb) {
     const expected = await restartWebCapture(id, webHost);
     await browser.act("await s.record();");
@@ -864,6 +951,32 @@ async function webToNative() {
     `s.recording?.meta.recordingId===${JSON.stringify(secondId)}&&s.recording.sourcesEditable`,
     "actual Web guest capture",
   );
+  if (restartNative) {
+    const expected = await restartNativeCapture(secondId, targetKey);
+    await browser.act("wire.pause=false;");
+    native.send({
+      type: "stop",
+      commandId: randomUUID(),
+      recordingId: secondId,
+    });
+    await native.wait(
+      (s) => s.recorder.status?.state === "partial",
+      "Resumed native host joins the shared stop",
+    );
+    await browser.wait(
+      `s.sync.items.some(item=>item.state==='done' && item.inventory.recording.recordingId===${JSON.stringify(secondId)} && item.inventory.complete)`,
+      "Resumed native host acknowledges the uninterrupted Web originals",
+    );
+    await native.close();
+    verifyResumedNative(expected, await report(native, secondId, targetId));
+    assert.equal((await report(native, secondId, webId)).complete, true);
+    cases.push({
+      nativeRole: "host",
+      take: secondId,
+      earlierAndNewOriginals: true,
+    });
+    return;
+  }
   if (restartWeb) {
     const expected = await restartWebCapture(secondId, webId);
     native.send({
@@ -1100,17 +1213,19 @@ const result = {
   unhandledOrCsp: browser.failures.length,
   remainingOwnedChildren: children.size,
   devicesOpened: false,
-  scope: restartWeb
-    ? "Loopback Windows/Web rooms in both host roles. Browser process restart, continuation and transfer of originals from both processes. Synthetic media only."
-    : switchNativeSources
-      ? "Loopback Windows/Web rooms in both host roles. In-take native camera/microphone switches, failed and cancelled replacements, covered track windows, independent decode and resumable transfer. Synthetic media only."
-      : addNativeSources
-        ? "Loopback Windows/Web rooms in both host roles with synthetic in-take native camera and microphone additions and unsuccessful/cancelled preparation. Original transfer resumes after native process restart."
-        : removeNativeSources
-          ? "Loopback rooms with synthetic native and Web recorders in both host roles. Native camera and microphone retire during capture. Original transfers resume after the native process restarts. Synthetic devices only."
-          : changeSources
-            ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
-            : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
+  scope: restartNative
+    ? "Loopback Windows/Web rooms in both host roles. Native process restart, continuation and transfer of originals from both processes. Synthetic media only."
+    : restartWeb
+      ? "Loopback Windows/Web rooms in both host roles. Browser process restart, continuation and transfer of originals from both processes. Synthetic media only."
+      : switchNativeSources
+        ? "Loopback Windows/Web rooms in both host roles. In-take native camera/microphone switches, failed and cancelled replacements, covered track windows, independent decode and resumable transfer. Synthetic media only."
+        : addNativeSources
+          ? "Loopback Windows/Web rooms in both host roles with synthetic in-take native camera and microphone additions and unsuccessful/cancelled preparation. Original transfer resumes after native process restart."
+          : removeNativeSources
+            ? "Loopback rooms with synthetic native and Web recorders in both host roles. Native camera and microphone retire during capture. Original transfers resume after the native process restarts. Synthetic devices only."
+            : changeSources
+              ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
+              : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
 };
 await writeFile(
   join(root, "result.json"),
