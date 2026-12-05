@@ -266,12 +266,12 @@ describe("coordinator over real WebSockets", () => {
             startAt: started.take.startAt,
             participants: [guestCredentials.participantId],
             excluded: { [first.host.participantId]: "Nur Archiv" },
-            markers: [],
           },
         },
       });
       if (continued.welcome.type !== "welcome")
         throw new Error("Missing welcome");
+      expect(continued.welcome.state.take?.markers ?? []).toEqual([]);
       expect(continued.welcome.state.peers).toEqual(
         expect.arrayContaining([
           expect.objectContaining({

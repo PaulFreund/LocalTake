@@ -36,6 +36,7 @@ type Runner = {
   stop: (reason?: string) => void;
   finished: Promise<SourceStatus>;
   ready: Promise<void>;
+  firstMedia: Promise<number | undefined>;
   enroll: () => void;
   activate: () => void;
   cleanup: () => void;
@@ -198,20 +199,37 @@ export class RecordingSession extends EventTarget {
       this.checkOpen();
       this.capture.updateTrackMute(source);
       runner.activate();
-      if (previousId) this.removeSource(previousId, startMs);
+      if (previousId) {
+        const firstMedia = await runner.firstMedia;
+        this.checkOpen();
+        if (firstMedia === undefined || source.track.readyState !== "live")
+          throw new Error(
+            `${source.label}: Keine Aufnahmedaten vom Ersatzgerät.`,
+          );
+        this.sourceTimes.set(source.id, {
+          startMs: Math.max(startMs, firstMedia),
+        });
+        this.removeSource(previousId);
+      }
     } catch (error) {
-      if (committed)
-        runner.stop(error instanceof Error ? error.message : String(error));
-      else runner.cleanup();
+      if (committed) {
+        this.removeSource(
+          source.id,
+          performance.now(),
+          error instanceof Error ? error.message : String(error),
+        );
+      } else {
+        runner.cleanup();
+      }
       throw error;
     } finally {
       this.candidate = null;
     }
   }
-  removeSource(id: string, at = performance.now()) {
+  removeSource(id: string, at = performance.now(), reason?: string) {
     if (this.stopRequested || !this.hasSource(id)) return;
     this.sourceTimes.set(id, { ...this.sourceTimes.get(id), stopMs: at });
-    this.runners.find((runner) => runner.sourceId === id)?.stop();
+    this.runners.find((runner) => runner.sourceId === id)?.stop(reason);
   }
   private async initialize() {
     if (!this.sources.length)
@@ -293,11 +311,18 @@ export class RecordingSession extends EventTarget {
           performance.now() - expectedStartMs > GROUP_START_MAX_LATENESS_MS)
       )
         throw new Error("Gemeinsamer Aufnahmestart verpasst.");
-      for (const source of this.sources)
-        if (source.track.readyState !== "live")
-          throw new Error(`${source.label}: Gerät nicht verfügbar.`);
-      const failed = this.status.sources.find((s) => s.error);
-      if (failed) throw new Error(`${failed.label}: ${failed.error}`);
+      const failures = new Map<string, string>();
+      for (const source of this.sources) {
+        const status = this.status.sources.find((s) => s.trackId === source.id);
+        const error =
+          status?.error ??
+          (source.track.readyState === "live"
+            ? undefined
+            : "Gerät nicht verfügbar.");
+        if (error) failures.set(source.id, error);
+      }
+      if (this.runners.every((runner) => failures.has(runner.sourceId)))
+        throw new Error("Keine vorbereitete Aufnahmequelle ist verfügbar.");
       if (this.resumeAt && this.predecessor) {
         this.resumeAt();
         this.meta = await this.store.reviseRecording(this.predecessor, {
@@ -312,9 +337,28 @@ export class RecordingSession extends EventTarget {
         this.startedAtMs = expectedStartMs ?? performance.now();
         this.timelineStartMs = this.startedAtMs;
       }
-      this.active = true;
       this.timing = { startMs: this.startedAtMs, stopMs: this.startedAtMs };
-      this.runners.forEach((r) => r.activate());
+      let activated = false;
+      for (const runner of this.runners) {
+        const failure = failures.get(runner.sourceId);
+        if (failure) {
+          this.removeSource(runner.sourceId, this.startedAtMs, failure);
+          continue;
+        }
+        try {
+          runner.activate();
+          activated = true;
+        } catch (error) {
+          this.removeSource(
+            runner.sourceId,
+            this.startedAtMs,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+      if (!activated)
+        throw new Error("Keine vorbereitete Aufnahmequelle konnte starten.");
+      this.active = true;
       this.statusTimer = setInterval(() => {
         this.publish();
         if (
@@ -402,12 +446,16 @@ export class RecordingSession extends EventTarget {
     let readyTimeout: ReturnType<typeof setTimeout> | undefined;
     let resolveReady: () => void;
     let rejectReady: (error: Error) => void;
+    let resolveFirstMedia: (at: number | undefined) => void;
     let ready = false;
     const prepared = new Promise<void>((resolve, reject) => {
       resolveReady = resolve;
       rejectReady = reject;
     });
     void prepared.catch(() => undefined);
+    const firstMedia = new Promise<number | undefined>((resolve) => {
+      resolveFirstMedia = resolve;
+    });
     readyTimeout = setTimeout(
       () =>
         rejectReady(
@@ -437,6 +485,7 @@ export class RecordingSession extends EventTarget {
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      resolveFirstMedia(undefined);
       clearDeadline();
       clearTimeout(captureTimeout);
       clearTimeout(readyTimeout);
@@ -525,6 +574,7 @@ export class RecordingSession extends EventTarget {
     const stop = (reason?: string) => {
       if (done || stopRequested) return;
       stopRequested = true;
+      resolveFirstMedia(undefined);
       clearTimeout(captureTimeout);
       awaitingHealth = undefined;
       forcedError = reason;
@@ -599,8 +649,9 @@ export class RecordingSession extends EventTarget {
           Number.isFinite(data.localStartMs)
         ) {
           this.mediaStarts.set(source.id, data.localStartMs);
-          if (!mediaStarted) {
+          if (!mediaStarted && activated && !stopRequested) {
             mediaStarted = true;
+            resolveFirstMedia(data.localStartMs);
             mediaProgress();
           }
         }
@@ -738,6 +789,7 @@ export class RecordingSession extends EventTarget {
       sourceId: source.id,
       finished,
       ready: prepared,
+      firstMedia,
       enroll: () => {
         enrolled = true;
         if (buffered) update(buffered);

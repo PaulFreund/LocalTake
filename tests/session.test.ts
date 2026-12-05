@@ -224,7 +224,11 @@ it("waits for pending session metadata before writing the completion used by aut
   expect(store.event).toHaveBeenCalledOnce();
 });
 
-async function finalizationFixture(activate = true, sourceCount = 1) {
+async function finalizationFixture(
+  activate = true,
+  sourceCount = 1,
+  holdReplacement = false,
+) {
   vi.useFakeTimers();
   const workers: FakeWorker[] = [];
   class FakeWorker {
@@ -239,7 +243,10 @@ async function finalizationFixture(activate = true, sourceCount = 1) {
       this.messages.push(message.type);
       if (message.type === "init")
         queueMicrotask(() => this.emit({ type: "ready" }));
-      if (message.type === "capture")
+      if (
+        message.type === "capture" &&
+        (!holdReplacement || workers.indexOf(this) < sourceCount)
+      )
         this.emit({ type: "media-start", localStartMs: performance.now() });
     }
     emit(data: unknown) {
@@ -268,6 +275,7 @@ async function finalizationFixture(activate = true, sourceCount = 1) {
   } as unknown as LocalStore;
   const capture = Object.assign(new EventTarget(), {
     audioContext: async () => ({ audioWorklet: { addModule: async () => {} } }),
+    updateTrackMute: vi.fn(),
   }) as unknown as CaptureManager;
   const source = {
     id: crypto.randomUUID(),
@@ -281,7 +289,12 @@ async function finalizationFixture(activate = true, sourceCount = 1) {
   } as unknown as CaptureSource;
   const sources = Array.from({ length: sourceCount }, (_, index) =>
     index
-      ? { ...source, id: crypto.randomUUID(), label: `Camera ${index + 1}` }
+      ? {
+          ...source,
+          id: crypto.randomUUID(),
+          label: `Camera ${index + 1}`,
+          track: { ...source.track },
+        }
       : source,
   );
   const session = new RecordingSession(
@@ -308,6 +321,87 @@ async function finalizationFixture(activate = true, sourceCount = 1) {
   });
   return { worker: workers[0], workers, store, session, source, status };
 }
+
+it("starts the healthy prepared source when another track ends before group Start", async () => {
+  const f = await finalizationFixture(false, 2);
+  Object.assign(f.source.track, { readyState: "ended" });
+  try {
+    await f.session.start(performance.now());
+    expect(f.workers[0].messages).toContain("stop");
+    expect(f.workers[0].messages).not.toContain("capture");
+    expect(f.workers[1].messages).toContain("capture");
+    expect(f.workers[1].messages).not.toContain("stop");
+    expect(f.session.status.state).toBe("recording");
+  } finally {
+    const stopped = f.session.stop();
+    for (const [index, worker] of f.workers.entries())
+      worker.emit({ type: "finished", status: f.status(0, "failed", index) });
+    await stopped;
+  }
+  expect(f.session.status.sources[0].error).toContain("Gerät nicht verfügbar");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["ready", "failed", "group stop"] as const)(
+  "holds the old original until the replacement confirms first media (%s)",
+  async (outcome) => {
+    const f = await finalizationFixture(true, 1, true);
+    const replacement: CaptureSource = {
+      ...f.source,
+      id: crypto.randomUUID(),
+      label: "Replacement",
+    };
+    f.store.reviseRecording = vi.fn<typeof f.store.reviseRecording>(
+      async (meta, change) =>
+        "add" in change
+          ? { ...meta, trackIds: [...meta.trackIds, replacement.id] }
+          : { ...meta, trackWindows: change.trackWindows },
+    );
+    const change = f.session.addSource(replacement, f.source.id);
+    const result = change.catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const candidate = f.workers[1];
+      expect(candidate.messages).toContain("capture");
+      expect(f.worker.messages).not.toContain("stop");
+      expect(f.session.hasSource(f.source.id)).toBe(true);
+
+      if (outcome === "failed") {
+        candidate.onerror?.({ message: "Synthetic camera failure" });
+        expect(await result).toBeInstanceOf(Error);
+        candidate.emit({
+          type: "media-start",
+          localStartMs: performance.now(),
+        });
+        expect(f.worker.messages).not.toContain("stop");
+        expect(f.session.hasSource(replacement.id)).toBe(false);
+      } else if (outcome === "group stop") {
+        void f.session.stop();
+        expect(await result).toMatchObject({ name: "AbortError" });
+        expect(candidate.messages).toContain("stop");
+      } else {
+        candidate.emit({
+          type: "media-start",
+          localStartMs: performance.now(),
+        });
+        await change;
+        expect(f.worker.messages).toContain("stop");
+        expect(f.session.hasSource(f.source.id)).toBe(false);
+        expect(candidate.messages).not.toContain("stop");
+      }
+    } finally {
+      const stopped = f.session.stop();
+      for (const [index, worker] of f.workers.entries())
+        if (!worker.terminated)
+          worker.emit({
+            type: "finished",
+            status: f.status(0, "failed", index),
+          });
+      await stopped;
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it.each(["finished", "error"])(
   "releases a %s source without stopping the remaining recorder or live capture",

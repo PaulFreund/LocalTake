@@ -155,8 +155,41 @@ export async function sourceChanges({
   const added = await guest.read(
     "s.capture.sources.find(t=>t.settings.deviceId==='extra-audio').id",
   );
+  await guest.act(`
+    globalThis.replacementHeld=false;
+    const Processor=globalThis.MediaStreamTrackProcessor;
+    const firstFrame=new Promise(resolve=>{globalThis.releaseReplacement=resolve;});
+    globalThis.MediaStreamTrackProcessor=class {
+      constructor(options) {
+        const {readable}=new Processor(options);
+        this.readable=options.track.getSettings().deviceId==='switched-video'
+          ? readable.pipeThrough(new TransformStream({async transform(frame,controller){
+              globalThis.replacementHeld=true;
+              await firstFrame;
+              controller.enqueue(frame);
+            }}))
+          : readable;
+      }
+    };
+    globalThis.sourceSwitch=s.switchSource(${JSON.stringify(original)},'switched-video')
+      .finally(()=>{globalThis.MediaStreamTrackProcessor=Processor;});
+    void globalThis.sourceSwitch.catch(()=>{});
+  `);
+  await guest.wait(
+    "globalThis.replacementHeld",
+    "Replacement first frame held",
+  );
+  const savedBeforeRelease = await guest.read(
+    `s.recording.status.sources.find(x=>x.trackId===${JSON.stringify(original)}).capturedSeconds`,
+  );
+  await guest.wait(
+    `s.recording===activeRecorder && s.capture.sources.some(x=>x.id===${JSON.stringify(original)}&&x.track.readyState==='live') &&
+     s.recording.status.sources.some(x=>x.trackId===${JSON.stringify(original)}&&x.state==='recording'&&x.capturedSeconds>${savedBeforeRelease})`,
+    "Original camera keeps recording while the replacement has no first frame",
+    5000,
+  );
   await guest.act(
-    `await s.switchSource(${JSON.stringify(original)},'switched-video');`,
+    "globalThis.releaseReplacement(); await globalThis.sourceSwitch;",
   );
   await guest.wait(
     "s.recording.status.sources.some(x=>x.trackId===s.capture.sources.find(t=>t.settings.deviceId==='switched-video')?.id&&x.segments>0)",
@@ -200,7 +233,7 @@ export async function sourceChanges({
   );
   assert(stored.trackWindows.every((x) => x.stopMs > x.startMs));
   const result =
-    "Guest adds and removes a microphone and screen, swaps a camera, then delivers five verified tracks in the original take";
+    "Guest adds and removes a microphone and screen, keeps the old camera recording until the replacement's first frame, then delivers five verified tracks in the original take";
   summary.push(result);
   console.log(result);
 }

@@ -116,10 +116,12 @@ function enqueue(bytes: number, fn: () => Promise<void>) {
 function ensureInitialized(localStartMs: number) {
   if (!initialized) {
     init.track.localStartMs = localStartMs;
-    host.postMessage({ type: "media-start", localStartMs });
     initialized = trackPrepared
       .then(() => store.startTrack(init.recording, init.track))
-      .then(() => diagnostic("track-initialized"));
+      .then(() => {
+        host.postMessage({ type: "media-start", localStartMs });
+        diagnostic("track-initialized");
+      });
   }
   return initialized;
 }
