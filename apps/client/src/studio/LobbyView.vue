@@ -64,7 +64,6 @@ const testSpeaker = async () => {
     testing.value = false;
   }
 };
-const invited = () => !!studio.value.invite;
 const camera = computed(() =>
   studio.value.capture.sources.find(
     (s) => s.id === studio.value.capture.selectedCamera,
@@ -80,7 +79,7 @@ const qualityText = (quality: Quality) =>
 const missing = () => {
   const s = studio.value;
   if (!s.name.trim()) return "Name fehlt.";
-  if (!invited() && !s.roomName.trim()) return "Raumname fehlt.";
+  if (!s.hasRoomLink && !s.roomName.trim()) return "Raumname fehlt.";
   return "";
 };
 const notes = () => {
@@ -95,7 +94,7 @@ const enter = () =>
   act(async () => {
     joining.value = true;
     try {
-      if (invited()) await studio.value.joinRoom();
+      if (studio.value.hasRoomLink) await studio.value.joinRoom();
       else await studio.value.createRoom();
     } finally {
       joining.value = false;
@@ -154,7 +153,7 @@ const enter = () =>
       <form class="flex flex-col gap-4" @submit.prevent="enter">
         <div>
           <h1 class="text-xl font-semibold">Geräte prüfen</h1>
-          <p v-if="invited()" class="text-sm text-muted-foreground">
+          <p v-if="studio.invite" class="text-sm text-muted-foreground">
             Du wurdest in einen Raum eingeladen.
           </p>
         </div>
@@ -170,7 +169,7 @@ const enter = () =>
             @update:model-value="studio.setName(String($event))"
           />
         </div>
-        <div v-if="!invited()" class="flex flex-col gap-1.5">
+        <div v-if="!studio.hasRoomLink" class="flex flex-col gap-1.5">
           <Label for="lobby-room">Raumname</Label>
           <Input
             id="lobby-room"
@@ -283,7 +282,7 @@ const enter = () =>
             />
           </template>
           <OptionSelect
-            v-if="!invited()"
+            v-if="!studio.hasRoomLink"
             aria-label="Aufnahmequalität"
             class="w-full"
             :model-value="studio.quality"
@@ -340,7 +339,7 @@ const enter = () =>
           <LogIn aria-hidden="true" />{{
             joining
               ? "Beitritt läuft …"
-              : invited()
+              : studio.hasRoomLink
                 ? "Studio betreten"
                 : "Raum erstellen"
           }}

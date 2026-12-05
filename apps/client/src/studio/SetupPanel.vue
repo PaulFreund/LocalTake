@@ -123,7 +123,7 @@ const addSynthetic = () =>
           @update:model-value="studio.setName(String($event))"
         />
         <Input
-          v-if="!studio.invite && !studio.room.connected"
+          v-if="!studio.hasRoomLink && !studio.room.connected"
           aria-label="Raumname"
           placeholder="Raumname"
           :model-value="studio.roomName"
@@ -138,7 +138,7 @@ const addSynthetic = () =>
         </p>
         <template v-if="!studio.room.connected">
           <Button
-            v-if="studio.invite"
+            v-if="studio.hasRoomLink"
             class="w-full"
             @click="act(() => studio.joinRoom())"
             ><Users aria-hidden="true" />Studio betreten</Button

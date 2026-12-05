@@ -72,6 +72,8 @@ import {
 // re-verified rarely, because each check records a few seconds to disk.
 const RECHECK_MS = 5 * 60_000;
 const GROUP_START_MAX_DELAY_MS = 5000;
+const MISSING_ROOM_ACCESS =
+  "Für diesen Raum ist kein Zugang gespeichert. Bitte den vollständigen Einladungslink öffnen.";
 type RecoveryTake = {
   roomId: string;
   participantId: string;
@@ -1793,6 +1795,10 @@ export class StudioRuntime extends EventTarget {
     await this.room.create(this.name.trim(), this.roomName.trim());
     this.updateRoomLink();
   }
+  get hasRoomLink() {
+    const { roomId, invite } = this.selectedRoomLink();
+    return Boolean(roomId || invite);
+  }
   async joinRoom() {
     if (!this.name.trim()) throw new Error("Bitte einen Namen eingeben.");
     const hash = location.hash,
@@ -1811,6 +1817,7 @@ export class StudioRuntime extends EventTarget {
       this.invite !== invite
     )
       throw new DOMException("Raumwechsel wurde ersetzt.", "AbortError");
+    if (!previous && !linked.invite) throw new Error(MISSING_ROOM_ACCESS);
     this.assertRoomChange();
     this.resetRoomContext();
     if (previous) await this.room.join(previous.credentials, this.name.trim());
@@ -1911,6 +1918,7 @@ export class StudioRuntime extends EventTarget {
       )
         throw new DOMException("Raumwechsel wurde ersetzt.", "AbortError");
       this.assertRoomChange();
+      if (saved) this.name = this.name.trim() || saved.name;
       // Paul 01.12.: a room link whose remembered folder lost its browser
       // permission opens the start page (folder, devices, settings) instead
       // of a blocked room. Joining there uses the saved access as usual.
@@ -1922,7 +1930,6 @@ export class StudioRuntime extends EventTarget {
       this.resetRoomContext();
       this.invite = linked.invite;
       if (saved) {
-        this.name = this.name.trim() || saved.name;
         await this.room.join(saved.credentials, this.name);
       } else if (linked.invite && this.name.trim()) {
         await this.room.accept(
@@ -1931,9 +1938,7 @@ export class StudioRuntime extends EventTarget {
           linked.roomId || undefined,
         );
       } else if (linked.roomId && !linked.invite) {
-        throw new Error(
-          "Für diesen Raum ist kein Zugang gespeichert. Bitte den vollständigen Einladungslink öffnen.",
-        );
+        throw new Error(MISSING_ROOM_ACCESS);
       }
       // A newer navigation invalidates the API request before it can join.
       if (this.room.credentials) this.updateRoomLink();
