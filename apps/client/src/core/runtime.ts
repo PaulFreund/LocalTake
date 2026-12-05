@@ -1152,10 +1152,20 @@ export class StudioRuntime extends EventTarget {
       const store = new LocalStore(root);
       stage = `Schreibtest für „${root.name}“`;
       await this.checkFolder(store);
+      stage = "Aufnahmestatus im Raum prüfen";
       const { credentials, state } = this.room;
-      if (credentials && state?.roomId !== credentials.roomId) {
-        stage = "Aufnahmestatus im Raum prüfen";
+      if (credentials && state?.roomId !== credentials.roomId)
         throw new Error("Der Raum wird verbunden. Bitte danach erneut wählen.");
+      if (!credentials) {
+        const linked = this.selectedRoomLink();
+        if (
+          !linked.error &&
+          linked.roomId &&
+          (await readRoomAccess(linked.roomId))
+        )
+          throw new Error(
+            "Bitte zuerst „Studio betreten“ wählen. Danach kann der Originalordner geprüft werden.",
+          );
       }
       // The room client keeps its last authenticated state across a reconnect.
       // Protect that take even while the replacement socket awaits welcome.
@@ -1788,11 +1798,7 @@ export class StudioRuntime extends EventTarget {
     const hash = location.hash,
       invite = this.invite;
     const revision = ++this.roomAccessRevision;
-    const linked = roomFromLink(
-      this.invite === roomFromLink(location.hash).invite
-        ? location.hash
-        : new URLSearchParams({ invite: this.invite }).toString(),
-    );
+    const linked = this.selectedRoomLink();
     if (linked.error) throw new Error(linked.error);
     this.assertRoomChange();
     this.room.cancelPendingJoin();
@@ -1816,6 +1822,12 @@ export class StudioRuntime extends EventTarget {
       );
     this.updateRoomLink();
     this.invite = "";
+  }
+  private selectedRoomLink() {
+    const linked = roomFromLink(location.hash);
+    return this.invite === linked.invite
+      ? linked
+      : roomFromLink(new URLSearchParams({ invite: this.invite }).toString());
   }
   invitation() {
     return this.room.credentials
