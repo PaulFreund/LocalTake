@@ -1,4 +1,4 @@
-use crate::originals::{MAX_SEGMENT_BYTES, OriginalError as Error, Result};
+use crate::originals::{MAX_RECORDING_TRACKS, MAX_SEGMENT_BYTES, OriginalError as Error, Result};
 use crate::text;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -48,7 +48,7 @@ impl Recording {
             || text(&self.participant_name, 60, false).as_ref().ok() != Some(&self.participant_name)
             || !valid_time(&self.created_at)
             || !bounded(&self.app_version, 40)
-            || !(1..=16).contains(&self.track_ids.len())
+            || !(1..=MAX_RECORDING_TRACKS).contains(&self.track_ids.len())
             || self.track_ids.iter().collect::<HashSet<_>>().len() != self.track_ids.len()
             || self.track_windows.len() > self.track_ids.len()
             || self

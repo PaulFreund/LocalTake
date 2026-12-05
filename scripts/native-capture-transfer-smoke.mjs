@@ -14,6 +14,7 @@ import { syntheticReplacementDevices } from "./source-lifecycle-cases.mjs";
 
 assert.equal(process.platform, "win32");
 const changeSources = process.argv[2] === "source-changes";
+const addNativeSources = process.argv[2] === "native-additions";
 const removeAllNativeSources = process.argv[2] === "native-remove-all";
 const removeNativeSources =
   removeAllNativeSources || process.argv[2] === "native-removals";
@@ -301,6 +302,104 @@ function verifyRemovedWindows(report, removed) {
   assert.deepEqual(new Set(windows.map((t) => t.trackId)), new Set(removed));
   assert(windows.every((t) => t.stopMs > t.startMs));
 }
+async function addNativeInputs(native, takeId) {
+  const initial = await native.wait(
+    (s) =>
+      s.recorder.recordingId === takeId &&
+      s.recorder.status?.sources.length === 3 &&
+      s.recorder.status.sources.every((track) => track.segments > 0),
+    "The existing native sources commit before adding another source",
+  );
+  const first = initial.recorder.status.sources[0];
+  const failed = native.send({
+    type: "addSource",
+    kind: "unavailableMicrophone",
+  });
+  await native.wait(
+    (s) =>
+      s.recorder.phase === "recording" &&
+      s.recorder.reason.includes("Synthetic unavailable microphone:") &&
+      s.recorder.status.sources.length === 3,
+    "A failed addition stays outside the archive while the take continues",
+    failed,
+  );
+  native.send({ type: "removeSource", index: 3 });
+  const held = native.send({ type: "addSource", kind: "heldMicrophone" });
+  await native.wait(
+    (s) =>
+      s.recorder.phase === "recording" &&
+      s.recorder.reason.includes(
+        "Synthetic pending microphone wird vorbereitet",
+      ),
+    "A provisional microphone is awaiting preparation",
+    held,
+  );
+  native.send({ type: "removeSource", index: 3 });
+  native.send({ type: "addSource", kind: "microphone" });
+  const added = native.send({ type: "addSource", kind: "camera" });
+  const active = await native.wait(
+    (s) =>
+      s.recorder.recordingId === takeId &&
+      s.recorder.phase === "recording" &&
+      s.recorder.status.sources.length === 5 &&
+      s.recorder.status.sources.every((track) => track.segments > 0),
+    "Both new sources commit media in the same take",
+    added,
+  );
+  const [microphone, camera] = active.recorder.status.sources.slice(3);
+  assert.equal(microphone.label, "Synthetic added microphone");
+  assert.equal(camera.label, "Synthetic added camera");
+  assert(active.recorder.status.sources[0].savedSeconds > first.savedSeconds);
+  const removed = native.send({ type: "removeSource", index: 3 });
+  await native.wait(
+    (s) =>
+      s.recorder.phase === "recording" &&
+      s.recorder.status.sources.some(
+        (t) => t.trackId === microphone.trackId && t.state === "saved",
+      ),
+    "The added microphone can stop while both cameras continue",
+    removed,
+  );
+  await delay(350);
+  const pendingStop = native.send({
+    type: "addSource",
+    kind: "heldMicrophone",
+  });
+  await native.wait(
+    (s) =>
+      s.recorder.phase === "recording" &&
+      s.recorder.reason.includes(
+        "Synthetic pending microphone wird vorbereitet",
+      ),
+    "A new provisional source is still pending when the group stops",
+    pendingStop,
+  );
+  return {
+    first: first.trackId,
+    microphone: microphone.trackId,
+    camera: camera.trackId,
+  };
+}
+function verifyAddedWindows(report, added) {
+  const windows = report.recording.trackWindows;
+  assert.deepEqual(
+    new Set(windows.map((t) => t.trackId)),
+    new Set([added.microphone, added.camera]),
+  );
+  const firstMedia =
+    Math.min(
+      ...report.segments
+        .filter((s) => s.trackId === added.first)
+        .map((s) => s.mediaStartUs),
+    ) / 1000;
+  assert(
+    windows.every((t) => t.startMs > firstMedia + 1000 && t.stopMs > t.startMs),
+  );
+  assert(
+    windows.find((t) => t.trackId === added.camera).stopMs >
+      windows.find((t) => t.trackId === added.microphone).stopMs,
+  );
+}
 async function startServices() {
   const backend = await port();
   const env = {
@@ -364,7 +463,10 @@ async function nativeToWeb() {
     "Web host captures the same take",
   );
   let removed = [];
-  if (removeNativeSources) {
+  let added;
+  if (addNativeSources) {
+    added = await addNativeInputs(native, id);
+  } else if (removeNativeSources) {
     removed = await removeNativeInputs(native, id);
   } else {
     await delay(3500);
@@ -413,7 +515,8 @@ async function nativeToWeb() {
   );
   const local = await report(native, id, sourceId);
   assert.equal(local.complete, true, JSON.stringify(local.issues));
-  assert.equal(local.tracks.length, 3);
+  assert.equal(local.tracks.length, addNativeSources ? 5 : 3);
+  if (added) verifyAddedWindows(local, added);
   if (removeNativeSources) verifyRemovedWindows(local, removed);
   await browser.act("wire.pause=false;");
   native = new Native(native.directory, "reopen");
@@ -464,7 +567,7 @@ async function nativeToWeb() {
     const m=await import(${JSON.stringify(mediabunnyUrl)}),inv=await s.store.scan(${JSON.stringify(id)},${JSON.stringify(sourceId)});
     let frames=0,audioFrames=0,audioValues=0;
     for(const track of inv.tracks){
-      const segs=inv.segments.filter(x=>x.trackId===track.trackId).sort((a,b)=>a.sequence-b.sequence);let offset=0;
+      const segs=inv.segments.filter(x=>x.trackId===track.trackId).sort((a,b)=>a.sequence-b.sequence);let offset=0,trackFrames=0;
       for(const segment of segs){const b=await s.store.segmentBytes(segment);
         if(track.kind==='video'){
           const input=new m.Input({source:new m.BufferSource(new Uint8Array(b)),formats:m.ALL_FORMATS});
@@ -472,9 +575,9 @@ async function nativeToWeb() {
             const canvas=new OffscreenCanvas(320,180),ctx=canvas.getContext('2d',{willReadFrequently:true});let count=0,time=0;
             for await(const sample of new m.VideoSampleSink(video).samples()){
               if(sample.displayWidth!==320||sample.displayHeight!==180||Math.round(sample.timestamp*1e6)!==time)throw Error('video layout/time');
-              sample.draw(ctx,0,0);const pixel=ctx.getImageData(4,4,1,1).data,luma=Math.round(((32+3*(frames%60)-16)*255)/219);
+              sample.draw(ctx,0,0);const pixel=ctx.getImageData(4,4,1,1).data,luma=Math.round(((32+3*(trackFrames%60)-16)*255)/219);
               if([...pixel].slice(0,3).some(v=>Math.abs(v-luma)>12)||pixel[3]!==255)throw Error('video content');
-              time+=Math.round(sample.duration*1e6);sample.close();count++;frames++;
+              time+=Math.round(sample.duration*1e6);sample.close();count++;frames++;trackFrames++;
             }
             if(count!==segment.frameCount||time!==segment.mediaDurationUs)throw Error('video count/duration');
           }finally{input.dispose();}
@@ -504,12 +607,14 @@ async function nativeToWeb() {
     "resuming completed take cannot capture again",
   );
   cases.push({
-    case: removeAllNativeSources
-      ? "All native sources removed while the Web host continues; three verified tracks delivered"
-      : removeNativeSources
-        ? "Native camera and microphone removed during one take; three verified tracks delivered to the Web host"
-        : "fresh native MP4 + two WAV tracks -> actual Web host, process stop/resume",
-    tracks: 3,
+    case: addNativeSources
+      ? "Windows guest adds camera and microphone during the take; five tracks verify at the Web host"
+      : removeAllNativeSources
+        ? "All native sources removed while the Web host continues; three verified tracks delivered"
+        : removeNativeSources
+          ? "Native camera and microphone removed during one take; three verified tracks delivered to the Web host"
+          : "fresh native MP4 + two WAV tracks -> actual Web host, process stop/resume",
+    tracks: local.tracks.length,
     segments: local.segments.length,
     files: received.files.length,
     requestedAfterRestart: received.get,
@@ -562,7 +667,10 @@ async function webToNative() {
   );
   let addedTrack;
   let removed = [];
-  if (removeNativeSources) {
+  let added;
+  if (addNativeSources) {
+    added = await addNativeInputs(native, secondId);
+  } else if (removeNativeSources) {
     removed = await removeNativeInputs(native, secondId);
   } else if (changeSources) {
     await syntheticReplacementDevices(browser);
@@ -644,7 +752,11 @@ async function webToNative() {
     true,
     JSON.stringify(nativeHostCapture.issues),
   );
-  assert.equal(nativeHostCapture.tracks.length, changeSources ? 2 : 3);
+  assert.equal(
+    nativeHostCapture.tracks.length,
+    changeSources ? 2 : addNativeSources ? 5 : 3,
+  );
+  if (added) verifyAddedWindows(nativeHostCapture, added);
   if (removeNativeSources) verifyRemovedWindows(nativeHostCapture, removed);
   assert.deepEqual(
     target.segments.map((s) => s.sha256).sort(),
@@ -709,13 +821,15 @@ async function webToNative() {
   `);
   assert(webDecoded.frames >= 60 && webDecoded.audioFrames > 100_000);
   cases.push({
-    case: removeAllNativeSources
-      ? "Native host removes all inputs; Web recording and original delivery succeed"
-      : removeNativeSources
-        ? "Native host retires capture inputs during the take and receives the complete Web original"
-        : changeSources
-          ? "Web MP4 and WAVs (including an in-take microphone) -> native host with interrupted and resumed delivery"
-          : "fresh Web MP4 + WAV -> actual native host, receiver process stop/resume",
+    case: addNativeSources
+      ? "Windows host adds camera and microphone during the take and receives the complete Web original"
+      : removeAllNativeSources
+        ? "Native host removes all inputs; Web recording and original delivery succeed"
+        : removeNativeSources
+          ? "Native host retires capture inputs during the take and receives the complete Web original"
+          : changeSources
+            ? "Web MP4 and WAVs (including an in-take microphone) -> native host with interrupted and resumed delivery"
+            : "fresh Web MP4 + WAV -> actual native host, receiver process stop/resume",
     tracks: target.tracks.length,
     segments: target.segments.length,
     files: webReceipt.files,
@@ -757,11 +871,13 @@ const result = {
   unhandledOrCsp: browser.failures.length,
   remainingOwnedChildren: children.size,
   devicesOpened: false,
-  scope: removeNativeSources
-    ? "Loopback rooms with synthetic native and Web recorders in both host roles. Native camera and microphone retire during capture. Original transfers resume after the native process restarts. Synthetic devices only."
-    : changeSources
-      ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
-      : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
+  scope: addNativeSources
+    ? "Loopback Windows/Web rooms in both host roles with synthetic in-take native camera and microphone additions and unsuccessful/cancelled preparation. Original transfer resumes after native process restart."
+    : removeNativeSources
+      ? "Loopback rooms with synthetic native and Web recorders in both host roles. Native camera and microphone retire during capture. Original transfers resume after the native process restarts. Synthetic devices only."
+      : changeSources
+        ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
+        : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
 };
 await writeFile(
   join(root, "result.json"),

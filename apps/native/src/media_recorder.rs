@@ -1,4 +1,4 @@
-//! Room-owned fixed source kinds, explicit device replacements between takes.
+//! Room-owned capture sources and explicit source changes.
 //! All producer stop signals precede any join;
 //! only after the actual source joins may the shared writer owner finish.
 use super::{
@@ -18,6 +18,9 @@ use std::{
     task::Poll,
 };
 use tokio::sync::watch;
+
+#[path = "media_recorder/added_devices.rs"]
+mod added_devices;
 
 #[cfg(test)]
 #[path = "media_recorder/android_live_only_fixture.rs"]
@@ -641,6 +644,7 @@ struct Take {
     plan: Option<PreparedTake>,
     slots: Vec<Slot>,
     removals: Vec<Removal>,
+    additions: added_devices::Additions,
     pending: Option<Preparation>,
     worker: Option<media_take::Take>,
     quality: Option<Quality>,
@@ -1082,13 +1086,10 @@ impl Take {
         }
         // Windows choices keep a unique label per slot, including when a
         // replacement factory is staged. Omission revokes the pinned slot.
-        let Some(cutoff) = self
-            .worker
-            .as_ref()
-            .and_then(|worker| worker.source_cutoff().ok())
-        else {
+        let Some(worker) = &self.worker else {
             return false;
         };
+        let at = std::time::Instant::now();
         let before = self.removals.len();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.retired
@@ -1098,6 +1099,9 @@ impl Take {
             {
                 continue;
             }
+            let Ok(cutoff) = worker.source_cutoff(index, at) else {
+                continue;
+            };
             let Some(mut provider) = slot.provider.take() else {
                 continue;
             };
@@ -1118,7 +1122,6 @@ impl Take {
                     _ => {}
                 }
             }
-            let cutoff = cutoff.clone();
             self.removals.push(Box::pin(async move {
                 let result = provider.close().await;
                 RemovedSource {
@@ -1147,6 +1150,7 @@ impl Take {
         self.slots
             .iter()
             .filter_map(|s| s.error.as_ref().map(|e| format!("{}: {e}", s.spec.label())))
+            .chain(self.additions.reason())
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -1193,6 +1197,7 @@ impl Take {
         });
         let (stop, mut reason, mut available) =
             (end.stop.clone(), end.reason.clone(), end.available);
+        self.additions.cancel();
         let mut finalizing = current(&plan, Phase::Finalizing);
         finalizing.source_ready = false;
         finalizing.status = Some(TakeStatus {
@@ -1226,6 +1231,7 @@ impl Take {
         if let Some(live) = &self.live_audio {
             live.request_close();
         }
+        self.finish_addition().await;
         for index in 0..self.slots.len() {
             if self.slots[index].removal_requested {
                 continue;
@@ -1333,6 +1339,7 @@ impl Take {
         let mut active = self.slots.iter().filter(|s| !s.removal_requested);
         available &= active.clone().next().is_some() && active.all(|s| s.spec.source_ready());
         self.slots.clear();
+        self.additions = added_devices::Additions::default();
         self.worker.take();
         self.plan.take();
         self.quality = None;
@@ -1355,6 +1362,7 @@ impl Take {
 }
 impl Drop for Take {
     fn drop(&mut self) {
+        self.additions.cancel();
         for slot in &self.slots {
             if let Some(source) = &slot.provider {
                 source.request_close();
@@ -1374,6 +1382,7 @@ impl Drop for Take {
         }
         self.slots.clear();
         self.removals.clear();
+        self.additions = added_devices::Additions::default();
         self.pending.take();
         if let Some(worker) = &mut self.worker {
             worker.request_close(self.closing.as_ref().and_then(|e| e.stop.clone()));
@@ -1735,6 +1744,7 @@ pub(crate) async fn run_with_sources(
                     if let Err(e)=result {take.finish(&io.updates,None,e,false).await;continue;}
                     take.recording=true;
                     take.remove_absent_devices(&sources.desired);
+                    take.queue_addition(&sources.desired, &scope);
                     io.updates.send_replace(take.recording_snapshot());
                 }
                 Some(recording::Input::Stop(stop))=>take.finish(&io.updates,Some(stop),String::new(),true).await,
@@ -1751,7 +1761,9 @@ pub(crate) async fn run_with_sources(
             _=screen_changes.changed()=>{},
             _=idle_screen.changed()=>idle_screen.advance().await,
             _=sources.changed()=>{
-                if take.remove_absent_devices(&sources.desired) {
+                let removed = take.remove_absent_devices(&sources.desired);
+                let added = take.queue_addition(&sources.desired, &scope);
+                if removed || added {
                     io.updates.send_replace(take.recording_snapshot());
                 }
             },
@@ -1766,6 +1778,11 @@ pub(crate) async fn run_with_sources(
             (index, removed)=removed_source(&mut take.removals)=>{
                 drop(take.removals.swap_remove(index));
                 take.complete_removal(removed);
+                io.updates.send_replace(take.recording_snapshot());
+            }
+            outcome=take.additions.changed()=>{
+                take.complete_addition(outcome, Some(&scope));
+                take.queue_addition(&sources.desired, &scope);
                 io.updates.send_replace(take.recording_snapshot());
             }
             (index,source,live)=changed(&mut take.slots)=>{

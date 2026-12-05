@@ -256,22 +256,42 @@ impl StartedTake {
     pub fn server_start_ms(&self) -> f64 {
         self.server_start_ms
     }
+    /// A newly admitted source uses the existing take and clock with a later
+    /// start. It never schedules a second group start.
+    pub fn start_source_at(&self, at: Instant) -> Result<Self> {
+        let local_start_ms = self.source_time(at)?;
+        let mapping = &self.prepared.clock;
+        let server_start_ms = mapping.local_ms
+            + mapping.offset_ms
+            + (local_start_ms - mapping.local_ms) * mapping.drift;
+        if !valid_time(server_start_ms) {
+            return Err(RecorderError::Timing);
+        }
+        Ok(Self {
+            prepared: self.prepared.clone(),
+            server_start_ms,
+            local_start_ms,
+        })
+    }
     /// An explicit local source removal has its own cutoff on the take's
     /// monotonic clock. This does not authorize stopping the shared take.
     pub fn stop_source_at(&self, at: Instant) -> Result<StoppedTake> {
-        let local_stop_ms = at
+        Ok(StoppedTake {
+            started: self.clone(),
+            local_stop_ms: self.source_time(at)?,
+        })
+    }
+    fn source_time(&self, at: Instant) -> Result<f64> {
+        let local_ms = at
             .checked_duration_since(self.prepared.origin)
             .ok_or(RecorderError::Timing)?
             .as_secs_f64()
             * 1000.;
-        let local_stop_ms = local_stop_ms.max(self.local_start_ms);
-        if !valid_time(local_stop_ms) {
+        let local_ms = local_ms.max(self.local_start_ms);
+        if !valid_time(local_ms) {
             return Err(RecorderError::Timing);
         }
-        Ok(StoppedTake {
-            started: self.clone(),
-            local_stop_ms,
-        })
+        Ok(local_ms)
     }
     pub fn stop(
         &self,
@@ -305,6 +325,19 @@ impl StoppedTake {
     }
     pub fn local_stop_ms(&self) -> f64 {
         self.local_stop_ms
+    }
+    /// Apply the confirmed group stop to a writer that started later in this
+    /// same take. A source admitted after the cutoff has an empty interval.
+    pub fn for_source(&self, start: &StartedTake) -> Result<Self> {
+        if self.started.prepared.token != start.prepared.token
+            || start.local_start_ms < self.started.local_start_ms
+        {
+            return Err(RecorderError::Take);
+        }
+        Ok(Self {
+            started: start.clone(),
+            local_stop_ms: self.local_stop_ms.max(start.local_start_ms),
+        })
     }
 }
 fn valid_time(value: f64) -> bool {

@@ -2,13 +2,12 @@ use crate::{
     original_format::{JS_INTEGER, bounded, valid_time},
     originals::{
         Archive, Kind, OriginalError as Error, Recording, Report, Result, TrackWindow,
-        immutable_json, io, read_json, sync_directory,
+        immutable_json, io, read_json, replace_recording,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    io::Write,
     path::Path,
 };
 use uuid::Uuid;
@@ -150,16 +149,7 @@ impl Archive {
             if stored != *recording || io(base.join("completion.json").try_exists())? {
                 return Err(Error::Conflict);
             }
-            let data = serde_json::to_vec(&final_recording).map_err(|_| Error::Invalid)?;
-            let mut temporary = io(tempfile::NamedTempFile::new_in(&base))?;
-            io(temporary.write_all(&data))?;
-            io(temporary.as_file().sync_all())?;
-            let published = temporary.persist(&path).map_err(|_| Error::Storage)?;
-            io(published.sync_all())?;
-            sync_directory(&base)?;
-            if read_json::<Recording>(&path)? != final_recording {
-                return Err(Error::Conflict);
-            }
+            replace_recording(&base, &final_recording)?;
         }
         immutable_json(&base, "completion.json", completion)?;
         self.scan(recording.recording_id, recording.participant_id)

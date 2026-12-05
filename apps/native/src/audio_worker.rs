@@ -533,6 +533,24 @@ impl Worker {
         settings: Settings,
         binding: Binding,
     ) -> Result<(Self, Input, watch::Receiver<Status>)> {
+        Self::spawn_inner(archive, plan, settings, binding, false)
+    }
+    #[cfg(windows)]
+    pub(crate) fn spawn_pending_track(
+        archive: Arc<Archive>,
+        plan: PreparedTake,
+        settings: Settings,
+        binding: Binding,
+    ) -> Result<(Self, Input, watch::Receiver<Status>)> {
+        Self::spawn_inner(archive, plan, settings, binding, true)
+    }
+    fn spawn_inner(
+        archive: Arc<Archive>,
+        plan: PreparedTake,
+        settings: Settings,
+        binding: Binding,
+        register_later: bool,
+    ) -> Result<(Self, Input, watch::Receiver<Status>)> {
         settings.validate()?;
         let t = &binding.track;
         if binding.recording.recording_id != plan.recording_id()
@@ -564,7 +582,7 @@ impl Worker {
                     }
                 }
                 let _retire = Retire(queue.clone());
-                run(&archive, &plan, settings, binding, &queue, &updates)
+                run(&archive, &plan, settings, binding, &queue, &updates, register_later)
             })
             .map_err(|_| Error::Thread)?;
         Ok((
@@ -622,6 +640,7 @@ fn run(
     binding: Binding,
     mailbox: &Mailbox,
     updates: &watch::Sender<Status>,
+    register_later: bool,
 ) -> Outcome {
     let mut status = Status::default();
     let mut writer: Option<AudioSegment<'_>> = None;
@@ -650,7 +669,11 @@ fn run(
     let mut capture = None;
     let attempt = (|| -> Result<()> {
         capture = Some(archive.capture_lease(recording)?);
-        archive.prepare(recording, track)?;
+        if register_later {
+            archive.check_writable()?;
+        } else {
+            archive.prepare(recording, track)?;
+        }
         {
             let mut q = mailbox.queue.lock().unwrap();
             if q.closing {

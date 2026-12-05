@@ -160,6 +160,58 @@ fn finishing_an_intentionally_removed_source_seals_only_the_expected_manifest() 
     );
     assert_eq!(archive.finish(&r, &c).err(), Some(OriginalError::Conflict));
 }
+
+#[test]
+fn appending_a_track_preserves_older_writer_bindings_and_seals_the_expanded_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (initial, first, before, _) = one_second(&archive);
+    let lease = archive.capture_lease(&initial).unwrap();
+    let mut second = first.clone();
+    second.track_id = uuid::Uuid::new_v4();
+    second.epoch_id = uuid::Uuid::new_v4();
+    let mut old_writer = archive.audio(&initial, &first, 1, 1000).unwrap();
+    old_writer.samples(&[0.25, 0.5].repeat(1000)).unwrap();
+    let expanded = archive.append_capture_track(&initial, &second).unwrap();
+    assert_eq!(
+        archive.append_capture_track(&initial, &second),
+        Ok(expanded.clone())
+    );
+    let mut competing = second.clone();
+    competing.track_id = uuid::Uuid::new_v4();
+    assert_eq!(
+        archive.append_capture_track(&initial, &competing),
+        Err(OriginalError::Conflict)
+    );
+    let middle = old_writer.finish(|_| {}).unwrap();
+    let after = audio(
+        &archive, &initial, &first, 2, 2000, &[0.25, 0.5].repeat(1000),
+    ).unwrap();
+    let late = audio(
+        &archive, &expanded, &second, 0, 1000, &[0.25, 0.5].repeat(2000),
+    ).unwrap();
+    let mut end = completion(&expanded, &first, &[before, middle, after], 3000.);
+    end.sources.extend(completion(&expanded, &second, &[late], 3000.).sources);
+    let windows = [TrackWindow {
+        track_id: second.track_id,
+        start_ms: 1000.,
+        stop_ms: 3000.,
+    }];
+    assert_eq!(
+        archive.finish_with_track_windows(&expanded, &end, &windows).err(),
+        Some(OriginalError::Busy)
+    );
+    drop(lease);
+    let report = archive.finish_with_track_windows(&expanded, &end, &windows).unwrap();
+    assert!(report.complete && report.coverage_verified, "{:?}", report.issues);
+    assert_eq!(report.recording.track_ids.len(), 2);
+    assert_eq!(report.segments.len(), 4);
+    assert_eq!(
+        archive.append_capture_track(&expanded, &competing),
+        Err(OriginalError::Conflict)
+    );
+}
+
 #[test]
 fn wrong_source_counts_bytes_duration_kind_or_error_keep_a_stop_partial() {
     for case in 0..7 {

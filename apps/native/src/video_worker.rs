@@ -703,6 +703,21 @@ impl Worker {
             localtake_native_core::originals::Kind::Video,
         )
     }
+    #[cfg(windows)]
+    pub(crate) fn spawn_pending_track(
+        archive: Arc<Archive>,
+        prepared: PreparedTake,
+        spec: Spec,
+        binding: Binding,
+    ) -> Result<(Self, Input, watch::Receiver<Status>)> {
+        Self::validate_binding(
+            &prepared,
+            &spec,
+            &binding,
+            localtake_native_core::originals::Kind::Video,
+        )?;
+        Self::spawn_inner_with(archive, prepared, spec, Some(binding), true, codec::Factory::current()?)
+    }
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn spawn_macos_camera_track(
         archive: Arc<Archive>,
@@ -745,7 +760,7 @@ impl Worker {
             &binding,
             localtake_native_core::originals::Kind::Video,
         )?;
-        Self::spawn_inner_with(archive, prepared, spec, Some(binding), factory)
+        Self::spawn_inner_with(archive, prepared, spec, Some(binding), false, factory)
     }
     fn validate_binding(
         prepared: &PreparedTake,
@@ -812,6 +827,7 @@ impl Worker {
             prepared,
             spec,
             binding,
+            false,
             #[cfg(any(
                 windows,
                 target_os = "android",
@@ -827,6 +843,7 @@ impl Worker {
         prepared: PreparedTake,
         spec: Spec,
         binding: Option<Binding>,
+        register_later: bool,
         #[cfg(any(
             windows,
             target_os = "android",
@@ -917,6 +934,7 @@ impl Worker {
                     binding,
                     &thread_mailbox,
                     &status,
+                    register_later,
                     #[cfg(any(
                         windows,
                         target_os = "android",
@@ -1109,6 +1127,7 @@ fn run(
     binding: Option<Binding>,
     mailbox: &Mailbox,
     updates: &watch::Sender<Status>,
+    register_later: bool,
     factory: codec::Factory,
 ) -> Outcome {
     use super::video_encoder::Time;
@@ -1153,7 +1172,9 @@ fn run(
             codec.prime()?;
             let config = codec.description()?.to_vec();
             encoder = Some(codec);
-            archive.prepare(&recording, &track)?;
+            if !register_later {
+                archive.prepare(&recording, &track)?;
+            }
             store = Some(store::Owner::spawn(
                 scope,
                 archive,
@@ -1487,6 +1508,7 @@ fn run(
     _: Option<Binding>,
     _: &Mailbox,
     updates: &watch::Sender<Status>,
+    _: bool,
 ) -> Outcome {
     let status = Status {
         state: State::Failed,

@@ -433,7 +433,7 @@ impl Worker {
             &binding,
             localtake_native_core::originals::Kind::Screen,
         )?;
-        Self::spawn_inner_with(archive, plan, spec, Some(binding), factory)
+        Self::spawn_inner_with(archive, plan, spec, Some(binding), false, factory)
     }
 }
 #[cfg(test)]

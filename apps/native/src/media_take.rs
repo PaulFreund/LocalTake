@@ -194,6 +194,12 @@ async fn wait_video_prepared(updates: &mut watch::Receiver<video::Status>) -> Re
     }
 }
 impl Worker {
+    fn updates(&self) -> Updates {
+        match self {
+            Self::Audio(_, updates) => Updates::Audio(updates.clone()),
+            Self::Video(_, updates) => Updates::Video(updates.clone()),
+        }
+    }
     async fn prepared(&mut self) -> Result<()> {
         match self {
             Self::Video(_, s) => wait_video_prepared(s).await?,
@@ -247,11 +253,40 @@ pub(crate) struct End {
 struct Requests {
     end: Option<End>,
     clock: Option<(PreparedTake, MeasuredClock)>,
+    #[cfg(windows)]
+    addition: Option<TrackAddition>,
     closing: bool,
 }
 enum Request {
     Clock(PreparedTake, MeasuredClock),
+    #[cfg(windows)]
+    Add(TrackAddition),
     End(End),
+}
+#[cfg(windows)]
+struct TrackAddition {
+    track: Track,
+    cancelled: watch::Receiver<bool>,
+    reply: oneshot::Sender<Result<bool>>,
+}
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct TrackRegistration(Arc<(Mutex<Requests>, Condvar)>);
+#[cfg(windows)]
+impl TrackRegistration {
+    pub(crate) async fn add(&self, track: Track, cancelled: watch::Receiver<bool>) -> Result<bool> {
+        let (reply, result) = oneshot::channel();
+        let (mailbox, wake) = self.0.as_ref();
+        {
+            let mut slot = mailbox.lock().unwrap();
+            if slot.closing || slot.addition.is_some() {
+                return Err(Error::State);
+            }
+            slot.addition = Some(TrackAddition { track, cancelled, reply });
+            wake.notify_one();
+        }
+        result.await.map_err(|_| Error::Thread)?
+    }
 }
 pub(crate) struct Finalizer {
     request: Arc<(Mutex<Requests>, Condvar)>,
@@ -302,6 +337,8 @@ impl Finalizer {
         let thread = std::thread::Builder::new()
             .name("localtake-take-owner".into())
             .spawn(move || {
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let (mut recording, mut tracks) = (recording, tracks);
                 let prepare = (|| -> Result<_> {
                     let lease = archive.capture_lease(&recording)?;
                     archive.check_writable()?;
@@ -325,19 +362,40 @@ impl Finalizer {
                     loop {
                         let request = {
                             let mut slot = mailbox.0.lock().unwrap();
-                            while slot.end.is_none() && slot.clock.is_none() {
+                            loop {
+                                #[cfg(windows)]
+                                if let Some(addition) = slot.addition.take() {
+                                    break Request::Add(addition);
+                                }
+                                // Drain the one accepted snapshot before completion.
+                                if let Some((plan, sample)) = slot.clock.take() {
+                                    break Request::Clock(plan, sample);
+                                }
+                                if let Some(end) = slot.end.take() {
+                                    break Request::End(end);
+                                }
                                 slot = mailbox.1.wait(slot).unwrap();
-                            }
-                            // Drain the one accepted snapshot before completion.
-                            // No mutex is held during filesystem work.
-                            if let Some((plan, sample)) = slot.clock.take() {
-                                Request::Clock(plan, sample)
-                            } else {
-                                Request::End(slot.end.take().unwrap())
                             }
                         };
                         match request {
                             Request::End(end) => break end,
+                            #[cfg(windows)]
+                            Request::Add(TrackAddition { track, cancelled, reply }) => {
+                                if *cancelled.borrow() {
+                                    let _ = reply.send(Ok(false));
+                                    continue;
+                                }
+                                let mut result = archive.append_capture_track(&recording, &track);
+                                if result == Err(OriginalError::Storage) {
+                                    result = archive.append_capture_track(&recording, &track);
+                                }
+                                let result = result.map(|next| {
+                                    recording = next;
+                                    tracks.push(track);
+                                    true
+                                });
+                                let _ = reply.send(result.map_err(Error::Archive));
+                            }
                             Request::Clock(plan, sample) => {
                                 #[cfg(test)]
                                 progress(FinalizerStage::BeforeClock);
@@ -489,10 +547,71 @@ pub(crate) struct Take {
     started: Option<StartedTake>,
     closing: bool,
     timing: Option<CaptureWindow>,
-    source_stops: Vec<Option<f64>>,
+    source_timing: Vec<SourceTiming>,
     issues: Vec<String>,
     failures: Vec<Option<String>>,
     final_sources: Option<Vec<SourceStatus>>,
+}
+#[derive(Clone, Default)]
+struct SourceTiming {
+    start: Option<StartedTake>,
+    stop_ms: Option<f64>,
+}
+#[cfg(windows)]
+pub(crate) struct PendingTrack {
+    pub(crate) track: Track,
+    pub(crate) input: Input,
+    worker: Worker,
+}
+#[cfg(windows)]
+impl PendingTrack {
+    pub(crate) async fn ready(&mut self) -> Result<()> {
+        self.worker.prepared().await
+    }
+    pub(crate) fn request_close(&self) {
+        self.worker.request_close();
+    }
+    pub(crate) async fn close(&mut self) {
+        let _ = self.worker.close().await;
+    }
+}
+#[cfg(windows)]
+pub(crate) struct TrackPreparation {
+    archive: Arc<Archive>,
+    plan: PreparedTake,
+    recording: Recording,
+    pub(crate) registration: TrackRegistration,
+}
+#[cfg(windows)]
+impl TrackPreparation {
+    pub(crate) fn spawn(&self, spec: TrackSpec) -> Result<PendingTrack> {
+        let binding = |track: &Track| {
+            let mut recording = self.recording.clone();
+            recording.track_ids.push(track.track_id);
+            video::Binding { recording, track: track.clone() }
+        };
+        let (track, worker, input) = match spec {
+            TrackSpec::Audio { label, settings } => {
+                let track = settings.track(&self.plan, label).map_err(Error::Audio)?;
+                let (worker, input, updates) = audio::Worker::spawn_pending_track(
+                    self.archive.clone(), self.plan.clone(), settings, binding(&track),
+                ).map_err(Error::Audio)?;
+                (track, Worker::Audio(worker, updates), Input::Audio(input))
+            }
+            TrackSpec::Video { label, settings } => {
+                let spec = video::Spec {
+                    participant_name: self.recording.participant_name.clone(), label, settings,
+                };
+                let (_, track) = video::metadata(&self.plan, &spec);
+                let (worker, input, updates) = video::Worker::spawn_pending_track(
+                    self.archive.clone(), self.plan.clone(), spec, binding(&track),
+                ).map_err(Error::Video)?;
+                (track, Worker::Video(worker, updates), Input::Video(input))
+            }
+            _ => return Err(Error::Input),
+        };
+        Ok(PendingTrack { track, input, worker })
+    }
 }
 impl Take {
     pub(crate) async fn prepare(
@@ -661,7 +780,7 @@ impl Take {
             started: None,
             closing: false,
             timing: None,
-            source_stops: vec![None; specs.len()],
+            source_timing: vec![SourceTiming::default(); specs.len()],
             issues: Vec::new(),
             failures: vec![None; specs.len()],
             final_sources: None,
@@ -905,13 +1024,7 @@ impl Take {
         self.inputs.clone()
     }
     pub(crate) fn updates(&self) -> Vec<Updates> {
-        self.workers
-            .iter()
-            .map(|w| match w {
-                Worker::Video(_, s) => Updates::Video(s.clone()),
-                Worker::Audio(_, s) => Updates::Audio(s.clone()),
-            })
-            .collect()
+        self.workers.iter().map(Worker::updates).collect()
     }
     pub(crate) fn source_failed(&mut self, index: usize, reason: String) {
         if self.closing || index >= self.failures.len() {
@@ -1028,35 +1141,76 @@ impl Take {
         }
         self.finalizer.observe_clock(&self.plan, sample)
     }
-    pub(crate) fn source_cutoff(&self) -> Result<StoppedTake> {
-        self.started
-            .as_ref()
+    #[cfg(windows)]
+    pub(crate) fn track_preparation(&self, archive: Arc<Archive>) -> Result<TrackPreparation> {
+        if self.closing || self.started.is_none() {
+            return Err(Error::State);
+        }
+        if self.tracks.len() >= localtake_native_core::originals::MAX_RECORDING_TRACKS {
+            return Err(Error::Archive(OriginalError::Limit));
+        }
+        Ok(TrackPreparation {
+            archive,
+            plan: self.plan.clone(),
+            recording: self.recording.clone(),
+            registration: TrackRegistration(self.finalizer.request.clone()),
+        })
+    }
+    #[cfg(windows)]
+    pub(crate) fn adopt_track(&mut self, pending: PendingTrack) -> (usize, Input, Updates) {
+        let index = self.tracks.len();
+        let updates = pending.worker.updates();
+        self.recording.track_ids.push(pending.track.track_id);
+        self.tracks.push(pending.track);
+        self.workers.push(pending.worker);
+        self.inputs.push(pending.input.clone());
+        self.source_timing.push(SourceTiming::default());
+        self.failures.push(None);
+        (index, pending.input, updates)
+    }
+    #[cfg(windows)]
+    pub(crate) fn start_added_track(&mut self, index: usize) -> Result<StartedTake> {
+        let group = self.started.as_ref().ok_or(Error::State)?;
+        let start = group.start_source_at(std::time::Instant::now()).map_err(|_| Error::State)?;
+        self.inputs[index].start(start.clone())?;
+        self.source_timing[index].start = Some(start.clone());
+        Ok(start)
+    }
+    fn source_start(&self, index: usize) -> Option<&StartedTake> {
+        self.source_timing.get(index)?.start.as_ref().or(self.started.as_ref())
+    }
+    pub(crate) fn source_cutoff(&self, index: usize, at: std::time::Instant) -> Result<StoppedTake> {
+        self.source_start(index)
             .ok_or(Error::State)?
-            .stop_source_at(std::time::Instant::now())
+            .stop_source_at(at)
             .map_err(|_| Error::State)
     }
     pub(crate) fn stop_source(&mut self, index: usize, stop: StoppedTake) -> Result<()> {
-        if self.closing || !self.matches_stop(&stop) {
+        if self.closing || !Self::matches_stop(self.source_start(index), &stop) {
             return Err(Error::State);
         }
-        let ended = self.source_stops.get_mut(index).ok_or(Error::Input)?;
-        if ended.is_none() {
+        let timing = self.source_timing.get_mut(index).ok_or(Error::Input)?;
+        if timing.stop_ms.is_none() {
             let end = stop.local_stop_ms();
             self.inputs[index].stop(stop)?;
-            *ended = Some(end);
+            timing.stop_ms = Some(end);
             self.workers[index].request_close();
         }
         Ok(())
     }
-    fn matches_stop(&self, stop: &StoppedTake) -> bool {
-        self.started.as_ref().is_some_and(|s| {
+    fn matches_stop(start: Option<&StartedTake>, stop: &StoppedTake) -> bool {
+        start.is_some_and(|s| {
             s.prepared().token() == stop.started().prepared().token()
                 && s.local_start_ms() == stop.started().local_start_ms()
                 && s.server_start_ms() == stop.started().server_start_ms()
         })
     }
     fn window_for(&self, index: usize, mut window: CaptureWindow) -> CaptureWindow {
-        if let Some(stop) = self.source_stops[index] {
+        let timing = &self.source_timing[index];
+        if let Some(start) = &timing.start {
+            window.start_ms = start.local_start_ms().clamp(window.start_ms, window.stop_ms);
+        }
+        if let Some(stop) = timing.stop_ms {
             window.stop_ms = window.stop_ms.min(stop).max(window.start_ms);
         }
         window
@@ -1066,17 +1220,22 @@ impl Take {
             return;
         }
         self.closing = true;
-        let valid = stop.filter(|stop| self.matches_stop(stop));
+        let valid = stop.filter(|stop| Self::matches_stop(self.started.as_ref(), stop));
         if let Some(stop) = valid {
             self.timing = Some(CaptureWindow {
                 start_ms: stop.started().local_start_ms(),
                 stop_ms: stop.local_stop_ms(),
             });
             for (index, input) in self.inputs.iter().enumerate() {
-                if self.source_stops[index].is_none()
-                    && let Err(error) = input.stop(stop.clone())
-                {
-                    self.issues.push(error.to_string());
+                let timing = &self.source_timing[index];
+                if timing.stop_ms.is_none() {
+                    let source_stop = match &timing.start {
+                        Some(start) => stop.for_source(start).map_err(|_| Error::State),
+                        None => Ok(stop.clone()),
+                    };
+                    if let Err(error) = source_stop.and_then(|stop| input.stop(stop)) {
+                        self.issues.push(error.to_string());
+                    }
                 }
             }
         } else {
@@ -1123,7 +1282,8 @@ impl Take {
         let mut track_windows = Vec::new();
         if let Some(window) = self.timing {
             for (index, track) in self.tracks.iter().enumerate() {
-                if self.source_stops[index].is_some() {
+                let timing = &self.source_timing[index];
+                if timing.start.is_some() || timing.stop_ms.is_some() {
                     let window = self.window_for(index, window);
                     track_windows.push(TrackWindow {
                         track_id: track.track_id,

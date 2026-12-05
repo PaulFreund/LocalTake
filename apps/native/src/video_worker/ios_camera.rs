@@ -93,6 +93,6 @@ impl Worker {
             &binding,
             localtake_native_core::originals::Kind::Video,
         )?;
-        Self::spawn_inner_with(archive, prepared, spec, Some(binding), factory)
+        Self::spawn_inner_with(archive, prepared, spec, Some(binding), false, factory)
     }
 }

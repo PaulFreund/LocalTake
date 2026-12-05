@@ -655,6 +655,47 @@ async fn probe(
                 }
                 continue;
             }
+            Some("addSource") => {
+                let kind = text("kind")?;
+                let spec = match kind.as_str() {
+                    "camera" => media_recorder::Spec::Video {
+                        source: Arc::new(|plan, settings, frames| {
+                            video_source::Source::spawn(plan, settings, frames, |control| {
+                                synthetic(control, false, false)
+                            })
+                        }),
+                        live_source: None,
+                        settings,
+                        label: "Synthetic added camera".into(),
+                    }.with_original_mute(original_video_mute.clone()),
+                    "microphone" | "heldMicrophone" | "unavailableMicrophone" => {
+                        let held = kind == "heldMicrophone";
+                        let unavailable = kind == "unavailableMicrophone";
+                        let label = if held { "Synthetic pending microphone" }
+                            else if unavailable { "Synthetic unavailable microphone" }
+                            else { "Synthetic added microphone" };
+                        media_recorder::Spec::Audio {
+                            source: Arc::new(move |plan| {
+                                if unavailable {
+                                    return Err(audio_source::Error::Timeout);
+                                }
+                                audio_source::Source::spawn(plan, move |control| {
+                                    synthetic_audio(control, 0, false, held, false, 440)
+                                })
+                            }),
+                            live_source: None,
+                            label: label.into(),
+                        }.with_original_mute(original_audio_mute.clone())
+                    }
+                    _ => return Err("unknown synthetic source".into()),
+                };
+                let sources = source_switch.lock().unwrap();
+                let (sender, _) = sources.as_ref().ok_or("no active recorder fixture")?;
+                let mut next = (**sender.borrow()).clone();
+                next.push(spec);
+                sender.send_replace(Arc::new(next));
+                continue;
+            }
             Some("removeSource") => {
                 let index = value["index"].as_u64().ok_or("source index required")? as usize;
                 let sources = source_switch.lock().unwrap();

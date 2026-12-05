@@ -36,7 +36,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Mutex, atomic::AtomicBool},
 };
 use tempfile::{NamedTempFile, TempPath};
 use uuid::Uuid;
@@ -55,6 +55,7 @@ pub use web_catalog::{
 };
 
 pub const MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_RECORDING_TRACKS: usize = 16;
 const MAX_JSON: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 100_000;
 // With the probe disabled this expands to the original expression: no clock,
@@ -297,6 +298,7 @@ impl Report {
 pub struct Archive {
     root: PathBuf,
     _lease: File,
+    layout: Mutex<()>,
 }
 /// Hold across preparation, idle capture and segment rotation. Segment writers
 /// also hold shared leases; finalization requires every capture owner to exit.
@@ -368,6 +370,7 @@ impl Archive {
         Ok(Self {
             root,
             _lease: lease,
+            layout: Mutex::new(()),
         })
     }
     /// Discover metadata without hashing every original on startup. Unreadable
@@ -505,6 +508,43 @@ impl Archive {
         track.validate(recording)?;
         let base = self.participant(recording.recording_id, recording.participant_id, true)?;
         immutable_json(&base, "recording.json", recording)?;
+        self.prepare_track_files(recording, track)
+    }
+
+    /// Append to exactly the expected unfinished capture. Publish the track's
+    /// immutable headers before the manifest that makes it visible to readers.
+    pub fn append_capture_track(&self, expected: &Recording, track: &Track) -> Result<Recording> {
+        expected.validate()?;
+        if !expected.track_windows.is_empty() || expected.track_ids.contains(&track.track_id) {
+            return Err(OriginalError::Conflict);
+        }
+        if expected.track_ids.len() >= MAX_RECORDING_TRACKS {
+            return Err(OriginalError::Limit);
+        }
+        let mut next = expected.clone();
+        next.track_ids.push(track.track_id);
+        track.validate(&next)?;
+        let _lease = self.recording_lease(expected.recording_id, expected.participant_id, false)?;
+        let _layout = self.layout.lock().map_err(|_| OriginalError::Storage)?;
+        let base = self.participant(expected.recording_id, expected.participant_id, false)?;
+        if io(base.join("completion.json").try_exists())? {
+            return Err(OriginalError::Conflict);
+        }
+        let stored: Recording = read_json(&base.join("recording.json"))?;
+        if stored != *expected && stored != next {
+            return Err(OriginalError::Conflict);
+        }
+        self.prepare_track_files(&next, track)?;
+        if stored != next {
+            replace_recording(&base, &next)?;
+        } else {
+            // A retry can follow a replacement whose directory sync failed.
+            sync_directory(&base)?;
+        }
+        Ok(next)
+    }
+
+    fn prepare_track_files(&self, recording: &Recording, track: &Track) -> Result<()> {
         let dir = self.epoch(recording, track, true)?;
         let header = dir.parent().unwrap().join("track.json");
         if header.try_exists().map_err(|_| OriginalError::Storage)? {
@@ -535,6 +575,27 @@ impl Archive {
         immutable_json(&clocks, &format!("{}.json", track.clock.id), &track.clock)?;
         Ok(())
     }
+
+    fn prepare_writer(&self, recording: &Recording, track: &Track) -> Result<()> {
+        let base = self.participant(recording.recording_id, recording.participant_id, true)?;
+        let path = base.join("recording.json");
+        if !io(path.try_exists())? {
+            return self.prepare(recording, track);
+        }
+        track.validate(recording)?;
+        let mut stored: Recording = read_json(&path)?;
+        stored.validate()?;
+        // Writers retain their original binding while new tracks are appended.
+        // Accept an unchanged prefix only at the local writer boundary.
+        if !stored.track_ids.starts_with(&recording.track_ids) {
+            return Err(OriginalError::Conflict);
+        }
+        stored.track_ids.truncate(recording.track_ids.len());
+        if stored != *recording {
+            return Err(OriginalError::Conflict);
+        }
+        self.prepare_track_files(recording, track)
+    }
     pub(crate) fn staging(
         &self,
         recording: &Recording,
@@ -553,7 +614,7 @@ impl Archive {
         {
             return Err(OriginalError::Conflict);
         }
-        self.prepare(recording, track)?;
+        self.prepare_writer(recording, track)?;
         let dir = self.epoch(recording, track, false)?;
         let lock = dir.join("segment-writer.lock");
         if lock.try_exists().map_err(|_| OriginalError::Storage)? {
@@ -610,7 +671,7 @@ impl Archive {
         timing: Timing,
         mut progress: impl FnMut(CommitStage),
     ) -> Result<Segment> {
-        profile!(SealPrepare, self.prepare(recording, track))?;
+        profile!(SealPrepare, self.prepare_writer(recording, track))?;
         profile!(StagingSync, {
             io(staging.file.flush())?;
             io(staging.file.sync_all())
@@ -682,7 +743,7 @@ impl Archive {
             verify(&final_path, segment.byte_length, &segment.sha256)
         )?;
         progress(CommitStage::MediaPublished);
-        profile!(ReceiptPrepare, self.prepare(recording, track))?;
+        profile!(ReceiptPrepare, self.prepare_writer(recording, track))?;
         profile!(
             ReceiptPublish,
             immutable_json(&dir, &segment.receipt_name(), &segment)
@@ -1171,6 +1232,22 @@ pub(crate) fn verify(path: &Path, bytes: u64, hash: &str) -> Result<()> {
 }
 pub(crate) fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<T> {
     serde_json::from_slice(&read_json_bytes(path)?).map_err(|_| OriginalError::Invalid)
+}
+
+// The caller holds the recording or layout lock and has checked the old value.
+pub(crate) fn replace_recording(base: &Path, recording: &Recording) -> Result<()> {
+    let path = base.join("recording.json");
+    let data = serde_json::to_vec(recording).map_err(|_| OriginalError::Invalid)?;
+    let mut temporary = io(NamedTempFile::new_in(base))?;
+    io(temporary.write_all(&data))?;
+    io(temporary.as_file().sync_all())?;
+    let published = temporary.persist(&path).map_err(|_| OriginalError::Storage)?;
+    io(published.sync_all())?;
+    sync_directory(base)?;
+    if read_json::<Recording>(&path)? != *recording {
+        return Err(OriginalError::Conflict);
+    }
+    Ok(())
 }
 /// The same bounded bytes can be hashed and decoded without reopening a file
 /// between those operations. No allocation follows an untrusted file length.
