@@ -12,7 +12,8 @@ fn copy(
 }
 #[test]
 fn held_packets_keep_raw_acquisition_and_mark_only_presentation_as_held() {
-    let mut h = Harness::new(settings());
+    // Keep the last held packet below the limit after rounding both clock boundaries.
+    let mut h = Harness::with_span(settings(), 900);
     let mut source = h.source(settings());
     let (shared, mut originals) = fixture(&h.plan, settings(), 7);
     let image = copy(&shared, &mut originals, &h.plan, h.first(), 0);
