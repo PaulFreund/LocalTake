@@ -119,7 +119,7 @@ impl Source {
     }
     fn push_copy(&mut self, image: OriginalCopy, duration: u32) -> Result<()> {
         let at = image.info().presentation_us();
-        self.push_presentation(Arc::new(image), at, duration)
+        self.push_presentation(Arc::new(image), at, duration, None)
     }
     /// A held presentation keeps the exact same immutable acquisition proof.
     /// It never creates another source ordinal or changes raw SDK timestamps.
@@ -128,8 +128,9 @@ impl Source {
         image: Arc<OriginalCopy>,
         at: u64,
         duration: u32,
+        drain_deadline: Option<Instant>,
     ) -> Result<()> {
-        let result = self.push_presentation(image, at, duration);
+        let result = self.push_presentation(image, at, duration, drain_deadline);
         if let Err(error) = result {
             self.input.fail(error);
         }
@@ -140,6 +141,7 @@ impl Source {
         image: Arc<OriginalCopy>,
         at: u64,
         duration: u32,
+        drain_deadline: Option<Instant>,
     ) -> Result<()> {
         if self.done
             || image.settings() != self.config.settings
@@ -178,20 +180,41 @@ impl Source {
             return Err(Error::Input);
         }
         let next = info.clone();
-        let mut q = self.input.mailbox.queue.lock().unwrap();
-        if q.admission != Admission::Started || q.closing || q.fault.is_some() || !q.mac_screen_open
-        {
-            return Err(Error::State);
-        }
         let bytes = image.bytes().len();
         if bytes != self.input.mailbox.frame_bytes {
             return Err(Error::Input);
         }
-        if q.frames == MAX_FRAMES
-            || q.bytes
-                .checked_add(bytes)
-                .is_none_or(|n| n > MAX_QUEUED_BYTES)
-        {
+        let accepting = |q: &Queue| {
+            q.admission == Admission::Started
+                && !q.closing
+                && q.fault.is_none()
+                && q.mac_screen_open
+        };
+        let full = |q: &Queue| {
+            q.frames == MAX_FRAMES
+                || q.bytes
+                    .checked_add(bytes)
+                    .is_none_or(|n| n > MAX_QUEUED_BYTES)
+        };
+        let mut q = self.input.mailbox.queue.lock().unwrap();
+        if let Some(deadline) = drain_deadline {
+            // Stop can release several validated intervals at once, including
+            // UHD frames that each fill the writer queue. Only the original
+            // drain may wait for the consumer, with one deadline for the batch.
+            q = self
+                .input
+                .mailbox
+                .wake
+                .wait_timeout_while(q, deadline.saturating_duration_since(Instant::now()), |q| {
+                    accepting(q) && full(q)
+                })
+                .unwrap()
+                .0;
+        }
+        if !accepting(&q) {
+            return Err(Error::State);
+        }
+        if full(&q) {
             q.fault.get_or_insert(Error::Capacity);
             self.input.mailbox.wake.notify_one();
             self.input.mailbox.available.notify_waiters();

@@ -119,6 +119,27 @@ fn backdated_stop_before_an_already_presented_hold_stays_partial() {
     h.b.finish(false, frames);
 }
 #[test]
+fn stop_can_cut_a_recent_transition_that_was_already_seen_live() {
+    let mut h = H::new(220);
+    let preview = h.control.preview();
+    assert!(preview.set_enabled(true));
+    h.begin();
+    h.emit(10);
+    wait(|| preview.take().is_some());
+
+    // Let an acquisition after the coordinator's stop reach the live view
+    // before delivering the stop command to the original source.
+    let stop = h.b.stop.local_stop_ms();
+    wait(|| h.b.clock.now_ms() > stop + 2.);
+    h.emit(200);
+    wait(|| preview.take().is_some());
+    assert_eq!(h.stopped_at_planned_time(), Ok(()));
+
+    let frames = assert_intervals(&h);
+    assert_eq!(frames, 1);
+    assert!(h.b.finish(true, frames).complete);
+}
+#[test]
 fn delayed_sdk_retirement_never_extends_a_static_presentation_past_stop() {
     let mut h = H::new(1400);
     h.begin();

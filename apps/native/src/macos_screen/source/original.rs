@@ -313,6 +313,27 @@ fn work(c: &Arc<Context>, originals: &mut Originals, bound: &mut Bound) -> Resul
         .checked_add(Duration::from_secs(2))
         .ok_or(Error::Time)?;
     let mut delivery = delivery::Delivery::new(start_us);
+    let result = drive(c, originals, bound, &mut delivery, startup_end);
+    if result.is_err() {
+        let stop = c
+            .lock()
+            .original
+            .stop
+            .as_ref()
+            .and_then(|stop| us(stop.local_stop_ms()).ok());
+        // Previously qualified transitions are still useful as a partial
+        // original when the source fails before the lookahead elapses.
+        let _ = delivery.preserve_prefix(stop, bound);
+    }
+    result
+}
+fn drive(
+    c: &Arc<Context>,
+    originals: &mut Originals,
+    bound: &mut Bound,
+    delivery: &mut delivery::Delivery,
+    startup_end: Instant,
+) -> Result<()> {
     let mut running = false;
     loop {
         stop_due(c);
@@ -339,9 +360,10 @@ fn work(c: &Arc<Context>, originals: &mut Originals, bound: &mut Bound) -> Resul
         while let Some(frame) = originals.take()? {
             let image = crate::macos_screen::stream::original::OriginalCopy::new(&frame)?;
             let at = image.info().presentation_us();
+            let now = c.origin.elapsed();
             if native == Progress::Running {
                 let (low, high) = image.info().timing().local_bounds_ns();
-                let now = c.origin.elapsed().as_nanos();
+                let now = now.as_nanos();
                 if u128::from(low) + 1_000_000_000 < now || u128::from(high) > now + 5_000_000 {
                     #[cfg(test)]
                     eprintln!(
@@ -350,7 +372,8 @@ fn work(c: &Arc<Context>, originals: &mut Originals, bound: &mut Bound) -> Resul
                     return Err(Error::Time);
                 }
             }
-            delivery.frame(image, end, bound)?;
+            let now = u64::try_from(now.as_micros()).map_err(|_| Error::Time)?;
+            delivery.frame(image, now, end, bound)?;
             // Only a newly qualified in-window acquisition enters the live
             // observer. Shutdown drain and original playback holds do not.
             if native == Progress::Running && !reached && end.is_none_or(|end| at < end) {

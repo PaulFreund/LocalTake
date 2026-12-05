@@ -19,7 +19,7 @@ fn held_packets_keep_raw_acquisition_and_mark_only_presentation_as_held() {
     let durations = [250_000, 250_000, (h.end() - h.first() - 500_000) as u32];
     let mut at = h.first();
     for d in durations {
-        source.present(image.clone(), at, d).unwrap();
+        source.present(image.clone(), at, d, None).unwrap();
         at += u64::from(d);
     }
     source.source_done();
@@ -63,9 +63,9 @@ fn a_second_copy_with_equal_raw_facts_cannot_impersonate_the_held_image() {
     let frame = originals.take().unwrap().unwrap();
     let image = Arc::new(OriginalCopy::new(&frame).unwrap());
     let other = Arc::new(OriginalCopy::new(&frame).unwrap());
-    source.present(image, h.first(), 250_000).unwrap();
+    source.present(image, h.first(), 250_000, None).unwrap();
     assert_eq!(
-        source.present(other, h.first() + 250_000, 250_000),
+        source.present(other, h.first() + 250_000, 250_000, None),
         Err(worker::Error::Input)
     );
     drop(source);
@@ -79,7 +79,9 @@ fn held_admission_rejects_first_held_rewind_gap_and_oversized_interval() {
         let (shared, mut originals) = fixture(&h.plan, settings(), 7);
         let image = copy(&shared, &mut originals, &h.plan, h.first(), 0);
         if case > 0 {
-            source.present(image.clone(), h.first(), 250_000).unwrap();
+            source
+                .present(image.clone(), h.first(), 250_000, None)
+                .unwrap();
         }
         let (at, duration) = match case {
             0 => (h.first() + 1, 1),
@@ -88,7 +90,7 @@ fn held_admission_rejects_first_held_rewind_gap_and_oversized_interval() {
             _ => (h.first() + 250_000, 500_001),
         };
         assert_eq!(
-            source.present(image, at, duration),
+            source.present(image, at, duration, None),
             Err(worker::Error::Input)
         );
         drop(source);
@@ -105,13 +107,15 @@ fn an_older_image_cannot_resume_holding_after_a_new_acquisition() {
     let mut source = h.source(settings());
     let (shared, mut originals) = fixture(&h.plan, settings(), 7);
     let first = copy(&shared, &mut originals, &h.plan, h.first(), 0);
-    source.present(first.clone(), h.first(), 250_000).unwrap();
+    source
+        .present(first.clone(), h.first(), 250_000, None)
+        .unwrap();
     let second = copy(&shared, &mut originals, &h.plan, h.first() + 250_000, 1);
     source
-        .present(second, h.first() + 250_000, 250_000)
+        .present(second, h.first() + 250_000, 250_000, None)
         .unwrap();
     assert_eq!(
-        source.present(first, h.first() + 500_000, 250_000),
+        source.present(first, h.first() + 500_000, 250_000, None),
         Err(worker::Error::Input)
     );
     drop(source);

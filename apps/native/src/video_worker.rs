@@ -323,7 +323,7 @@ impl Mailbox {
             queue.fault.get_or_insert(Error::Interrupted);
         }
         queue.closing = true;
-        self.wake.notify_one();
+        self.wake.notify_all();
         self.available.notify_waiters();
     }
     fn next(&self) -> std::result::Result<Message, Option<Error>> {
@@ -334,6 +334,10 @@ impl Mailbox {
                     queue.frames -= 1;
                     queue.bytes -= frame.byte_len();
                     self.available.notify_waiters();
+                    #[cfg(any(target_os = "macos", test))]
+                    if self.mac_screen.is_some() {
+                        self.wake.notify_all();
+                    }
                 }
                 return Ok(message);
             }
@@ -350,6 +354,7 @@ impl Mailbox {
         queue.messages.clear();
         queue.frames = 0;
         queue.bytes = 0;
+        self.wake.notify_all();
         self.available.notify_waiters();
     }
 }
@@ -441,7 +446,7 @@ impl Input {
         let mut q = self.mailbox.queue.lock().unwrap();
         if !q.closing && matches!(q.admission, Admission::Prepared | Admission::Started) {
             q.fault.get_or_insert(error);
-            self.mailbox.wake.notify_one();
+            self.mailbox.wake.notify_all();
             self.mailbox.available.notify_waiters();
         }
     }
