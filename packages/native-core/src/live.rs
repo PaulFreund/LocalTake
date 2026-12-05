@@ -350,10 +350,7 @@ impl Video {
         if !self.current(generation) {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
-        if inner.generation == generation && inner.state.active {
-            inner.keyframe_pending = true;
-        }
+        self.inner.lock().unwrap().request_keyframe(generation);
     }
     fn take_keyframe_request(&self, id: Uuid, revision: u64) -> bool {
         let Ok(mut inner) = self.inner.try_lock() else {
@@ -366,6 +363,11 @@ impl Video {
     }
 }
 impl Inner {
+    fn request_keyframe(&mut self, generation: u64) {
+        if self.generation == generation && self.state.active {
+            self.keyframe_pending = true;
+        }
+    }
     fn clear(&mut self) {
         self.stamp.active.store(false, Ordering::Release);
         self.generation = self.generation.wrapping_add(1);
@@ -505,7 +507,7 @@ impl Subscription {
         self.needs_key = true;
     }
     fn take(&mut self) -> Option<Arc<Frame>> {
-        let inner = self.video.inner.lock().unwrap();
+        let mut inner = self.video.inner.lock().unwrap();
         if self.generation != inner.generation {
             self.generation = inner.generation;
             self.needs_key = true;
@@ -517,11 +519,19 @@ impl Subscription {
         {
             self.needs_key = true;
         }
-        let frame = inner
+        let Some(frame) = inner
             .frames
             .iter()
-            .find(|f| f.serial > self.serial && (!self.needs_key || f.key))?
-            .clone();
+            .find(|f| f.serial > self.serial && (!self.needs_key || f.key))
+            .cloned()
+        else {
+            if self.needs_key {
+                // This link withholds deltas until it has an IDR. A peer
+                // joining mid-stream may have no RTP to trigger feedback yet.
+                inner.request_keyframe(self.generation);
+            }
+            return None;
+        };
         self.serial = frame.serial;
         self.needs_key = false;
         Some(frame)

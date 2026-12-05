@@ -243,6 +243,7 @@ fn pause_replacement_drop_and_busy_state_invalidate_predictive_chains() {
 async fn subscriber_wakes_and_starts_only_at_a_fresh_key_picture() {
     let camera = Camera::default();
     camera.set_enabled(true);
+    let revision = camera.capture_revision().unwrap();
     let mut source = camera.source(&config()).unwrap();
     source.frame(1, true, &picture(true, 20));
     let mut states = camera.updates();
@@ -254,6 +255,7 @@ async fn subscriber_wakes_and_starts_only_at_a_fresh_key_picture() {
         "predictive frames do not wake room/UI status consumers"
     );
     assert!(peer.take().is_none());
+    assert!(source.take_keyframe_request(revision));
     let task = tokio::spawn(async move { peer.next().await.unwrap().at_us });
     tokio::task::yield_now().await;
     source.frame(3, true, &picture(true, 20));
@@ -264,4 +266,5 @@ async fn subscriber_wakes_and_starts_only_at_a_fresh_key_picture() {
             .unwrap(),
         3
     );
+    assert!(!camera.inner.lock().unwrap().keyframe_pending);
 }

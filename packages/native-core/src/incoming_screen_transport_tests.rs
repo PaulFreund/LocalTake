@@ -189,6 +189,147 @@ async fn negotiated_receiver_identity_keeps_screen_first_camera_second_separate_
 }
 
 #[tokio::test]
+async fn late_video_peer_receives_a_fresh_keyframe_for_each_native_slot() {
+    for offerer in [true, false] {
+        let camera = Camera::default();
+        let screen = Screen::default();
+        let feeds = [camera.feed(), screen.feed()];
+        let received = [Video::available(), Video::available()];
+        let peer = Uuid::new_v4();
+        let clock_link = Uuid::new_v4();
+        for feed in &feeds {
+            feed.set_enabled(true);
+        }
+        let revisions = feeds.each_ref().map(|feed| feed.capture_revision().unwrap());
+        let mut sources = feeds.each_ref().map(|feed| feed.source(&config()).unwrap());
+        for source in &mut sources {
+            source.frame(1, true, &picture(0x11));
+            let mut delta = picture(0x22);
+            delta[4] = 0x41;
+            source.frame(25_000, false, &delta);
+        }
+        let outgoing = crate::mesh::outputs(true, false, "late-video-sender");
+        let incoming = crate::mesh::outputs(true, false, "late-video-receiver");
+        let mut sender = Link::open_with_directions(
+            RTCConfigurationBuilder::new().build(),
+            media(&outgoing).await,
+            outgoing.clone(),
+            offerer,
+            "127.0.0.1:0".parse().unwrap(),
+            [Dir::Inactive, Dir::Sendonly, Dir::Sendonly],
+        )
+        .await
+        .unwrap();
+        let mut receiver = Link::open_with_directions(
+            RTCConfigurationBuilder::new().build(),
+            media(&incoming).await,
+            incoming,
+            !offerer,
+            "127.0.0.1:0".parse().unwrap(),
+            [Dir::Inactive, Dir::Recvonly, Dir::Recvonly],
+        )
+        .await
+        .unwrap();
+        let mut tasks = Vec::new();
+        let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
+            Duration::from_secs(8),
+            async {
+                if offerer {
+                    connect(&mut sender, &mut receiver).await;
+                } else {
+                    connect(&mut receiver, &mut sender).await;
+                }
+                let slots = sender.slots().unwrap();
+                let timing = [
+                    Track::new(outgoing[1].ssrcs().await[0], 90_000),
+                    Track::new(outgoing[2].ssrcs().await[0], 90_000),
+                ];
+                let joined = Instant::now();
+                for (i, feed) in feeds.iter().enumerate() {
+                    tasks.push(tokio::spawn(crate::live_rtp::send(
+                        feed.clone(), slots[i + 1].clone(), outgoing[i + 1].clone(), timing[i],
+                    ).map(|_| ())));
+                }
+                let mut tick = 1u64;
+                let mut ticks = tokio::time::interval(Duration::from_millis(25));
+                let mut requested = [None; 2];
+                let mut first = [None; 2];
+                loop {
+                    tokio::select! {
+                        _ = ticks.tick() => {
+                            tick += 1;
+                            for (i, feed) in received.iter().enumerate() {
+                                for batch in feed.take(feed.state().revision).unwrap() {
+                                    let Some(unit) = batch.unit else { continue };
+                                    if first[i].is_none() {
+                                        assert!(unit.key);
+                                        assert_eq!(Some(unit.timestamp), requested[i]);
+                                        assert!(unit.bytes.ends_with(&picture(0x30 + i as u8)[4..]));
+                                        first[i] = Some(unit.received.duration_since(joined));
+                                    }
+                                }
+                            }
+                            if let [Some(camera), Some(screen)] = first {
+                                assert!(camera.max(screen) < Duration::from_millis(800));
+                                println!("late-video offerer={offerer} camera={camera:?} screen={screen:?}");
+                                break;
+                            }
+                            for (i, source) in sources.iter_mut().enumerate() {
+                                // The encoder has no periodic IDR during this test.
+                                let key = source.take_keyframe_request(revisions[i]);
+                                if key {
+                                    assert!(requested[i].is_none(), "duplicate request for slot {i}");
+                                    requested[i] = Some(timing[i].timestamp(tick * 2_250));
+                                }
+                                let mut bytes = picture(0x30 + i as u8);
+                                if !key { bytes[4] = 0x41; }
+                                source.frame(tick * 25_000, key, &bytes);
+                            }
+                        },
+                        event = sender.next() => {
+                            if let Event::Candidate(candidate) = event.unwrap() {
+                                receiver.candidate(candidate).await.unwrap();
+                            }
+                        },
+                        event = receiver.next() => match event.unwrap() {
+                            Event::Candidate(candidate) => sender.candidate(candidate).await.unwrap(),
+                            Event::Track(track) => {
+                                let i = match receiver.remote_slot(&track).await.unwrap() {
+                                    MediaSlot::Camera => 0,
+                                    MediaSlot::Screen => 1,
+                                    _ => panic!("unexpected media role"),
+                                };
+                                tasks.push(tokio::spawn(crate::incoming_video_rtp::receive_role(
+                                    received[i].clone(), peer, clock_link, track, i == 1, None,
+                                )));
+                            },
+                            _ => {}
+                        },
+                    }
+                }
+            },
+        )).catch_unwind().await;
+        for feed in &feeds {
+            feed.set_enabled(false);
+        }
+        for feed in &received {
+            feed.close();
+        }
+        sender.close().await.unwrap();
+        receiver.close().await.unwrap();
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!("late video loopback deadline, offerer={offerer}"),
+            Err(error) => std::panic::resume_unwind(error),
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_pli_recovers_the_lost_video_slot_while_audio_and_other_video_continue() {
     for (lost, offerer) in [(0, true), (1, false), (0, false), (1, true)] {
         let camera = Camera::default();
