@@ -1108,6 +1108,9 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
                     let status = match source.state {
                         SourceState::Recording => "läuft",
                         SourceState::Finalizing => "wird gesichert",
+                        SourceState::Saved if state.recorder.phase == Phase::Recording => {
+                            "lokal gesichert"
+                        }
                         SourceState::Saved => "vollständig",
                         SourceState::Partial => "Teilbestand",
                         SourceState::Failed => "fehlgeschlagen",
@@ -1171,7 +1174,16 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         if sources.is_empty() {
             String::new()
         } else {
-            clock(sources.iter().map(|s| s.saved_seconds).fold(f64::MAX, f64::min))
+            let saved = sources
+                .iter()
+                .filter(|s| {
+                    phase != 2 || s.state != localtake_native_core::originals::SourceState::Saved
+                })
+                .map(|s| s.saved_seconds)
+                .reduce(f64::min);
+            clock(
+                saved.unwrap_or_else(|| sources.iter().map(|s| s.saved_seconds).fold(0., f64::max)),
+            )
         }
         .into(),
     );

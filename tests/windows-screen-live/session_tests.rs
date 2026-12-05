@@ -161,6 +161,7 @@ fn synthetic_choices() -> Selection {
     {
         let mut c = selection.lock().unwrap();
         c.entries.push(Choice {
+            windows_slot: None,
             android_camera: None,
             mac_input: None,
             macos_camera: None,
@@ -181,6 +182,7 @@ fn synthetic_choices() -> Selection {
             },
         });
         c.entries.push(Choice {
+            windows_slot: None,
             android_camera: None,
             mac_input: None,
             macos_camera: None,

@@ -234,8 +234,10 @@ impl DeviceUi {
     /// Windows room between takes: cameras/microphones may be added (see
     /// Choices::devices_in_room).
     fn room_devices(&self, app: &StudioWindow) -> bool {
+        app.get_recording_phase() == 0 && self.room_device_selection(app)
+    }
+    fn room_device_selection(&self, app: &StudioWindow) -> bool {
         !self.closing.get()
-            && app.get_recording_phase() == 0
             && !app.get_devices_busy()
             && !app.get_screen_handover_pending()
             && self.selection.lock().unwrap().devices_in_room()
@@ -270,6 +272,7 @@ impl DeviceUi {
             || app.get_devices_busy()
             || app.get_screen_handover_pending()
             || !devices::source_selection_supported(kind)
+            || (app.get_recording_phase() != 0 && self.selection.lock().unwrap().devices_in_room())
         {
             return;
         }
@@ -703,7 +706,9 @@ pub(crate) fn bind_with_playback(
         let (Some(state), Some(app)) = (weak_state.upgrade(), weak_app.upgrade()) else {
             return;
         };
-        if !state.editable(&app) {
+        let room_removal =
+            matches!(app.get_recording_phase(), 0 | 2) && state.room_device_selection(&app);
+        if !(state.editable(&app) || room_removal) {
             return;
         }
         if let Ok(index) = usize::try_from(index) {

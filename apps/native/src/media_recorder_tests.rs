@@ -260,7 +260,7 @@ async fn source_replacement_pins_preparation_keeps_final_closed_channel_intent_a
     plan.desired = Arc::new(vec![last[1].clone()]);
     assert_eq!(plan.pin().is_some(), cfg!(windows));
     plan.desired = Arc::new(Vec::new());
-    assert!(plan.pin().is_none());
+    assert_eq!(plan.pin().is_some(), cfg!(windows));
     let invalid = Arc::new(vec![first[1].clone(), first[0].clone()]);
     let (_, rx) = watch::channel(invalid);
     assert!(SourcePlan::new((*first).clone(), Some(rx)).is_none());
@@ -493,6 +493,63 @@ async fn drop_joins_every_source_before_shared_writer_completion() {
         .unwrap();
     assert!(ended.load(Ordering::Acquire));
     assert!(path.exists());
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn shared_stop_signals_the_remaining_source_while_an_explicit_removal_is_joining() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = Arc::new(Archive::open(root.path()).unwrap());
+    let (_, plan, start, stop) = plans();
+    let completion = root
+        .path()
+        .join("local")
+        .join(plan.recording_id().to_string())
+        .join(plan.participant_id().to_string())
+        .join("completion.json");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let remaining_stopped = Arc::new(AtomicBool::new(false));
+    let mut take = held_take(
+        archive.clone(),
+        plan.clone(),
+        gate.clone(),
+        remaining_stopped.clone(),
+    )
+    .await;
+    take.start(start).unwrap();
+    take.recording = true;
+    let retained = [take.slots[1].spec.clone()];
+    let removed = take.remove_absent_devices(&retained);
+    let (updates, state) = watch::channel(RecorderSnapshot::default());
+
+    let pending = tokio::time::timeout(
+        Duration::from_millis(20),
+        take.finish(&updates, Some(stop), String::new(), true),
+    )
+    .await
+    .is_err();
+    let healthy_signaled = tokio::time::timeout(Duration::from_secs(2), async {
+        while !remaining_stopped.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let unpublished = !completion.exists();
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    take.finish(&updates, None, String::new(), true).await;
+
+    assert!(removed && pending && healthy_signaled && unpublished);
+    assert_eq!(state.borrow().phase, Phase::Finished);
+    let report = archive
+        .scan(plan.recording_id(), plan.participant_id())
+        .unwrap();
+    assert_eq!(report.recording.track_windows.len(), 1);
+    assert_eq!(
+        report.recording.track_windows[0].track_id,
+        report.recording.track_ids[0]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

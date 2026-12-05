@@ -459,6 +459,7 @@ export component StudioWindow inherits Window {
     // between takes; the next take pins the new layout (Paul 04.12.).
     in property <bool> room-devices-supported;
     private property <bool> room-devices: root.room-devices-supported && root.in-room && root.connected && root.recording-phase == 0;
+    private property <bool> room-remove-devices: root.room-devices-supported && root.in-room && (root.recording-phase == 0 || root.recording-phase == 2);
     in property <bool> can-prepare;
     in property <bool> can-stop;
     in property <string> recording-status;
@@ -2042,7 +2043,7 @@ export component StudioWindow inherits Window {
                                     padding: 12px;
                                     spacing: 12px;
                                     alignment: start;
-                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone zwischen den Aufnahmen änderbar; sie gelten ab der nächsten Aufnahme. Aufnahmeordner nach dem Verlassen." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
+                                    if root.source-choice-locked && root.in-room: Paragraph { text: root.room-devices-supported ? "Kameras und Mikrofone können im laufenden Take entfernt werden. Neue Geräte gelten ab der nächsten Aufnahme. Aufnahmeordner nach dem Verlassen änderbar." : "Gerätewahl und Aufnahmeordner nach dem Verlassen änderbar."; color: Theme.muted; }
                                     if root.setup-section == 0: Card { title: "Aufnahmequalität"; has-icon: true; icon: @image-url("icons/circle.svg");
                             HorizontalLayout {
                                 spacing: 8px;
@@ -2151,7 +2152,11 @@ export component StudioWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     alignment: center;
-                                    IconButton { icon: @image-url("icons/x.svg"); label: "Entfernen"; enabled: !root.source-choice-locked && !root.devices-busy; clicked => { root.remove-source(index); } }
+                                    IconButton {
+                                        icon: @image-url("icons/x.svg"); label: "Entfernen";
+                                        enabled: !root.devices-busy && (!root.source-choice-locked || (root.room-remove-devices && (root.source-is-camera[index] || (index < root.source-is-microphone.length && root.source-is-microphone[index]))));
+                                        clicked => { root.remove-source(index); }
+                                    }
                                 }
                             }
                             if root.camera-count > 1 || root.microphone-count > 1: Hint { text: "„Live“ geht an die anderen im Raum; „Nur Aufnahme“ wird nur aufgezeichnet. Pro Art ist eine Quelle live."; }

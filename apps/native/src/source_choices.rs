@@ -34,6 +34,8 @@ mod macos_screen;
 
 pub(crate) type Selection = Arc<Mutex<Choices>>;
 struct Choice {
+    #[cfg(windows)]
+    windows_slot: Option<usize>,
     #[cfg(any(target_os = "android", test))]
     android_camera: Option<super::android_camera::Camera>,
     #[cfg(any(target_os = "macos", test))]
@@ -52,6 +54,10 @@ struct Choice {
 #[derive(Default)]
 pub(crate) struct Choices {
     entries: Vec<Choice>,
+    #[cfg(windows)]
+    next_camera_slot: usize,
+    #[cfg(windows)]
+    next_microphone_slot: usize,
     #[cfg(any(target_os = "android", test))]
     android_screen: Option<android_screen::Choice>,
     #[cfg(any(target_os = "macos", test))]
@@ -170,6 +176,15 @@ impl Drop for Consent {
         }
         choices.active_audio = None;
         choices.active_sources = None;
+        #[cfg(windows)]
+        {
+            if !choices.has_camera() {
+                choices.original_video_mute.store(false, Ordering::Release);
+            }
+            if !choices.has_microphone() {
+                choices.original_audio_mute.store(false, Ordering::Release);
+            }
+        }
         #[cfg(any(target_os = "android", test))]
         if let Some(choice) = &mut choices.android_screen {
             choice.closed = true;
@@ -309,11 +324,7 @@ impl Choices {
             false
         }
     }
-    /// Windows (Paul 04.12. "warum kann ich hier keine Kamera hinzufügen"):
-    /// an open room may add or replace cameras and microphones between takes,
-    /// staged like the screen share; the recorder re-pins its layout at the
-    /// next preparation and a running take keeps its own sources (the caller
-    /// offers this only while no take runs).
+    /// An open Windows room owns revisions to its camera/microphone selection.
     pub(crate) fn devices_in_room(&self) -> bool {
         self.screen_in_room()
     }
@@ -369,6 +380,8 @@ impl Choices {
             _ => unreachable!(),
         };
         Ok(Choice {
+            #[cfg(windows)]
+            windows_slot: None,
             #[cfg(any(target_os = "android", test))]
             android_camera: None,
             #[cfg(any(target_os = "macos", test))]
@@ -422,7 +435,20 @@ impl Choices {
             return Err(format!("Höchstens {MAX_TRACKS} Aufnahmequellen freigeben."));
         }
         let first = !self.entries.iter().any(|s| s.kind == kind);
-        self.entries.push(Self::choice(kind, id, label)?);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut entry = Self::choice(kind, id, label)?;
+        #[cfg(windows)]
+        {
+            // A new choice never reuses a removed slot while the recorder
+            // may still have the older layout pinned.
+            let next = match kind {
+                Kind::Camera => &mut self.next_camera_slot,
+                _ => &mut self.next_microphone_slot,
+            };
+            *next += 1;
+            entry.windows_slot = Some(*next);
+        }
+        self.entries.push(entry);
         self.chosen_for_room(kind, first);
         // Only Windows rooms reach this (devices_in_room); publish inline,
         // publish_sources exists for Windows only.
@@ -494,7 +520,13 @@ impl Choices {
         }
         let was_live = self.live_id(kind) == Some(self.entries[index].id.as_str());
         let new_id = id.clone();
-        self.entries[index] = Self::choice(kind, id, label)?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut entry = Self::choice(kind, id, label)?;
+        #[cfg(windows)]
+        {
+            entry.windows_slot = old.windows_slot;
+        }
+        self.entries[index] = entry;
         // The replacement keeps the row's live role.
         if was_live {
             match kind {
@@ -509,7 +541,17 @@ impl Choices {
         Ok(())
     }
     pub(crate) fn remove(&mut self, index: usize) -> Result<(), String> {
-        self.editable()?;
+        #[cfg(windows)]
+        let room_device = self.devices_in_room()
+            && self
+                .entries
+                .get(index)
+                .is_some_and(|entry| entry.windows_slot.is_some());
+        #[cfg(not(windows))]
+        let room_device = false;
+        if !room_device {
+            self.editable()?;
+        }
         #[cfg(any(target_os = "android", test))]
         if index == self.entries.len()
             && let Some(choice) = &self.android_screen
@@ -530,16 +572,39 @@ impl Choices {
             self.screen.take();
             self.screen_requested = false;
         }
-        if index < self.entries.len() {
+        if let Some(entry) = self.entries.get(index) {
+            if room_device && self.live_id(entry.kind) == Some(entry.id.as_str()) {
+                match entry.kind {
+                    Kind::Camera => {
+                        if let Some(live) = &self.active_live {
+                            live.set_enabled(false);
+                        }
+                    }
+                    Kind::Input => {
+                        if let Some(live) = &self.active_audio {
+                            live.set_enabled(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             self.entries.remove(index);
         }
         if !self.has_camera() {
             self.live_requested = false;
-            self.original_video_mute.store(false, Ordering::Release);
+            if !room_device {
+                self.original_video_mute.store(false, Ordering::Release);
+            }
         }
         if !self.has_microphone() {
             self.audio_requested = false;
-            self.original_audio_mute.store(false, Ordering::Release);
+            if !room_device {
+                self.original_audio_mute.store(false, Ordering::Release);
+            }
+        }
+        #[cfg(windows)]
+        if room_device {
+            self.publish_sources();
         }
         Ok(())
     }
@@ -914,15 +979,17 @@ impl Choices {
         let mut labels: Vec<String> = self
             .entries
             .iter()
-            .map(|e| match e.kind {
-                Kind::Camera => {
-                    video += 1;
-                    format!("Kamera {video}")
+            .map(|e| {
+                let (kind, next) = match e.kind {
+                    Kind::Camera => ("Kamera", &mut video),
+                    _ => ("Mikrofon", &mut audio),
+                };
+                *next += 1;
+                #[cfg(windows)]
+                if let Some(slot) = e.windows_slot {
+                    return format!("{kind} {slot}");
                 }
-                _ => {
-                    audio += 1;
-                    format!("Mikrofon {audio}")
-                }
+                format!("{kind} {next}")
             })
             .collect();
         #[cfg(windows)]
@@ -970,14 +1037,14 @@ impl Choices {
         Ok(())
     }
     pub(crate) fn specs(&self) -> Vec<Spec> {
-        let (mut video, mut audio) = (0, 0);
         let (live_camera, live_microphone) =
             (self.live_id(Kind::Camera), self.live_id(Kind::Input));
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut specs: Vec<_> = self
             .entries
             .iter()
-            .map(|s| {
+            .zip(self.track_labels())
+            .map(|(s, label)| {
                 // Generic stable-per-layout labels in metadata/room status. Friendly
                 // device names and endpoint IDs stay in the local selection UI.
                 match s.spec.clone() {
@@ -990,20 +1057,16 @@ impl Choices {
                         #[cfg(test)]
                         codec,
                         ..
-                    } => {
-                        video += 1;
-                        Spec::IosCamera {
-                            source,
-                            live_source: live_source
-                                .filter(|_| live_camera == Some(s.id.as_str())),
-                            settings,
-                            orientation,
-                            label: format!("Kamera {video}"),
-                            #[cfg(test)]
-                            codec,
-                        }
-                        .with_original_mute(self.original_video_mute.clone())
+                    } => Spec::IosCamera {
+                        source,
+                        live_source: live_source.filter(|_| live_camera == Some(s.id.as_str())),
+                        settings,
+                        orientation,
+                        label,
+                        #[cfg(test)]
+                        codec,
                     }
+                    .with_original_mute(self.original_video_mute.clone()),
                     #[cfg(any(target_os = "macos", test))]
                     Spec::MacCamera {
                         source,
@@ -1013,14 +1076,13 @@ impl Choices {
                         codec,
                         ..
                     } => {
-                        video += 1;
                         Spec::MacCamera {
                             source,
                             // Only the chosen live camera carries a live factory.
                             live_source: live_source
                                 .filter(|_| live_camera == Some(s.id.as_str())),
                             settings,
-                            label: format!("Kamera {video}"),
+                            label,
                             #[cfg(test)]
                             codec,
                         }
@@ -1032,14 +1094,13 @@ impl Choices {
                         settings,
                         ..
                     } => {
-                        video += 1;
                         Spec::Video {
                             source,
                             // Only the chosen live camera carries a live factory.
                             live_source: live_source
                                 .filter(|_| live_camera == Some(s.id.as_str())),
                             settings,
-                            label: format!("Kamera {video}"),
+                            label,
                         }
                         .with_original_mute(self.original_video_mute.clone())
                     }
@@ -1047,16 +1108,12 @@ impl Choices {
                         source,
                         live_source,
                         ..
-                    } => {
-                        audio += 1;
-                        Spec::Audio {
-                            source,
-                            live_source: live_source
-                                .filter(|_| live_microphone == Some(s.id.as_str())),
-                            label: format!("Mikrofon {audio}"),
-                        }
-                        .with_original_mute(self.original_audio_mute.clone())
+                    } => Spec::Audio {
+                        source,
+                        live_source: live_source.filter(|_| live_microphone == Some(s.id.as_str())),
+                        label,
                     }
+                    .with_original_mute(self.original_audio_mute.clone()),
                     #[cfg(windows)]
                     Spec::Screen { source, label } => Spec::Screen { source, label },
                     #[cfg(any(target_os = "macos", test))]
@@ -1260,7 +1317,7 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    fn open_room_stages_screen_and_device_additions_and_never_drops_its_last_source() {
+    fn open_room_updates_devices_until_only_the_room_remains() {
         let selection: Selection = Default::default();
         selection
             .lock()
@@ -1271,26 +1328,46 @@ mod tests {
         let (_, mut consent) = freeze(selection.clone()).unwrap();
         let screen = localtake_native_core::live::Screen::default();
         consent.bind_screen(screen.clone());
+        let audio = localtake_native_core::live_audio::Audio::default();
+        consent.bind_audio(audio.clone());
         let updates = consent.source_updates();
         let mut c = selection.lock().unwrap();
         assert!(c.locked() && c.screen_in_room() && c.devices_in_room());
-        // Paul 04.12.: a camera added in the room is staged for the next
-        // take (published at once, first camera goes live); removal stays
-        // locked so the room never loses a pinned source mid-session.
-        c.add(Kind::Camera, "camera-a".into(), "Camera A".into()).unwrap();
+        // A camera added in the room is published immediately and can also
+        // be removed by publishing a layout with the remaining devices.
+        let microphone = updates.borrow()[0].label().to_owned();
+        c.add(Kind::Camera, "camera-a".into(), "Camera A".into())
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         assert_eq!(updates.borrow().len(), 2);
+        let first_camera = updates.borrow()[1].label().to_owned();
         assert!(c.live_requested());
-        assert_eq!(c.live_labels(), (Some("Microphone A".into()), Some("Camera A".into())));
-        assert!(c.remove(1).is_err());
+        assert_eq!(
+            c.live_labels(),
+            (Some("Microphone A".into()), Some("Camera A".into()))
+        );
+        c.remove(1).unwrap();
+        let remaining = updates.borrow().clone();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].label(), microphone);
         // Ending a share (none here) republishes the same complete layout.
         c.set_screen(None).unwrap();
         assert!(updates.has_changed().unwrap());
-        assert_eq!(updates.borrow().len(), 2);
+        assert_eq!(updates.borrow().len(), 1);
         assert!(!screen.state().enabled);
         // Live share needs an admitted screen, also inside the room.
         assert!(c.choose_screen_live(true).is_err());
         assert!(!screen.state().allowed);
+        c.add(Kind::Camera, "camera-b".into(), "Camera B".into())
+            .unwrap();
+        assert_ne!(updates.borrow()[1].label(), first_camera);
+        assert!(audio.state().enabled);
+        c.toggle_original_mute(Kind::Input).unwrap();
+        c.remove(0).unwrap();
+        assert!(!audio.state().enabled);
+        assert!(c.original_muted(Kind::Input));
+        c.remove(0).unwrap();
+        assert!(updates.borrow().is_empty());
         drop(c);
         drop(consent);
         assert!(!selection.lock().unwrap().screen_in_room());
@@ -1508,7 +1585,7 @@ mod tests {
         assert_eq!(frozen.len(), 2);
     }
     #[test]
-    fn actual_room_consent_lock_prevents_mutation_before_or_after_ui_snapshots() {
+    fn actual_room_consent_lock_enforces_the_platforms_source_policy() {
         let selection: Selection = Default::default();
         selection
             .lock()
@@ -1522,12 +1599,11 @@ mod tests {
             let mut choices = selection.lock().unwrap();
             assert!(choices.locked());
             assert!(choices.clear().is_err());
-            assert!(choices.remove(0).is_err());
+            let removed = choices.remove(0);
             let added = choices.add(Kind::Input, "other".into(), "Other".into());
-            // Windows rooms stage added devices for the next take (Paul
-            // 04.12.); other platforms keep their room-bound sources.
+            assert_eq!(removed.is_ok(), cfg!(windows));
             assert_eq!(added.is_ok(), cfg!(windows));
-            assert_eq!(choices.len(), if cfg!(windows) { 2 } else { 1 });
+            assert_eq!(choices.len(), 1);
         }
         drop(guard);
         assert!(!selection.lock().unwrap().locked());

@@ -32,6 +32,8 @@ impl Choices {
             return Err("Bisherige Mac-Kamera zuerst entfernen oder ersetzen.".into());
         }
         let entry = Choice {
+            #[cfg(windows)]
+            windows_slot: None,
             #[cfg(any(target_os = "macos", test))]
             mac_input: None,
             #[cfg(any(target_os = "android", test))]

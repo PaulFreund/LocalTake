@@ -170,6 +170,8 @@ impl Choices {
             return Err(format!("Höchstens {MAX_TRACKS} Aufnahmequellen freigeben."));
         }
         let choice = Choice {
+            #[cfg(windows)]
+            windows_slot: None,
             #[cfg(any(target_os = "android", test))]
             android_camera: None,
             #[cfg(any(target_os = "macos", test))]

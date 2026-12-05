@@ -174,12 +174,14 @@ async fn periodic_clock_finalizer_coalesces_and_joins_last_accepted_metadata_bef
     owner.request(End {
         sources: vec![],
         timing: None,
+        track_windows: vec![],
         issues: vec!["Synthetic metadata-only fixture".into()],
     });
     assert!(!owner.observe_clock(&plan, sample(&clock, &plan, 1101.)));
     owner.request(End {
         sources: vec![],
         timing: None,
+        track_windows: vec![],
         issues: vec!["must not replace the accepted end".into()],
     });
     assert!(
@@ -296,6 +298,7 @@ async fn periodic_clock_finalizer_reports_storage_conflict_and_preserves_every_e
     owner.request(End {
         sources: vec![],
         timing: None,
+        track_windows: vec![],
         issues: vec![],
     });
     let report = owner.join().await.unwrap();

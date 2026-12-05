@@ -6,7 +6,7 @@ use localtake_native_core::{
     PreparedTake, StartedTake, StoppedTake,
     originals::{
         Archive, CaptureWindow, Completion, MeasuredClock, OriginalError, Recording, Report,
-        SourceState, SourceStatus, Track,
+        SourceState, SourceStatus, Track, TrackWindow,
     },
 };
 use std::{
@@ -240,6 +240,7 @@ impl Worker {
 pub(crate) struct End {
     pub(crate) sources: Vec<SourceStatus>,
     pub(crate) timing: Option<CaptureWindow>,
+    pub(crate) track_windows: Vec<TrackWindow>,
     pub(crate) issues: Vec<String>,
 }
 #[derive(Default)]
@@ -385,7 +386,7 @@ impl Finalizer {
                 .ok_or(Error::State)?
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let report = archive
-                    .finish(
+                    .finish_with_track_windows(
                         &recording,
                         &Completion {
                             format_version: 1,
@@ -396,6 +397,7 @@ impl Finalizer {
                             issues: end.issues,
                             timing: end.timing,
                         },
+                        &end.track_windows,
                     )
                     .map_err(Error::Archive);
                 #[cfg(test)]
@@ -487,6 +489,7 @@ pub(crate) struct Take {
     started: Option<StartedTake>,
     closing: bool,
     timing: Option<CaptureWindow>,
+    source_stops: Vec<Option<f64>>,
     issues: Vec<String>,
     failures: Vec<Option<String>>,
     final_sources: Option<Vec<SourceStatus>>,
@@ -658,6 +661,7 @@ impl Take {
             started: None,
             closing: false,
             timing: None,
+            source_stops: vec![None; specs.len()],
             issues: Vec::new(),
             failures: vec![None; specs.len()],
             final_sources: None,
@@ -1024,25 +1028,54 @@ impl Take {
         }
         self.finalizer.observe_clock(&self.plan, sample)
     }
+    pub(crate) fn source_cutoff(&self) -> Result<StoppedTake> {
+        self.started
+            .as_ref()
+            .ok_or(Error::State)?
+            .stop_source_at(std::time::Instant::now())
+            .map_err(|_| Error::State)
+    }
+    pub(crate) fn stop_source(&mut self, index: usize, stop: StoppedTake) -> Result<()> {
+        if self.closing || !self.matches_stop(&stop) {
+            return Err(Error::State);
+        }
+        let ended = self.source_stops.get_mut(index).ok_or(Error::Input)?;
+        if ended.is_none() {
+            let end = stop.local_stop_ms();
+            self.inputs[index].stop(stop)?;
+            *ended = Some(end);
+            self.workers[index].request_close();
+        }
+        Ok(())
+    }
+    fn matches_stop(&self, stop: &StoppedTake) -> bool {
+        self.started.as_ref().is_some_and(|s| {
+            s.prepared().token() == stop.started().prepared().token()
+                && s.local_start_ms() == stop.started().local_start_ms()
+                && s.server_start_ms() == stop.started().server_start_ms()
+        })
+    }
+    fn window_for(&self, index: usize, mut window: CaptureWindow) -> CaptureWindow {
+        if let Some(stop) = self.source_stops[index] {
+            window.stop_ms = window.stop_ms.min(stop).max(window.start_ms);
+        }
+        window
+    }
     fn begin_close(&mut self, stop: Option<StoppedTake>) {
         if self.closing {
             return;
         }
         self.closing = true;
-        let valid = stop.filter(|stop| {
-            self.started.as_ref().is_some_and(|s| {
-                s.prepared().token() == stop.started().prepared().token()
-                    && s.local_start_ms() == stop.started().local_start_ms()
-                    && s.server_start_ms() == stop.started().server_start_ms()
-            })
-        });
+        let valid = stop.filter(|stop| self.matches_stop(stop));
         if let Some(stop) = valid {
             self.timing = Some(CaptureWindow {
                 start_ms: stop.started().local_start_ms(),
                 stop_ms: stop.local_stop_ms(),
             });
-            for input in &self.inputs {
-                if let Err(error) = input.stop(stop.clone()) {
+            for (index, input) in self.inputs.iter().enumerate() {
+                if self.source_stops[index].is_none()
+                    && let Err(error) = input.stop(stop.clone())
+                {
                     self.issues.push(error.to_string());
                 }
             }
@@ -1087,9 +1120,23 @@ impl Take {
                 issues.push(error.clone());
             }
         }
+        let mut track_windows = Vec::new();
+        if let Some(window) = self.timing {
+            for (index, track) in self.tracks.iter().enumerate() {
+                if self.source_stops[index].is_some() {
+                    let window = self.window_for(index, window);
+                    track_windows.push(TrackWindow {
+                        track_id: track.track_id,
+                        start_ms: window.start_ms,
+                        stop_ms: window.stop_ms,
+                    });
+                }
+            }
+        }
         End {
             sources,
             timing: self.timing,
+            track_windows,
             issues,
         }
     }
@@ -1112,6 +1159,15 @@ impl Take {
                 if source.state != SourceState::Saved {
                     continue;
                 }
+                let window = report
+                    .recording
+                    .track_windows
+                    .iter()
+                    .find(|t| t.track_id == source.track_id)
+                    .map_or(window, |t| CaptureWindow {
+                        start_ms: t.start_ms,
+                        stop_ms: t.stop_ms,
+                    });
                 let tracks = report
                     .tracks
                     .iter()

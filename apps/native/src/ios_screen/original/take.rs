@@ -353,6 +353,7 @@ impl<B: Backend> Take<B> {
             finalizer.request(End {
                 sources: vec![source],
                 timing,
+                track_windows: vec![],
                 issues,
             });
             self.submitted = true;

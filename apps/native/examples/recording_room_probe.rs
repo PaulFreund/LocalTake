@@ -655,6 +655,18 @@ async fn probe(
                 }
                 continue;
             }
+            Some("removeSource") => {
+                let index = value["index"].as_u64().ok_or("source index required")? as usize;
+                let sources = source_switch.lock().unwrap();
+                let (sender, _) = sources.as_ref().ok_or("no active recorder fixture")?;
+                let mut next = (**sender.borrow()).clone();
+                if index >= next.len() {
+                    return Err("source index outside the fixture layout".into());
+                }
+                next.remove(index);
+                sender.send_replace(Arc::new(next));
+                continue;
+            }
             Some("originalMute") => {
                 original_audio_mute.store(
                     value["audio"].as_bool().ok_or("audio mask required")?,

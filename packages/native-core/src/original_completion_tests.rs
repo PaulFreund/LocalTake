@@ -115,6 +115,52 @@ fn capture_owner_blocks_finalization_between_writers_and_cannot_reopen_a_complet
     );
 }
 #[test]
+fn finishing_an_intentionally_removed_source_seals_only_the_expected_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    let (r, t, segment, mut c) = one_second(&archive);
+    c.timing.as_mut().unwrap().stop_ms = 3000.0;
+    let window = TrackWindow {
+        track_id: t.track_id,
+        start_ms: 0.0,
+        stop_ms: 1000.0,
+    };
+    let media = epoch(dir.path(), &r, &t).join(&segment.file_name);
+    let bytes = fs::read(&media).unwrap();
+    let capture = archive.capture_lease(&r).unwrap();
+    assert_eq!(
+        archive.finish_with_track_windows(&r, &c, &[window]).err(),
+        Some(OriginalError::Busy)
+    );
+    drop(capture);
+    let report = archive
+        .finish_with_track_windows(&r, &c, &[window])
+        .unwrap();
+    assert!(
+        report.complete && report.coverage_verified,
+        "{:?}",
+        report.issues
+    );
+    assert_eq!(report.recording.track_windows, vec![window]);
+    assert_eq!(report.segments, vec![segment]);
+    assert_eq!(fs::read(media).unwrap(), bytes);
+    assert!(
+        archive
+            .finish_with_track_windows(&r, &c, &[window])
+            .unwrap()
+            .complete
+    );
+    let changed = TrackWindow {
+        stop_ms: 1100.0,
+        ..window
+    };
+    assert_eq!(
+        archive.finish_with_track_windows(&r, &c, &[changed]).err(),
+        Some(OriginalError::Conflict)
+    );
+    assert_eq!(archive.finish(&r, &c).err(), Some(OriginalError::Conflict));
+}
+#[test]
 fn wrong_source_counts_bytes_duration_kind_or_error_keep_a_stop_partial() {
     for case in 0..7 {
         let dir = tempfile::tempdir().unwrap();

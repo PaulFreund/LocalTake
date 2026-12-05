@@ -33,7 +33,12 @@ fn rows(app: &StudioWindow, selection: &Selection) -> Vec<OwnSourceRow> {
                     Some(_) => 1,
                     None => 2,
                 },
-                live: is_live,
+                live: is_live
+                    && match kind {
+                        Some(Kind::Camera) => app.get_live_enabled(),
+                        Some(Kind::Input) => app.get_audio_enabled(),
+                        _ => false,
+                    },
                 has_frame: false,
                 image: Image::default(),
                 note: Default::default(),
@@ -56,8 +61,10 @@ fn rows(app: &StudioWindow, selection: &Selection) -> Vec<OwnSourceRow> {
                     }
                 }
                 Some(_) => {
-                    row.note = if is_live {
+                    row.note = if row.live {
                         "Wird live gesendet".into()
+                    } else if is_live {
+                        "Live-Audio pausiert".into()
                     } else {
                         "Wird nur aufgenommen".into()
                     };

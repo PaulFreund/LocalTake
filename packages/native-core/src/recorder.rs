@@ -256,6 +256,23 @@ impl StartedTake {
     pub fn server_start_ms(&self) -> f64 {
         self.server_start_ms
     }
+    /// An explicit local source removal has its own cutoff on the take's
+    /// monotonic clock. This does not authorize stopping the shared take.
+    pub fn stop_source_at(&self, at: Instant) -> Result<StoppedTake> {
+        let local_stop_ms = at
+            .checked_duration_since(self.prepared.origin)
+            .ok_or(RecorderError::Timing)?
+            .as_secs_f64()
+            * 1000.;
+        let local_stop_ms = local_stop_ms.max(self.local_start_ms);
+        if !valid_time(local_stop_ms) {
+            return Err(RecorderError::Timing);
+        }
+        Ok(StoppedTake {
+            started: self.clone(),
+            local_stop_ms,
+        })
+    }
     pub fn stop(
         &self,
         recording_id: Uuid,

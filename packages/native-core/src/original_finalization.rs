@@ -1,12 +1,14 @@
 use crate::{
     original_format::{JS_INTEGER, bounded, valid_time},
     originals::{
-        Archive, Kind, OriginalError as Error, Recording, Report, Result, immutable_json, read_json,
+        Archive, Kind, OriginalError as Error, Recording, Report, Result, TrackWindow,
+        immutable_json, io, read_json, sync_directory,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    io::Write,
     path::Path,
 };
 use uuid::Uuid;
@@ -122,13 +124,42 @@ impl Archive {
     /// holds a recording lease, so finalization cannot overtake pending I/O.
     /// A marker is evidence of the attempted stop, not permission to erase data.
     pub fn finish(&self, recording: &Recording, completion: &Completion) -> Result<Report> {
-        completion.validate(recording)?;
+        self.finish_with_track_windows(recording, completion, &recording.track_windows)
+    }
+
+    /// Seal intentionally shortened tracks after all capture and writer owners
+    /// have joined. Only the expected unfinished manifest may be revised.
+    pub fn finish_with_track_windows(
+        &self,
+        recording: &Recording,
+        completion: &Completion,
+        windows: &[TrackWindow],
+    ) -> Result<Report> {
+        if !recording.track_windows.is_empty() && recording.track_windows != windows {
+            return Err(Error::Conflict);
+        }
+        let mut final_recording = recording.clone();
+        final_recording.track_windows = windows.to_vec();
+        completion.validate(&final_recording)?;
         let _lease =
             self.recording_lease(recording.recording_id, recording.participant_id, true)?;
         let base = self.participant(recording.recording_id, recording.participant_id, false)?;
-        let stored: Recording = read_json(&base.join("recording.json"))?;
-        if stored != *recording {
-            return Err(Error::Conflict);
+        let path = base.join("recording.json");
+        let stored: Recording = read_json(&path)?;
+        if stored != final_recording {
+            if stored != *recording || io(base.join("completion.json").try_exists())? {
+                return Err(Error::Conflict);
+            }
+            let data = serde_json::to_vec(&final_recording).map_err(|_| Error::Invalid)?;
+            let mut temporary = io(tempfile::NamedTempFile::new_in(&base))?;
+            io(temporary.write_all(&data))?;
+            io(temporary.as_file().sync_all())?;
+            let published = temporary.persist(&path).map_err(|_| Error::Storage)?;
+            io(published.sync_all())?;
+            sync_directory(&base)?;
+            if read_json::<Recording>(&path)? != final_recording {
+                return Err(Error::Conflict);
+            }
         }
         immutable_json(&base, "completion.json", completion)?;
         self.scan(recording.recording_id, recording.participant_id)

@@ -231,6 +231,8 @@ fn synthetic_choices() -> Selection {
                 continue;
             }
             c.entries.push(Choice {
+                #[cfg(windows)]
+                windows_slot: None,
                 android_camera: None,
                 mac_input: None,
                 macos_camera: None,

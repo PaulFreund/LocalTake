@@ -186,6 +186,13 @@ impl Spec {
             _ => true,
         }
     }
+    fn is_device(&self) -> bool {
+        matches!(self, Self::Audio { .. } | Self::Video { .. })
+    }
+    fn same_device_slot(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self.label() == other.label()
+    }
     fn video(&self) -> Option<(&video_source::Factory, fn(Quality) -> Settings)> {
         match self {
             Self::Video {
@@ -607,10 +614,18 @@ struct Slot {
     spec: Spec,
     provider: Option<Provider>,
     writer: Option<media_take::Updates>,
+    sends_live: bool,
     retired: bool,
+    removal_requested: bool,
     error: Option<String>,
 }
 type Preparation = Pin<Box<dyn Future<Output = media_take::Result<media_take::Take>> + Send>>;
+struct RemovedSource {
+    index: usize,
+    cutoff: StoppedTake,
+    result: Result<(), CloseError>,
+}
+type Removal = Pin<Box<dyn Future<Output = RemovedSource> + Send>>;
 struct Finish {
     stop: Option<StoppedTake>,
     reason: String,
@@ -625,6 +640,7 @@ struct Take {
     screen_handle: Option<localtake_native_core::live::Screen>,
     plan: Option<PreparedTake>,
     slots: Vec<Slot>,
+    removals: Vec<Removal>,
     pending: Option<Preparation>,
     worker: Option<media_take::Take>,
     quality: Option<Quality>,
@@ -679,7 +695,9 @@ impl Take {
                 spec,
                 provider: None,
                 writer: None,
+                sends_live: false,
                 retired: false,
+                removal_requested: false,
                 error: None,
             })
             .collect();
@@ -959,6 +977,7 @@ impl Take {
                     match live_audio::Worker::spawn(audio.clone(), format.settings()) {
                         Ok((worker, observer)) => {
                             self.live_audio = Some(worker);
+                            slot.sends_live = true;
                             source
                                 .observe(Arc::new(observer))
                                 .map_err(|e| e.to_string())?;
@@ -993,6 +1012,7 @@ impl Take {
                         ) {
                             Ok((worker, input)) => {
                                 self.live = Some(worker);
+                                slot.sends_live = true;
                                 live = Some(input);
                             }
                             Err(reason) => {
@@ -1056,6 +1076,73 @@ impl Take {
         // the actor from signalling healthy sources when Stop/Shutdown arrives.
         slot.writer = None;
     }
+    fn remove_absent_devices(&mut self, desired: &[Spec]) -> bool {
+        if !cfg!(windows) || !self.recording || self.closing.is_some() {
+            return false;
+        }
+        // Windows choices keep a unique label per slot, including when a
+        // replacement factory is staged. Omission revokes the pinned slot.
+        let Some(cutoff) = self
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.source_cutoff().ok())
+        else {
+            return false;
+        };
+        let before = self.removals.len();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.retired
+                || slot.removal_requested
+                || !slot.spec.is_device()
+                || desired.iter().any(|spec| slot.spec.same_device_slot(spec))
+            {
+                continue;
+            }
+            let Some(mut provider) = slot.provider.take() else {
+                continue;
+            };
+            slot.removal_requested = true;
+            provider.request_close();
+            if slot.sends_live {
+                match slot.spec {
+                    Spec::Audio { .. } => {
+                        if let Some(live) = &self.live_audio {
+                            live.request_close();
+                        }
+                    }
+                    Spec::Video { .. } => {
+                        if let Some(live) = &self.live {
+                            live.request_close();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let cutoff = cutoff.clone();
+            self.removals.push(Box::pin(async move {
+                let result = provider.close().await;
+                RemovedSource {
+                    index,
+                    cutoff,
+                    result,
+                }
+            }));
+        }
+        self.removals.len() > before
+    }
+    fn complete_removal(&mut self, removed: RemovedSource) {
+        let index = removed.index;
+        if let Err(error) = removed.result {
+            if let Some(blocker) = error.audio_blocker() {
+                self.audio_release_error.get_or_insert(blocker);
+            }
+            self.retire(index, error.message());
+        } else if let Some(worker) = &mut self.worker
+            && let Err(error) = worker.stop_source(index, removed.cutoff)
+        {
+            self.retire(index, error.to_string());
+        }
+    }
     fn reason(&self) -> String {
         self.slots
             .iter()
@@ -1066,9 +1153,13 @@ impl Take {
     fn recording_snapshot(&self) -> RecorderSnapshot {
         let plan = self.plan.as_ref().unwrap();
         let mut snapshot = current(plan, Phase::Recording);
-        snapshot.source_ready = self.slots.iter().all(|s| !s.retired);
+        let mut active = self.slots.iter().filter(|s| !s.removal_requested);
+        let has_active = active.clone().next().is_some();
+        snapshot.source_ready = has_active && active.clone().all(|s| !s.retired);
         snapshot.reason = self.reason();
-        if self.slots.iter().all(|s| s.retired) {
+        if !has_active {
+            snapshot.reason = format!("Keine aktive Aufnahmequelle mehr. {}", snapshot.reason);
+        } else if active.all(|s| s.retired) {
             snapshot.reason = format!(
                 "Alle Quellen beendet. Gemeinsame Aufnahme stoppen. {}",
                 snapshot.reason
@@ -1136,6 +1227,9 @@ impl Take {
             live.request_close();
         }
         for index in 0..self.slots.len() {
+            if self.slots[index].removal_requested {
+                continue;
+            }
             let result = match &mut self.slots[index].provider {
                 Some(s) => s.close().await,
                 None => self.slots[index].spec.close_unopened().await,
@@ -1146,6 +1240,11 @@ impl Take {
                 }
                 self.retire(index, error.message());
             }
+        }
+        while !self.removals.is_empty() {
+            let (index, result) = removed_source(&mut self.removals).await;
+            drop(self.removals.swap_remove(index));
+            self.complete_removal(result);
         }
         // Pending preparation remains owned while awaited; cancellation/Drop
         // still joins the native writers and never detaches a preparation task.
@@ -1231,7 +1330,8 @@ impl Take {
             reason = "Aufnahme unvollständig. Gesicherten Teilbestand prüfen.".into();
         }
         // Sources first, preparation future second, writers last, also on Drop.
-        available &= self.slots.iter().all(|s| s.spec.source_ready());
+        let mut active = self.slots.iter().filter(|s| !s.removal_requested);
+        available &= active.clone().next().is_some() && active.all(|s| s.spec.source_ready());
         self.slots.clear();
         self.worker.take();
         self.plan.take();
@@ -1273,6 +1373,7 @@ impl Drop for Take {
             live.request_close();
         }
         self.slots.clear();
+        self.removals.clear();
         self.pending.take();
         if let Some(worker) = &mut self.worker {
             worker.request_close(self.closing.as_ref().and_then(|e| e.stop.clone()));
@@ -1282,6 +1383,17 @@ impl Drop for Take {
         self.live_audio.take();
         self.live_screen.take();
     }
+}
+async fn removed_source(removals: &mut [Removal]) -> (usize, RemovedSource) {
+    poll_fn(|cx| {
+        for (index, removal) in removals.iter_mut().enumerate() {
+            if let Poll::Ready(result) = removal.as_mut().poll(cx) {
+                return Poll::Ready((index, result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 async fn changed(slots: &mut [Slot]) -> (usize, bool, bool) {
     type Event<'a> = Pin<Box<dyn Future<Output = (usize, bool, bool)> + Send + 'a>>;
@@ -1381,9 +1493,7 @@ impl SourcePlan {
         // Windows rooms may add/end a screen share between takes; every take
         // pins its own complete layout at preparation. Other platforms keep
         // room-bound source leases and therefore their joined layout.
-        let restaged = cfg!(windows)
-            && !self.desired.is_empty()
-            && self.desired.len() <= media_take::MAX_TRACKS;
+        let restaged = cfg!(windows) && self.desired.len() <= media_take::MAX_TRACKS;
         (restaged || same_layout(&self.layout, &self.desired)).then(|| self.desired.clone())
     }
     fn current(&self) -> bool {
@@ -1440,8 +1550,9 @@ impl SourcePlan {
                     .iter()
                     .any(|spec| matches!(spec, Spec::Audio { .. }))
             });
-            snapshot.source_ready =
-                blocked.is_none() && self.applied.iter().all(Spec::source_ready);
+            snapshot.source_ready = blocked.is_none()
+                && !self.applied.is_empty()
+                && self.applied.iter().all(Spec::source_ready);
             if let Some(error) = blocked {
                 let reason = error.to_string();
                 if !snapshot.reason.contains(&reason) {
@@ -1575,6 +1686,14 @@ pub(crate) async fn run_with_sources(
                     // Pin the next take at command admission, before any join.
                     // Replacements during preparation belong to a later take.
                     let Some(prepared_sources)=sources.pin() else {break;};
+                    if prepared_sources.is_empty() {
+                        let mut rejected=current(&plan,Phase::Finished);
+                        rejected.source_ready=false;
+                        rejected.reason="Keine Aufnahmequellen ausgewählt.".into();
+                        rejected.status=Some(TakeStatus{recording_id:plan.recording_id(),state:SourceState::Failed,sources:vec![]});
+                        io.updates.send_replace(rejected);
+                        continue;
+                    }
                     let before_prepare=io.updates.borrow().clone();
                     io.updates.send_replace(current(&plan,Phase::Preparing));
                     // Never open a second instance of this endpoint while its
@@ -1614,7 +1733,9 @@ pub(crate) async fn run_with_sources(
                     if !take.acknowledged || take.plan.as_ref().map(PreparedTake::token)!=Some(start.prepared().token()){break;}
                     let result=take.start(start.clone());
                     if let Err(e)=result {take.finish(&io.updates,None,e,false).await;continue;}
-                    take.recording=true;io.updates.send_replace(take.recording_snapshot());
+                    take.recording=true;
+                    take.remove_absent_devices(&sources.desired);
+                    io.updates.send_replace(take.recording_snapshot());
                 }
                 Some(recording::Input::Stop(stop))=>take.finish(&io.updates,Some(stop),String::new(),true).await,
                 Some(recording::Input::Clock(sample))=>{
@@ -1629,7 +1750,11 @@ pub(crate) async fn run_with_sources(
             _=camera_changes.changed()=>{},
             _=screen_changes.changed()=>{},
             _=idle_screen.changed()=>idle_screen.advance().await,
-            _=sources.changed()=>{},
+            _=sources.changed()=>{
+                if take.remove_absent_devices(&sources.desired) {
+                    io.updates.send_replace(take.recording_snapshot());
+                }
+            },
             _=async {match &mut preview_changes {Some(changes)=>{let _=changes.changed().await;},None=>std::future::pending().await}}=>{},
             open=idle_audio.changed()=>idle_audio.advance(&scope.audio,open).await,
             open=idle_video.changed()=>idle_video.advance(&scope.camera,open).await,
@@ -1638,11 +1763,19 @@ pub(crate) async fn run_with_sources(
                 let result=ready.map_err(|e|e.to_string()).and_then(|w|take.attach(w,&scope.camera,&scope.audio));
                 if let Err(e)=result{take.finish(&io.updates,None,e,false).await;}
             }
+            (index, removed)=removed_source(&mut take.removals)=>{
+                drop(take.removals.swap_remove(index));
+                take.complete_removal(removed);
+                io.updates.send_replace(take.recording_snapshot());
+            }
             (index,source,live)=changed(&mut take.slots)=>{
                 let failed=if !live {Some("Quellen-/Writerkanal vorzeitig beendet.".into())}
                     else if source{take.slots[index].provider.as_ref().and_then(Provider::ended)}
                     else{take.slots[index].writer.as_ref().and_then(media_take::Updates::ended)};
-                if let Some(reason)=failed {
+                if take.slots[index].removal_requested {
+                    if failed.is_some(){take.slots[index].writer=None;}
+                    io.updates.send_replace(take.recording_snapshot());
+                }else if let Some(reason)=failed {
                     take.retire(index,reason.clone());
                     if !take.recording {take.finish(&io.updates,None,reason,false).await;}
                     else{io.updates.send_replace(take.recording_snapshot());}
