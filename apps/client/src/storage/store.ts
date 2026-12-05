@@ -41,7 +41,8 @@ import {
   type StorageActivity,
 } from "./activity.js";
 
-export type StoredInventory = Inventory & {
+type ScannedInventory = Inventory & { incompleteRead?: true };
+export type StoredInventory = ScannedInventory & {
   archive?: Catalog;
   transferredTo?: string;
 };
@@ -1627,7 +1628,10 @@ export class LocalStore {
       b.recording.createdAt.localeCompare(a.recording.createdAt),
     );
   }
-  async scan(recordingId: string, participantId: string): Promise<Inventory> {
+  async scan(
+    recordingId: string,
+    participantId: string,
+  ): Promise<ScannedInventory> {
     const base = await this.participant(recordingId, participantId);
     const recording = recordingMetaSchema.parse(
       await readJson(base, "recording.json"),
@@ -1637,12 +1641,23 @@ export class LocalStore {
       recording.participantId !== participantId
     )
       throw new Error("Aufnahmemetadaten passen nicht zum Ordner.");
-    const result: Inventory = {
+    const result: ScannedInventory = {
       recording,
       tracks: [],
       segments: [],
       complete: false,
       issues: [],
+    };
+    const noteIncompleteRead = (error: unknown) => {
+      const cause = error instanceof Error ? (error.cause ?? error) : error;
+      const name = (cause as DOMException | undefined)?.name;
+      if (
+        transientFileError(cause) ||
+        name === "NotAllowedError" ||
+        name === "SecurityError" ||
+        name === "StorageTimeoutError"
+      )
+        result.incompleteRead = true;
     };
     for (const trackId of recording.trackIds) {
       try {
@@ -1662,6 +1677,7 @@ export class LocalStore {
             if (track.trackId !== trackId || track.epochId !== epoch.name)
               throw new Error("Spuridentität stimmt nicht.");
           } catch (error) {
+            noteIncompleteRead(error);
             // Older recorders created empty epoch directories during preflight.
             // Inspect the succeeding epochs even if one has no valid metadata.
             if (
@@ -1725,6 +1741,7 @@ export class LocalStore {
                 true,
               );
             } catch (error) {
+              noteIncompleteRead(error);
               result.issues.push(
                 `${track.label}/${name}: ${String(error)}. Dateien bleiben erhalten.`,
               );
@@ -1753,6 +1770,7 @@ export class LocalStore {
                 throw new Error("Prüfsumme oder Dateigröße stimmt nicht.");
               receipts.push(segment);
             } catch (error) {
+              noteIncompleteRead(error);
               result.issues.push(`${track.label}/${name}: ${String(error)}`);
             }
           }
@@ -1790,6 +1808,7 @@ export class LocalStore {
         if (!result.tracks.some((t) => t.trackId === trackId))
           result.issues.push(`Spur ${trackId}: Metadaten fehlen.`);
       } catch (error) {
+        noteIncompleteRead(error);
         result.issues.push(`Spur ${trackId}: ${String(error)}`);
       }
     }
@@ -1832,7 +1851,8 @@ export class LocalStore {
           result.issues.push(`Spur ${trackId}: kein vollständiger Abschluss.`);
       }
       result.complete = result.issues.length === 0;
-    } catch {
+    } catch (error) {
+      noteIncompleteRead(error);
       result.issues.push(
         "Kein gültiger Aufnahmeabschluss: gesicherter Teilbestand.",
       );

@@ -70,6 +70,7 @@ import {
 // Sources and storage are checked again after every change; a passing setup is
 // re-verified rarely, because each check records a few seconds to disk.
 const RECHECK_MS = 5 * 60_000;
+const GROUP_START_MAX_DELAY_MS = 5000;
 // Draining after stop proves durability, but hides an accumulating write queue.
 // Require two independently confirmed segments from every source while capture
 // is still running. A late catch-up alone must never arm a slow configuration.
@@ -198,6 +199,7 @@ export class StudioRuntime extends EventTarget {
   private storageRestored: Promise<void> = Promise.resolve();
   private roomAccessRevision = 0;
   private startTimer?: ReturnType<typeof setTimeout>;
+  private startClockTimer?: ReturnType<typeof setTimeout>;
   private wakeLock: WakeLockSentinel | null = null;
   private initializing: Promise<void> | null = null;
   private preparationRevision = 0;
@@ -214,6 +216,7 @@ export class StudioRuntime extends EventTarget {
     take: RoomTake;
     inspectingStore?: LocalStore;
     verifiedStore?: LocalStore;
+    retryNeeded?: true;
   } | null = null;
   private pendingGroupStop: {
     roomId: string;
@@ -639,6 +642,26 @@ export class StudioRuntime extends EventTarget {
       this.lastRecording?.meta.recordingId !== take.id
       ? take
       : null;
+  }
+  get recoveryNeedingFolder() {
+    if (this.store || this.storageRestoring || this.directoryToReconnect)
+      return null;
+    const unreported = this.currentUnreportedTake();
+    return (
+      this.interruptedTake ??
+      (unreported?.phase === "recording" ? unreported : null)
+    );
+  }
+  get recoveryReadState() {
+    const recovery = this.unreportedRecovery;
+    if (
+      !this.store ||
+      !recovery ||
+      this.currentUnreportedTake()?.phase !== "recording"
+    )
+      return null;
+    if (recovery.inspectingStore === this.store) return "checking";
+    return recovery.retryNeeded ? "retry" : null;
   }
   private resumableTake(state: RoomState, participantId: string) {
     return interruptedActiveTake(
@@ -1110,6 +1133,8 @@ export class StudioRuntime extends EventTarget {
       throw new Error(
         "Dieser Browser bietet keine direkte Ordnerauswahl an. Bitte Desktop-Chrome oder Edge über HTTPS oder localhost verwenden.",
       );
+    const recovery = this.recoveryNeedingFolder;
+    const credentials = this.room.credentials;
     this.beginStorageChange();
     this.notice = "Aufnahmeordner im Auswahldialog wählen …";
     this.changed();
@@ -1121,8 +1146,23 @@ export class StudioRuntime extends EventTarget {
       });
       this.notice = `Ordner „${root.name}“ gewählt. Schreibzugriff wird geprüft …`;
       this.changed();
-      stage = `Schreibtest für „${root.name}“`;
       const store = new LocalStore(root);
+      if (
+        recovery &&
+        credentials === this.room.credentials &&
+        credentials &&
+        this.room.state?.take?.id === recovery.id &&
+        this.room.state.take.phase === "recording"
+      ) {
+        stage = "Originalordner für die Wiederaufnahme prüfen";
+        await store.unfinishedRecording({
+          recordingId: recovery.id,
+          participantId: credentials.participantId,
+          roomId: credentials.roomId,
+          sessionStartedAt: recovery.createdAt,
+        });
+      }
+      stage = `Schreibtest für „${root.name}“`;
       await this.checkFolder(store);
       stage = `Merken von „${root.name}“ für den nächsten Besuch`;
       this.notice = `Schreibzugriff geprüft. Ordnerwahl für den nächsten Besuch merken …`;
@@ -1214,7 +1254,7 @@ export class StudioRuntime extends EventTarget {
   async reconnectFolder() {
     const root = this.directoryToReconnect;
     if (!root) throw new Error("Kein gespeicherter Aufnahmeordner vorhanden.");
-    this.beginStorageChange();
+    this.beginStorageChange(root);
     this.notice = `Schreibfreigabe für „${root.name}“ im Browser bestätigen …`;
     this.changed();
     let stage = `Schreibfreigabe für „${root.name}“`;
@@ -1229,7 +1269,7 @@ export class StudioRuntime extends EventTarget {
       const store = new LocalStore(root);
       await this.checkFolder(store);
       stage = `Aktivieren von „${root.name}“`;
-      this.selectStorage(store, "folder");
+      this.selectStorage(store, "folder", root);
       this.notice =
         "Ordner ist wieder beschreibbar. Quellen werden automatisch geprüft; ausstehende Uploads werden fortgesetzt.";
       this.changed();
@@ -1317,8 +1357,8 @@ export class StudioRuntime extends EventTarget {
       this.endStorageChange();
     }
   }
-  private beginStorageChange() {
-    this.assertStorageChange();
+  private beginStorageChange(reconnecting?: FileSystemDirectoryHandle) {
+    this.assertStorageChange(false, reconnecting);
     this.storageChoosing = true;
     this.storageRevision++;
     this.invalidate();
@@ -1332,13 +1372,20 @@ export class StudioRuntime extends EventTarget {
     this.changed();
     void this.inspectUnreportedRecording().catch((error) => this.report(error));
   }
-  private assertStorageChange(ownSelection = false) {
+  private assertStorageChange(
+    ownSelection = false,
+    reconnecting?: FileSystemDirectoryHandle,
+  ) {
+    const sameFolder =
+      reconnecting &&
+      reconnecting === this.directoryToReconnect &&
+      reconnecting === this.store?.root;
     if (
       (this.storageChoosing && !ownSelection) ||
       this.recording ||
       this.probing ||
       this.pendingStart ||
-      (this.groupActive && !!this.store) ||
+      (this.groupActive && this.store && !sameFolder) ||
       this.busy ||
       [...this.transfer.transfers.values()].some((t) =>
         ["transferring", "paused", "verifying"].includes(t.state),
@@ -1348,8 +1395,12 @@ export class StudioRuntime extends EventTarget {
         "Aufnahme, Speicherwahl, Archivarbeit oder Übernahme zuerst beenden, bevor die Ablage gewechselt wird.",
       );
   }
-  private selectStorage(store: LocalStore, kind: StorageKind) {
-    this.assertStorageChange(true);
+  private selectStorage(
+    store: LocalStore,
+    kind: StorageKind,
+    reconnecting?: FileSystemDirectoryHandle,
+  ) {
+    this.assertStorageChange(true, reconnecting);
     this.store = store;
     this.storageWritable = true;
     this.storageKind = kind;
@@ -2116,7 +2167,21 @@ export class StudioRuntime extends EventTarget {
     this.unreportedRecovery = null;
     this.publishInterrupted({ recordingId, state, sources: [] });
   }
-  private async inspectUnreportedRecording() {
+  private hasRecoveryOriginals(
+    inventory: Inventory,
+    recovery: NonNullable<StudioRuntime["unreportedRecovery"]>,
+  ) {
+    const { recording } = inventory;
+    return (
+      recording.purpose === "recording" &&
+      recording.recordingId === recovery.take.id &&
+      recording.participantId === recovery.participantId &&
+      recording.roomId === recovery.roomId &&
+      recording.sessionStartedAt === recovery.take.createdAt &&
+      inventory.segments.length > 0
+    );
+  }
+  async inspectUnreportedRecording() {
     const recovery = this.unreportedRecovery;
     if (!recovery) return;
     await this.storageRestored;
@@ -2131,6 +2196,7 @@ export class StudioRuntime extends EventTarget {
     )
       return;
     recovery.inspectingStore = store;
+    this.changed();
     const request = {
       roomId: recovery.roomId,
       participantId: recovery.participantId,
@@ -2142,7 +2208,7 @@ export class StudioRuntime extends EventTarget {
       this.store === store &&
       this.currentUnreportedTake()?.phase === "recording";
     try {
-      const { hasOriginals, open } = await backgroundStorage(
+      const { hasOriginals, open, incompleteRead } = await backgroundStorage(
         [store.root],
         "Originale für die Wiederaufnahme prüfen",
         async (activity) => {
@@ -2150,24 +2216,22 @@ export class StudioRuntime extends EventTarget {
           const inventory =
             this.library.find(
               (item) =>
-                !item.archive &&
-                item.segments.length > 0 &&
-                item.recording.recordingId === request.recordingId &&
-                item.recording.participantId === request.participantId,
+                !item.archive && this.hasRecoveryOriginals(item, recovery),
             ) ??
             (await scoped.scan(request.recordingId, request.participantId));
-          const hasOriginals =
-            inventory.recording.roomId === request.roomId &&
-            inventory.recording.sessionStartedAt === request.sessionStartedAt &&
-            inventory.recording.purpose === "recording" &&
-            inventory.segments.length > 0;
-          if (!hasOriginals) return { hasOriginals, open: false };
+          const hasOriginals = this.hasRecoveryOriginals(inventory, recovery);
+          if (!hasOriginals)
+            return {
+              hasOriginals,
+              open: false,
+              incompleteRead: inventory.incompleteRead,
+            };
           try {
             await scoped.unfinishedRecording(request);
-            return { hasOriginals, open: true };
+            return { hasOriginals, open: true, incompleteRead: false };
           } catch (error) {
             if ((error as Error).name === "InvalidStateError")
-              return { hasOriginals, open: false };
+              return { hasOriginals, open: false, incompleteRead: false };
             throw error;
           }
         },
@@ -2175,7 +2239,9 @@ export class StudioRuntime extends EventTarget {
       if (!relevant()) return;
       if (open) {
         recovery.verifiedStore = store;
-        this.changed();
+        recovery.retryNeeded = undefined;
+      } else if (incompleteRead) {
+        recovery.retryNeeded = true;
       } else {
         this.finishUnreportedRecording(
           request.recordingId,
@@ -2186,10 +2252,14 @@ export class StudioRuntime extends EventTarget {
       if (!relevant()) return;
       if ((error as Error).name === "NotFoundError")
         this.finishUnreportedRecording(request.recordingId, "failed");
-      else throw error;
+      else {
+        recovery.retryNeeded = true;
+        throw error;
+      }
     } finally {
       if (recovery.inspectingStore === store)
         recovery.inspectingStore = undefined;
+      if (this.unreportedRecovery === recovery) this.changed();
     }
   }
   private publishInterrupted(status: RecordingStatus) {
@@ -2228,7 +2298,7 @@ export class StudioRuntime extends EventTarget {
         unreportedAdmittedTake(current, message.participantId);
       if (unreported) {
         if (this.preparation?.take.id === unreported.id) {
-          if (this.resumeClockReady()) this.scheduleGroupRecording(unreported);
+          this.scheduleGroupRecording(unreported);
         } else if (local?.meta.recordingId !== unreported.id) {
           if (unreported.phase === "stopping") {
             this.finishUnreportedRecording(unreported.id, "partial");
@@ -2458,8 +2528,6 @@ export class StudioRuntime extends EventTarget {
     )
       return;
     const session = preparation.session;
-    const expectedStartMs = this.room.clock.serverToLocal(take.startAt);
-    const delay = expectedStartMs - performance.now();
     const fail = (error: unknown) => {
       this.report(error);
       this.room.send({
@@ -2476,10 +2544,21 @@ export class StudioRuntime extends EventTarget {
         fail,
       );
     };
+    if (!this.resumeClockReady()) {
+      this.startClockTimer ??= setTimeout(() => {
+        this.startClockTimer = undefined;
+        if (this.preparation === preparation) missedStart();
+      }, GROUP_START_MAX_DELAY_MS);
+      return;
+    }
+    clearTimeout(this.startClockTimer);
+    this.startClockTimer = undefined;
+    const expectedStartMs = this.room.clock.serverToLocal(take.startAt);
+    const delay = expectedStartMs - performance.now();
     if (
       !Number.isFinite(delay) ||
       delay < -GROUP_START_MAX_LATENESS_MS ||
-      delay > 5000
+      delay > GROUP_START_MAX_DELAY_MS
     ) {
       missedStart();
       return;
@@ -2814,6 +2893,8 @@ export class StudioRuntime extends EventTarget {
   private async finalizeLocal(expectedStopMs = performance.now()) {
     clearTimeout(this.startTimer);
     this.startTimer = undefined;
+    clearTimeout(this.startClockTimer);
+    this.startClockTimer = undefined;
     this.preparationRevision++;
     const preparation = this.preparation;
     const prepared = preparation?.session;
@@ -2915,6 +2996,21 @@ export class StudioRuntime extends EventTarget {
       this.lastHousekeepingAt = Date.now();
       if (this.store === store) {
         this.library = this.coveredLibrary(library, manifests);
+        const recovery = this.unreportedRecovery;
+        if (recovery && this.currentUnreportedTake()?.phase === "recording") {
+          if (
+            recovery.verifiedStore === store &&
+            !library.some(
+              (item) =>
+                !item.archive && this.hasRecoveryOriginals(item, recovery),
+            )
+          )
+            recovery.verifiedStore = undefined;
+          if (!recovery.verifiedStore)
+            void this.inspectUnreportedRecording().catch((error) =>
+              this.report(error),
+            );
+        }
         void this.loadSessionMarkers();
         if (
           this.isDestination &&

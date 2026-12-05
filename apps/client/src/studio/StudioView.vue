@@ -515,6 +515,39 @@ const pill =
           ? "Aufnahme wird vorbereitet …"
           : "Gemeinsamer Start …"
       }}</span>
+      <template v-else-if="studio.recoveryNeedingFolder">
+        <span class="text-muted-foreground">{{
+          studio.folderSupported
+            ? "Wähle den ursprünglichen Aufnahmeordner."
+            : "Für die Ordnerfreigabe Desktop-Chrome oder Edge verwenden."
+        }}</span>
+        <Button
+          v-if="studio.folderSupported"
+          size="sm"
+          variant="outline"
+          :disabled="studio.storageChoosing || studio.probing || !!studio.busy"
+          @click="act(() => studio.folder())"
+          >Originalordner wählen</Button
+        >
+      </template>
+      <template v-else-if="studio.recoveryReadState">
+        <span class="text-muted-foreground">{{
+          studio.recoveryReadState === "checking"
+            ? "Originale werden geprüft …"
+            : "Die Originale konnten gerade nicht gelesen werden."
+        }}</span>
+        <Button
+          size="sm"
+          variant="outline"
+          :disabled="
+            studio.recoveryReadState === 'checking' ||
+            studio.storageChoosing ||
+            !!studio.busy
+          "
+          @click="act(() => studio.inspectUnreportedRecording())"
+          >Originale erneut prüfen</Button
+        >
+      </template>
       <template v-else-if="studio.interruptedTake">
         <span class="text-muted-foreground">{{
           studio.resumeBlocked || "Die lokale Aufnahme wurde unterbrochen."

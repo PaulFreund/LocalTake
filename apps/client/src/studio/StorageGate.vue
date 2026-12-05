@@ -112,7 +112,11 @@ const busy = () =>
           <template v-if="studio.directoryToReconnect">
             <Button
               variant="outline"
-              :disabled="busy() || !studio.folderSupported"
+              :disabled="
+                busy() ||
+                !studio.folderSupported ||
+                (studio.groupActive && !!studio.store)
+              "
               @click="act(() => studio.folder())"
               >Anderen Ordner wählen</Button
             >

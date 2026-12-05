@@ -619,6 +619,20 @@ export class RecordingSession extends EventTarget {
     const finished = new Promise<SourceStatus>((resolve) => {
       resolveFinished = resolve;
     });
+    void finished.then(() => {
+      if (
+        enrolled &&
+        this.active &&
+        !this.stopRequested &&
+        this.hasSource(source.id)
+      ) {
+        this.sourceTimes.set(source.id, {
+          ...this.sourceTimes.get(source.id),
+          stopMs: performance.now(),
+        });
+        this.publish();
+      }
+    });
     let buffered: SourceStatus | undefined;
     const update = (status: SourceStatus) => {
       if (!enrolled) {
