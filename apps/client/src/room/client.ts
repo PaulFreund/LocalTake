@@ -22,6 +22,7 @@ export class RoomClient extends EventTarget {
   readonly clock = new SessionClock();
   state: RoomState | null = null;
   connected = false;
+  serverEpoch: string | null = null;
   credentials: Credentials | null = null;
   telemetryEnabled = false;
   /** Coordinator accepts take markers (older ones reject the message). */
@@ -147,7 +148,7 @@ export class RoomClient extends EventTarget {
       // The old document may still be releasing its lock after the tab closes.
       const controller = new AbortController();
       this.identityRequest = controller;
-      const timer = setTimeout(() => controller.abort(), 1500);
+      const timer = setTimeout(() => controller.abort(), 5_000);
       try {
         const release = await new Promise<() => Promise<void>>(
           (resolve, reject) => {
@@ -250,6 +251,7 @@ export class RoomClient extends EventTarget {
           participantId: message.participantId,
         });
         this.connected = true;
+        this.serverEpoch = message.serverEpoch;
         this.retry = 0;
         this.state = message.state;
         clearInterval(this.clockTimer);
@@ -395,6 +397,7 @@ export class RoomClient extends EventTarget {
     socket?.close();
     this.connected = false;
     this.state = null;
+    this.serverEpoch = null;
     this.credentials = null;
     this.telemetryEnabled = false;
     this.diagnosticsSupported = false;

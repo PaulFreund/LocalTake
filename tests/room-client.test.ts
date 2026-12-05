@@ -189,7 +189,7 @@ it("allows a closing tab to release the identity and times out an active duplica
   );
   vi.stubGlobal("navigator", { locks: { request } });
   const reopening = room.join(value, "Guest");
-  await vi.advanceTimersByTimeAsync(500);
+  await vi.advanceTimersByTimeAsync(2_500);
   expect(Socket.instances).toHaveLength(0);
   grant();
   await reopening;
@@ -199,7 +199,7 @@ it("allows a closing tab to release the identity and times out an active duplica
   const blocked = expect(duplicate.join(value, "Guest")).rejects.toThrow(
     "anderen Tab geöffnet",
   );
-  await vi.advanceTimersByTimeAsync(1500);
+  await vi.advanceTimersByTimeAsync(5_000);
   await blocked;
   expect(duplicate.credentials).toBeNull();
   expect(Socket.instances).toHaveLength(1);
@@ -323,7 +323,7 @@ it("keeps an active identity in its original tab and releases it on leave", asyn
     const rejected = expect(other.join(value, "Guest")).rejects.toThrow(
       "anderen Tab",
     );
-    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(5_000);
     await rejected;
     expect(room.connected).toBe(true);
     expect(Socket.instances).toHaveLength(1);

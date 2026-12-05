@@ -487,7 +487,7 @@ const pill =
             ? 'bg-red-500'
             : studio.recording && !preparing
               ? 'animate-pulse bg-red-500'
-              : blocked
+              : blocked || studio.interruptedTake
                 ? 'bg-amber-500'
                 : 'bg-emerald-500'
         "
@@ -501,7 +501,12 @@ const pill =
           class="text-muted-foreground"
           :class="{ 'text-destructive': failedSources.length }"
         >
-          · gesichert bis {{ duration(studio.recording.savedThroughSeconds)
+          · {{
+            studio.recording.resumed
+              ? "seit Wiederaufnahme gesichert"
+              : "gesichert bis"
+          }}
+          {{ duration(studio.recording.savedThroughSeconds)
           }}{{ failedSources.length ? " · Spur ausgefallen" : "" }}</span
         >
       </span>
@@ -510,6 +515,18 @@ const pill =
           ? "Aufnahme wird vorbereitet …"
           : "Gemeinsamer Start …"
       }}</span>
+      <template v-else-if="studio.interruptedTake">
+        <span class="text-muted-foreground">{{
+          studio.resumeBlocked || "Die lokale Aufnahme wurde unterbrochen."
+        }}</span>
+        <Button
+          size="sm"
+          variant="outline"
+          :disabled="!!studio.resumeBlocked"
+          @click="act(() => studio.resumeRecording())"
+          >Aufnahme fortsetzen</Button
+        >
+      </template>
       <!-- Only after an explicit opt-out (settings); no consent step otherwise. -->
       <template v-else-if="studio.optedOut">
         <span class="text-muted-foreground">Du wirst nicht aufgenommen.</span>

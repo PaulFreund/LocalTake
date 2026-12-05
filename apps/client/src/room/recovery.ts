@@ -4,6 +4,26 @@ import type {
   RoomState,
 } from "../../../../packages/protocol/src/index.js";
 
+export function interruptedActiveTake(state: RoomState, participantId: string) {
+  const { take } = state;
+  const peer = state.peers.find((entry) => entry.id === participantId);
+  if (
+    take?.phase === "recording" &&
+    take.createdAt &&
+    take.startAt !== undefined &&
+    Number.isFinite(take.startAt) &&
+    take.stopAt === undefined &&
+    take.participants.includes(participantId) &&
+    take.ready.includes(participantId) &&
+    !take.excluded?.[participantId] &&
+    peer?.connected &&
+    peer.recording?.recordingId === take.id &&
+    peer.recording.state === "recording"
+  )
+    return take;
+  return null;
+}
+
 // The coordinator keeps takes in RAM. After losing that state, no host command
 // can stop this old take across all peers. Finalize each returning recorder;
 // its stable take id remains usable for collection and a subsequent fresh take.
@@ -18,8 +38,8 @@ export function lostCoordinatedTake(
   );
 }
 
-// A signaling reconnect keeps its actual recorder; a new page has no recorder
-// to back an old "recording" status. Never imply a seamless capture resume.
+// Replay the live recorder's state, or retire the status once continuation is
+// unavailable or the returning participant stops their original.
 export function reconnectedRecordingStatus(
   local: RecordingStatus | undefined,
   previous: RecordingStatus | null | undefined,

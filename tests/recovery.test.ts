@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  interruptedActiveTake,
   lostCoordinatedTake,
   reconnectedRecordingStatus,
 } from "../apps/client/src/room/recovery.js";
-import type { RecordingStatus } from "../packages/protocol/src/index.js";
+import { LocalStore } from "../apps/client/src/storage/store.js";
+import type {
+  RecordingMeta,
+  RecordingStatus,
+  RoomState,
+} from "../packages/protocol/src/index.js";
+import { MemoryDirectory } from "./helpers/memory-files.js";
 
 const active: RecordingStatus = {
   recordingId: crypto.randomUUID(),
@@ -22,6 +29,48 @@ const active: RecordingStatus = {
   ],
 };
 describe("recording status after reconnect", () => {
+  it("offers continuation only for an acknowledged participant with a live status for this take", () => {
+    const self = crypto.randomUUID();
+    const take = {
+      id: active.recordingId,
+      commandId: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      phase: "recording" as const,
+      participants: [self],
+      ready: [self],
+      startAt: 123,
+    };
+    const state: RoomState = {
+      roomId: crypto.randomUUID(),
+      take,
+      peers: [
+        {
+          id: self,
+          name: "Gast",
+          role: "guest",
+          connected: true,
+          media: { micMuted: false, camMuted: false, sharing: false },
+          ready: false,
+          recording: active,
+        },
+      ],
+    };
+    expect(interruptedActiveTake(state, self)).toBe(take);
+    expect(interruptedActiveTake(state, crypto.randomUUID())).toBeNull();
+    expect(
+      interruptedActiveTake(
+        { ...state, take: { ...take, phase: "stopping", stopAt: 456 } },
+        self,
+      ),
+    ).toBeNull();
+    expect(
+      interruptedActiveTake({ ...state, take: { ...take, ready: [] } }, self),
+    ).toBeNull();
+    state.peers[0].recording = { ...active, state: "finalizing" };
+    expect(interruptedActiveTake(state, self)).toBeNull();
+    state.peers[0].recording = { ...active, recordingId: crypto.randomUUID() };
+    expect(interruptedActiveTake(state, self)).toBeNull();
+  });
   it("finalizes an orphaned room take after coordinator state loss, without affecting solo capture or an ordinary reconnect", () => {
     const roomId = crypto.randomUUID(),
       recordingId = crypto.randomUUID();
@@ -80,4 +129,51 @@ describe("recording status after reconnect", () => {
     ).toBeNull();
     expect(reconnectedRecordingStatus(undefined, undefined)).toBeNull();
   });
+});
+
+it("extends only the authenticated room's unfinished originals and refuses stale writers after completion", async () => {
+  const store = new LocalStore(
+    new MemoryDirectory() as unknown as FileSystemDirectoryHandle,
+  );
+  const recordedAt = new Date().toISOString();
+  const original: RecordingMeta = {
+    formatVersion: 1,
+    recordingId: crypto.randomUUID(),
+    participantId: crypto.randomUUID(),
+    participantName: "Synthetic",
+    createdAt: recordedAt,
+    sessionStartedAt: recordedAt,
+    roomId: crypto.randomUUID(),
+    purpose: "recording",
+    appVersion: "test",
+    trackIds: [crypto.randomUUID()],
+  };
+  await store.initialize(original);
+  await expect(
+    store.unfinishedRecording({ ...original, roomId: crypto.randomUUID() }),
+  ).rejects.toThrow();
+  await expect(
+    store.unfinishedRecording({ ...original, sessionStartedAt: undefined }),
+  ).rejects.toThrow();
+  const previous = await store.unfinishedRecording(original);
+  const fresh = [crypto.randomUUID(), crypto.randomUUID()];
+  await expect(
+    store.reviseRecording(previous, { add: [fresh[0], fresh[0]] }),
+  ).rejects.toThrow();
+  const continued = await store.reviseRecording(previous, { add: fresh });
+  expect(continued.trackIds).toEqual([...original.trackIds, ...fresh]);
+  expect(await store.reviseRecording(previous, { add: fresh })).toEqual(
+    continued,
+  );
+  await store.finish(continued, {
+    formatVersion: 1,
+    recordingId: continued.recordingId,
+    participantId: continued.participantId,
+    finishedAt: recordedAt,
+    sources: [],
+  });
+  await expect(store.unfinishedRecording(original)).rejects.toThrow();
+  await expect(
+    store.reviseRecording(previous, { add: fresh }),
+  ).rejects.toThrow();
 });

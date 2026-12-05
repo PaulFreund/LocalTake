@@ -14,6 +14,7 @@ import { syntheticReplacementDevices } from "./source-lifecycle-cases.mjs";
 
 assert.equal(process.platform, "win32");
 const changeSources = process.argv[2] === "source-changes";
+const restartWeb = process.argv[2] === "web-restart";
 const addNativeSources = process.argv[2] === "native-additions";
 const switchNativeSources = process.argv[2] === "native-switch";
 const removeAllNativeSources = process.argv[2] === "native-remove-all";
@@ -536,6 +537,70 @@ async function startServices() {
   );
   await ready(origin, vite);
 }
+async function restartWebCapture(id, participantId) {
+  const active = `s.recording?.meta.recordingId===${JSON.stringify(id)} && s.recording.status.sources.length===2 && s.recording.status.sources.every(t=>t.segments>0)`;
+  const scan = () =>
+    browser.read(
+      `await s.store.scan(${JSON.stringify(id)},${JSON.stringify(participantId)})`,
+    );
+  await browser.wait(active, "Browser originals are durable before restart");
+  const before = await scan();
+  const link = await browser.read("location.href");
+  await browser.stop(true);
+  await browser.start();
+  await browser.open(link);
+  await browser.wait(
+    `s.interruptedTake?.id===${JSON.stringify(id)} && s.room.credentials.participantId===${JSON.stringify(participantId)} && !!s.store`,
+    "Original browser identity and active take restored",
+  );
+  await browser.act(`
+    s.exportAll=async()=>{};
+    await s.mesh.pause(true);
+    await s.ensureDefaultSources(); await s.capture.synthetic();
+    for (const kind of ['audio','video']) {
+      const keep=s.capture.sources.find(x=>x.kind===kind&&x.synthetic);
+      for (const src of s.capture.sources.filter(x=>x.kind===kind&&x!==keep)) s.capture.remove(src.id);
+    }
+    s.invalidate(); s.syncDialog=false; s.changed();
+  `);
+  await browser.wait(
+    "!s.resumeBlocked",
+    "Sources ready to resume in mixed room",
+  );
+  await browser.act("await s.resumeRecording();");
+  await browser.wait(
+    active,
+    "Browser writes new originals under the same take",
+  );
+  const continued = await scan();
+  assert.equal(continued.tracks.length, 4);
+  verifyResumedSegments(before, continued);
+  const previous = new Set(before.recording.trackIds);
+  assert(continued.segments.some((segment) => !previous.has(segment.trackId)));
+  return continued;
+}
+function verifyResumedSegments(expected, actual) {
+  for (const segment of expected.segments)
+    assert(
+      actual.segments.some(
+        (target) =>
+          target.trackId === segment.trackId &&
+          target.epochId === segment.epochId &&
+          target.sequence === segment.sequence &&
+          target.sha256 === segment.sha256,
+      ),
+    );
+}
+function verifyResumedOriginals(expected, actual) {
+  assert.equal(actual.recording.recordingId, expected.recording.recordingId);
+  assert.equal(
+    actual.recording.participantId,
+    expected.recording.participantId,
+  );
+  assert.deepEqual(actual.recording.trackIds, expected.recording.trackIds);
+  assert.equal(actual.complete, false);
+  verifyResumedSegments(expected, actual);
+}
 async function nativeToWeb() {
   await browser.open(origin);
   await webSources();
@@ -565,6 +630,28 @@ async function nativeToWeb() {
     `s.recording?.meta.recordingId===${JSON.stringify(id)}`,
     "Web host captures the same take",
   );
+  if (restartWeb) {
+    const expected = await restartWebCapture(id, webHost);
+    await browser.act("await s.record();");
+    await native.wait(
+      (s) => s.recorder.status?.state === "saved",
+      "Native guest finalizes across Web host restart",
+    );
+    await browser.wait(
+      `!s.recording && s.library.some(item=>item.recording.recordingId===${JSON.stringify(id)} && item.recording.participantId===${JSON.stringify(sourceId)} && item.complete)`,
+      "Reopened Web host receives the uninterrupted native originals",
+    );
+    verifyResumedOriginals(
+      expected,
+      await browser.read(
+        `await s.store.scan(${JSON.stringify(id)},${JSON.stringify(webHost)})`,
+      ),
+    );
+    cases.push({ browserRole: "host", take: id, earlierAndNewOriginals: true });
+    await native.close();
+    await browser.act("await s.leave(true);");
+    return;
+  }
   let removed = [];
   let added;
   let switched;
@@ -777,6 +864,30 @@ async function webToNative() {
     `s.recording?.meta.recordingId===${JSON.stringify(secondId)}&&s.recording.sourcesEditable`,
     "actual Web guest capture",
   );
+  if (restartWeb) {
+    const expected = await restartWebCapture(secondId, webId);
+    native.send({
+      type: "stop",
+      commandId: randomUUID(),
+      recordingId: secondId,
+    });
+    await native.wait(
+      (s) => s.recorder.status?.state === "saved",
+      "Native host finalizes across Web guest restart",
+    );
+    await browser.wait(
+      `s.sync.items.some(item=>item.state==='done' && item.inventory.recording.recordingId===${JSON.stringify(secondId)})`,
+      "Reopened Web guest receives the native archive acknowledgement",
+    );
+    await native.close();
+    verifyResumedOriginals(expected, await report(native, secondId, webId));
+    cases.push({
+      browserRole: "guest",
+      take: secondId,
+      earlierAndNewOriginals: true,
+    });
+    return;
+  }
   let addedTrack;
   let removed = [];
   let added;
@@ -989,15 +1100,17 @@ const result = {
   unhandledOrCsp: browser.failures.length,
   remainingOwnedChildren: children.size,
   devicesOpened: false,
-  scope: switchNativeSources
-    ? "Loopback Windows/Web rooms in both host roles. In-take native camera/microphone switches, failed and cancelled replacements, covered track windows, independent decode and resumable transfer. Synthetic media only."
-    : addNativeSources
-      ? "Loopback Windows/Web rooms in both host roles with synthetic in-take native camera and microphone additions and unsuccessful/cancelled preparation. Original transfer resumes after native process restart."
-      : removeNativeSources
-        ? "Loopback rooms with synthetic native and Web recorders in both host roles. Native camera and microphone retire during capture. Original transfers resume after the native process restarts. Synthetic devices only."
-        : changeSources
-          ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
-          : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
+  scope: restartWeb
+    ? "Loopback Windows/Web rooms in both host roles. Browser process restart, continuation and transfer of originals from both processes. Synthetic media only."
+    : switchNativeSources
+      ? "Loopback Windows/Web rooms in both host roles. In-take native camera/microphone switches, failed and cancelled replacements, covered track windows, independent decode and resumable transfer. Synthetic media only."
+      : addNativeSources
+        ? "Loopback Windows/Web rooms in both host roles with synthetic in-take native camera and microphone additions and unsuccessful/cancelled preparation. Original transfer resumes after native process restart."
+        : removeNativeSources
+          ? "Loopback rooms with synthetic native and Web recorders in both host roles. Native camera and microphone retire during capture. Original transfers resume after the native process restarts. Synthetic devices only."
+          : changeSources
+            ? "Loopback room with native synthetic audio host and Web canvas/oscillator guest. Microphone added and removed in the take. RTC delivery resumes after the native receiver restarts. Live paused, export deferred, synthetic devices only."
+            : "actual loopback HTTP/WS clock/auth/room + production native/Vue recorders, file storage, AutomaticSync and RTC originals; paced synthetic native 320x180 NV12/44.1k stereo/48k mono, Web canvas/oscillator; live paused/inactive slots; automatic export deferred; no sensor, TLS, physical timing, mobile or full parity proof",
 };
 await writeFile(
   join(root, "result.json"),

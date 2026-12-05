@@ -28,6 +28,7 @@ import { exportSession, exportScreenPreviews } from "../export/exporter.js";
 import type { ScreenPreviewSource } from "../export/screen-preview-color.js";
 import { RoomClient } from "../room/client.js";
 import {
+  interruptedActiveTake,
   lostCoordinatedTake,
   reconnectedRecordingStatus,
 } from "../room/recovery.js";
@@ -615,6 +616,36 @@ export class StudioRuntime extends EventTarget {
       ["preparing", "recording"].includes(this.room.state.take.phase),
     );
   }
+  get interruptedTake() {
+    const { connected, credentials, state } = this.room;
+    if (!connected || !credentials || state?.roomId !== credentials.roomId)
+      return null;
+    const take = interruptedActiveTake(state, credentials.participantId);
+    return take &&
+      !this.recording &&
+      this.lastRecording?.meta.recordingId !== take.id
+      ? take
+      : null;
+  }
+  get resumeBlocked() {
+    if (this.optedOut) return "Lokale Aufnahmefreigabe einschalten.";
+    if (this.directoryToReconnect || !this.store || !this.storageWritable)
+      return "Aufnahmeordner freigeben.";
+    if (this.store.pendingError) return this.store.pendingError.message;
+    if (this.sourcesChanging) return "Gerätewechsel zuerst abschließen.";
+    if (!this.sources.length) return "Kamera oder Mikrofon wählen.";
+    if (!this.resumeClockReady()) return "Raumzeit wird gemessen.";
+    if (this.stoppingLocal || this.storageChoosing || this.pendingStart)
+      return "Laufenden Vorgang abwarten.";
+    return "";
+  }
+  private resumeClockReady() {
+    const epoch = this.room.serverEpoch;
+    return (
+      !!epoch &&
+      this.room.clock.recentRoundTripMs(undefined, epoch) !== undefined
+    );
+  }
   get archiveDestination() {
     return this.room.state?.peers.find(
       (p) => p.id === this.archiveDestinationId,
@@ -842,7 +873,9 @@ export class StudioRuntime extends EventTarget {
       this.sourcesChanging ||
       this.pendingStart ||
       this.stoppingLocal !== null ||
-      (this.recording ? !this.recording.sourcesEditable : this.groupActive)
+      (this.recording
+        ? !this.recording.sourcesEditable
+        : this.groupActive && !this.interruptedTake)
     );
   }
   invalidate() {
@@ -1612,6 +1645,8 @@ export class StudioRuntime extends EventTarget {
       });
       void this.stopLocal().catch((error) => this.report(error));
     }
+    if (!value && this.interruptedTake)
+      this.reportInterrupted(this.interruptedTake.id);
     this.publishPresence();
     this.changed();
   }
@@ -1824,7 +1859,7 @@ export class StudioRuntime extends EventTarget {
     }
     this.roomAccessRevision++;
     await this.stopProbe();
-    if (this.recording) await this.stopLocal();
+    if (this.recording || this.preparation) await this.stopLocal();
     if (this.uploadPending && !force) {
       this.leaveRequested = true;
       this.syncDialog = true;
@@ -1977,6 +2012,7 @@ export class StudioRuntime extends EventTarget {
         this.changed();
         return;
       }
+      if (this.interruptedTake) this.reportInterrupted(this.interruptedTake.id);
       await this.stopLocal();
       return;
     }
@@ -2006,6 +2042,22 @@ export class StudioRuntime extends EventTarget {
         })
       : false;
   }
+  private reportInterrupted(recordingId?: string) {
+    if (!this.room.connected) return;
+    const previous = this.room.state?.peers.find(
+      (peer) => peer.id === this.room.credentials?.participantId,
+    )?.recording;
+    if (recordingId && previous?.recordingId !== recordingId) return;
+    const status = reconnectedRecordingStatus(undefined, previous);
+    if (status && this.room.send({ type: "record.status", status })) {
+      this.notice =
+        "Die lokale Aufnahme wurde unterbrochen. Gesicherte Segmente bleiben im Archiv.";
+      this.diagnostics.record("recorder", "interrupted_by_reload", {
+        recordingId: status.recordingId,
+      });
+      this.changed();
+    }
+  }
   private async message(message: ServerMessage) {
     if (message.type === "error") this.report(message.message);
     if (message.type === "welcome") {
@@ -2020,24 +2072,15 @@ export class StudioRuntime extends EventTarget {
       this.presenceSent = "";
       this.uploadSent = "";
       this.publishPresence();
-      const localStatus = (this.recording || this.lastRecording)?.status;
-      const status = reconnectedRecordingStatus(
-        localStatus,
-        message.state.peers.find((peer) => peer.id === message.participantId)
-          ?.recording,
-      );
-      if (status) {
-        if (!localStatus) {
-          this.notice =
-            "Die Aufnahme dieses Geräts wurde durch Neuladen unterbrochen. Gesicherte Teilsegmente bleiben erhalten. Für weitere Aufnahmen nach dem gemeinsamen Stopp einen neuen Take starten.";
-          this.diagnostics.record("recorder", "interrupted_by_reload", {
-            recordingId: status.recordingId,
-          });
-        }
-        this.room.send({
-          type: "record.status",
-          status,
-        });
+      const local = this.recording || this.lastRecording;
+      if (local && !local.resumePending)
+        this.room.send({ type: "record.status", status: local.status });
+      if (!interruptedActiveTake(message.state, message.participantId)) {
+        const previous = message.state.peers.find(
+          (peer) => peer.id === message.participantId,
+        )?.recording;
+        if (previous?.recordingId !== local?.meta.recordingId)
+          this.reportInterrupted();
       }
     }
     if (message.type === "room.state" || message.type === "welcome") {
@@ -2060,6 +2103,13 @@ export class StudioRuntime extends EventTarget {
       const preparation = this.preparation;
       const retired =
         take && ["stopping", "done", "cancelled"].includes(take.phase);
+      if (
+        message.type === "room.state" &&
+        retired &&
+        (!this.recording || this.recording.resumePending) &&
+        this.lastRecording?.meta.recordingId !== take.id
+      )
+        this.reportInterrupted(take.id);
       const excluded =
         preparation &&
         take?.id === preparation.take.id &&
@@ -2354,6 +2404,82 @@ export class StudioRuntime extends EventTarget {
       /* best effort; never represented as recording safety */
     }
   }
+  async resumeRecording() {
+    const take = this.interruptedTake;
+    const credentials = this.room.credentials;
+    const blocked = this.resumeBlocked;
+    if (blocked) throw new Error(blocked);
+    if (!take || !credentials || take.startAt === undefined) return;
+    this.validate();
+    const store = this.store;
+    const startAt = take.startAt;
+    const resumeAt = () => {
+      const state = this.room.state;
+      const current =
+        state && interruptedActiveTake(state, credentials.participantId);
+      if (
+        !this.room.connected ||
+        this.room.credentials !== credentials ||
+        state?.roomId !== credentials.roomId ||
+        current?.id !== take.id ||
+        current.commandId !== take.commandId ||
+        current.createdAt !== take.createdAt ||
+        current.startAt !== startAt ||
+        this.pendingGroupStop?.recordingId === take.id ||
+        this.optedOut ||
+        this.store !== store
+      )
+        throw new DOMException(
+          "Die laufende Aufnahme kann nicht mehr fortgesetzt werden.",
+          "AbortError",
+        );
+      const localStart = this.room.clock.serverToLocal(startAt);
+      if (
+        !this.resumeClockReady() ||
+        !Number.isFinite(localStart) ||
+        localStart > performance.now()
+      )
+        throw new Error(
+          "Der Start dieses Takes kann auf der aktuellen Raumzeit noch nicht zugeordnet werden.",
+        );
+      return localStart;
+    };
+    const session = this.newRecording(take.id, take, resumeAt);
+    const preparation = {
+      roomId: credentials.roomId,
+      participantId: credentials.participantId,
+      take,
+      session,
+      ready: false,
+    };
+    this.preparation = preparation;
+    this.pendingStart = true;
+    this.changed();
+    try {
+      await this.stopProbe();
+      resumeAt();
+      await session.prepare();
+      if (this.preparation !== preparation) return;
+      resumeAt();
+      this.pendingStart = false;
+      await this.startRecording(take.id, session);
+      if (this.recording === session && !this.stoppingLocal) {
+        this.notice =
+          "Aufnahme fortgesetzt. Die Unterbrechung bleibt im Archiv sichtbar.";
+        this.changed();
+      }
+    } catch (error) {
+      await session.stop();
+      if ((error as Error).name !== "AbortError") throw error;
+    } finally {
+      if (this.preparation === preparation) {
+        this.preparation = null;
+        this.pendingStart = false;
+        this.publishPresence();
+        this.changed();
+      }
+    }
+  }
   private async startRecording(
     recordingId: string,
     prepared?: RecordingSession,
@@ -2381,7 +2507,11 @@ export class StudioRuntime extends EventTarget {
       this.changed();
     }
   }
-  private newRecording(recordingId: string, take?: RoomTake) {
+  private newRecording(
+    recordingId: string,
+    take?: RoomTake,
+    resumeAt?: () => number,
+  ) {
     return new RecordingSession(
       this.store!,
       this.capture,
@@ -2398,6 +2528,7 @@ export class StudioRuntime extends EventTarget {
         sessionStartedAt: take?.createdAt,
         purpose: "recording",
       },
+      resumeAt,
     );
   }
   private async begin(
@@ -2422,6 +2553,7 @@ export class StudioRuntime extends EventTarget {
     let lastSent = 0;
     session.addEventListener("change", () => {
       this.changed();
+      if (session.resumePending) return;
       if (
         performance.now() - lastSent >= 1000 ||
         ["saved", "partial", "failed"].includes(session.status.state)
@@ -2439,6 +2571,11 @@ export class StudioRuntime extends EventTarget {
       this.diagnostics.record("recorder", "started", { recordingId });
       await this.wake();
     } catch (error) {
+      if (session.resumePending) {
+        this.recording = null;
+        await session.stop();
+        throw error;
+      }
       this.lastRecording = session;
       this.recording = null;
       this.armed = false;

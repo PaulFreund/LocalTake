@@ -23,14 +23,15 @@ const restore = async (browser, link, identity) => {
     identity,
   );
 };
-const prepare = async (browser) => {
-  await browser.act(`await s.capture.synthetic();
+const prepare = async (browser, probe = true) => {
+  await browser.act(`await s.ensureDefaultSources(); await s.capture.synthetic();
     for (const kind of ['audio','video']) {const keep=s.capture.sources.find(x=>x.kind===kind&&x.synthetic);for(const source of s.capture.sources.filter(x=>x.kind===kind&&x!==keep))s.capture.remove(source.id);}
     s.invalidate();s.syncDialog=false;s.changed();`);
-  await browser.wait(
-    "s.probePassed && !s.probing && (s.armed||(s.arm(true),s.armed)) && !s.busy",
-    "Synthetic sources ready",
-  );
+  if (probe)
+    await browser.wait(
+      "s.probePassed && !s.probing && (s.armed||(s.arm(true),s.armed)) && !s.busy",
+      "Synthetic sources ready",
+    );
 };
 const start = async () => {
   await prepare(host);
@@ -51,6 +52,20 @@ const snapshot = async (browser) =>
   browser.read(
     "({owner:s.room.credentials.participantId,segments:(await s.store.scan(s.recording.meta.recordingId,s.room.credentials.participantId)).segments.map(t=>({trackId:t.trackId,epochId:t.epochId,sequence:t.sequence,sha256:t.sha256}))})",
   );
+const continueCapture = async (browser, id) => {
+  assert.equal(await browser.read("!s.recording && !!s.interruptedTake"), true);
+  await prepare(browser, false);
+  await browser.wait(
+    "!s.resumeBlocked",
+    "Sources and room clock ready after browser restart",
+  );
+  await browser.act("await s.resumeRecording();");
+  await browser.wait(
+    `s.recording?.meta.recordingId===${JSON.stringify(id)} && s.recording.status.sources.length===2 && s.recording.status.sources.every(t=>t.segments>0)`,
+    "Same take has fresh committed tracks after the process restart",
+  );
+  return snapshot(browser);
+};
 const collected = async (id) => {
   await host.wait(
     `!s.recording && !s.groupRecording && !s.busy && !s.uploadPending && !s.exportPending && !s.archiveWriting && s.library.filter(i=>i.recording.recordingId===${JSON.stringify(id)}).length===2`,
@@ -523,10 +538,39 @@ try {
 
       id = await start();
       before = [await snapshot(host), await snapshot(guest)];
+      assert.equal(await host.read("s.mark(0)"), true);
+      const markerFile = async (browser) =>
+        browser.act(`
+        const marker=s.room.state.take.markers[0];
+        const base=await s.store.participant(${JSON.stringify(id)},s.room.credentials.participantId);
+        const events=await base.getDirectoryHandle('events');
+        return (await (await events.getFileHandle(marker.id+'.json')).getFile()).text();`);
+      const markers = new Map();
+      for (const browser of [guest, host]) {
+        await browser.wait(
+          "s.room.state.take.markers?.length===1",
+          "Marker observed before restart",
+        );
+        await browser.wait(
+          "s.recording.metadataJobs.size===0",
+          "Marker committed before restart",
+        );
+        markers.set(browser, await markerFile(browser));
+      }
       for (const browser of [guest, host]) {
         await browser.stop(true);
         await browser.start();
         await restore(browser, links.get(browser), identities.get(browser));
+        const continued = await continueCapture(browser, id);
+        const prior = before.find((entry) => entry.owner === continued.owner);
+        assert(
+          continued.segments.some(
+            (segment) =>
+              !prior.segments.some((old) => old.trackId === segment.trackId),
+          ),
+        );
+        before.push(continued);
+        assert.equal(await markerFile(browser), markers.get(browser));
       }
       await host.act("if(s.groupActive)await s.record();");
       await collected(id);
@@ -549,7 +593,7 @@ try {
         "Acknowledged guest does not resend after browser restart",
       );
       summary.push(
-        "hard browser process-tree kill during recording, both roles; acknowledged restart and repeated export",
+        "hard browser process kill and explicit continuation of the same take in both roles; unchanged markers and earlier segments, fresh tracks, acknowledged restart and repeated export",
       );
       console.log(summary.at(-1));
 

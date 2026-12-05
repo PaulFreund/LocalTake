@@ -28,23 +28,24 @@ export async function recoveryCases(api) {
     );
     return next;
   };
-  const prepare = async (page) => {
+  const prepare = async (page, probe = true) => {
     await send("Page.bringToFront", {}, page);
     await send("Emulation.setFocusEmulationEnabled", { enabled: true }, page);
     await evaluate(
       page,
-      `await s.capture.synthetic();
+      `await s.ensureDefaultSources(); await s.capture.synthetic();
       for(const kind of ['audio','video']) {
         const keep=s.capture.sources.find(x=>x.kind===kind&&x.synthetic);
         for(const source of s.capture.sources.filter(x=>x.kind===kind&&x!==keep)) s.capture.remove(source.id);
       }
       s.invalidate(); s.syncDialog=false; s.changed(); true`,
     );
-    await wait(
-      page,
-      "s.probePassed && !s.probing && (s.armed||(s.arm(true),s.armed))",
-      "Reopened synthetic sources ready",
-    );
+    if (probe)
+      await wait(
+        page,
+        "s.probePassed && !s.probing && (s.armed||(s.arm(true),s.armed))",
+        "Reopened synthetic sources ready",
+      );
   };
   const start = async () => {
     await prepare(host);
@@ -68,13 +69,34 @@ export async function recoveryCases(api) {
       page,
       "(await s.store.scan(s.recording.meta.recordingId,s.room.credentials.participantId)).segments.map(t=>({trackId:t.trackId,epochId:t.epochId,sequence:t.sequence,sha256:t.sha256}))",
     );
+  const resumeButton =
+    "[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Aufnahme fortsetzen')";
+  const resumeLocal = async (page, id) => {
+    assert.equal(
+      await evaluate(page, "!s.recording && !!s.interruptedTake"),
+      true,
+    );
+    await prepare(page, false);
+    await wait(
+      page,
+      `!!(${resumeButton}) && !(${resumeButton}).disabled`,
+      "Continuation available after choosing sources",
+    );
+    await evaluate(page, `(${resumeButton}).click(); true`);
+    await wait(
+      page,
+      `s.recording?.meta.recordingId===${JSON.stringify(id)} && s.recording.status.sources.length===2 && s.recording.status.sources.every(t=>t.segments>0)`,
+      "Reopened recorder commits new originals to the active take",
+    );
+    return evaluate(page, "s.recording.status.sources.map(t=>t.trackId)");
+  };
   const settled = (id) =>
     wait(
       host,
       `!s.recording && !s.groupRecording && !s.uploadPending && !s.exportPending && !s.archiveWriting && s.library.filter(i=>i.recording.recordingId===${JSON.stringify(id)}).length===2 && !s.busy`,
       "Recovered take collected at host",
     );
-  const verify = async (id, owner, durable) => {
+  const verify = async (id, owner, durable, resumedTracks = []) => {
     const inventories = await evaluate(
       host,
       `s.library.filter(i=>i.recording.recordingId===${JSON.stringify(id)}).map(i=>({participantId:i.recording.participantId,complete:i.complete,segments:i.segments.map(t=>({trackId:t.trackId,epochId:t.epochId,sequence:t.sequence,sha256:t.sha256}))}))`,
@@ -91,6 +113,10 @@ export async function recoveryCases(api) {
         ),
         "A durable segment or its identity changed",
       );
+    for (const track of resumedTracks) {
+      assert(!durable.some((segment) => segment.trackId === track));
+      assert(partial.segments.some((segment) => segment.trackId === track));
+    }
     assert.equal(
       inventories.find((i) => i.participantId !== owner.participantId).complete,
       true,
@@ -131,32 +157,72 @@ export async function recoveryCases(api) {
   const guestSegments = await segments(guest);
   guest = await reopen(guest);
   assert.deepEqual(await identity(guest), originalGuest);
-  await wait(
-    host,
-    "s.room.state.peers.some(p=>p.role==='guest'&&p.recording?.state==='partial')",
-    "Host sees interrupted guest",
-  );
+  const resumedGuest = await resumeLocal(guest, id);
   await evaluate(host, "await s.record(); true");
   await settled(id);
-  await verify(id, originalGuest, guestSegments);
+  await verify(id, originalGuest, guestSegments, resumedGuest);
   console.log(
-    "Recovery: duplicate identity blocked; closed guest tab retains segments, transfers partial take and re-exports once",
+    "Recovery: duplicate identity blocked; guest continues the same take after reopening and transfers old and new segments",
   );
 
   id = await start();
   const hostSegments = await segments(host);
   host = await reopen(host);
   assert.deepEqual(await identity(host), originalHost);
-  await wait(
-    host,
-    "s.room.state.peers.some(p=>p.role==='host'&&p.recording?.state==='partial')",
-    "Reopened host reports partial capture",
-  );
+  const resumedHost = await resumeLocal(host, id);
   await evaluate(host, "await s.record(); true");
   await settled(id);
-  await verify(id, originalHost, hostSegments);
+  await verify(id, originalHost, hostSegments, resumedHost);
   console.log(
-    "Recovery: closed host tab retains identity and segments, stops guest, collects originals and re-exports once",
+    "Recovery: reopened host continues the same take, stops both peers and retains old and new originals",
+  );
+
+  id = await start();
+  const cancelledSegments = await segments(guest);
+  guest = await reopen(guest);
+  await prepare(guest, false);
+  await wait(
+    guest,
+    `!!(${resumeButton}) && !(${resumeButton}).disabled`,
+    "Interrupted guest can attempt continuation",
+  );
+  await evaluate(
+    guest,
+    `
+    const read=s.store.unfinishedRecording.bind(s.store);
+    s.store.unfinishedRecording=async(...args)=>{
+      await new Promise(resolve=>globalThis.releaseInterruptedRead=resolve);
+      return read(...args);
+    };
+    (${resumeButton}).click(); true`,
+  );
+  await wait(
+    guest,
+    "!!globalThis.releaseInterruptedRead",
+    "Continuation has opened its archive",
+  );
+  await evaluate(host, "await s.record(); true");
+  await wait(
+    guest,
+    "s.room.state.take.phase!=='recording'",
+    "Stop supersedes continuation",
+  );
+  await evaluate(
+    guest,
+    "delete s.store.unfinishedRecording; globalThis.releaseInterruptedRead(); true",
+  );
+  await settled(id);
+  await verify(id, originalGuest, cancelledSegments);
+  assert.deepEqual(
+    await evaluate(
+      guest,
+      `(await s.store.scan(${JSON.stringify(id)},s.room.credentials.participantId)).recording.trackIds`,
+    ),
+    [...new Set(cancelledSegments.map((segment) => segment.trackId))],
+    "A stopped take must never enroll fresh tracks after pending I/O",
+  );
+  console.log(
+    "Recovery: confirmed stop cancels pending continuation and preserves the original inventory",
   );
 
   id = await start();
@@ -185,11 +251,11 @@ export async function recoveryCases(api) {
   assert.deepEqual(await identity(guest), originalGuest);
   await wait(
     host,
-    "s.sessions.length===4 && s.sessions.every(t=>t.participants.length===2)",
+    "s.sessions.length===5 && s.sessions.every(t=>t.participants.length===2)",
     "All historical session participants survive reopen",
   );
   console.log(
-    "Recovery: signaling replacement keeps live recording; both roles reopen all four takes with stable identities",
+    "Recovery: signaling replacement keeps live recording; both roles reopen all five takes with stable identities",
   );
   if (process.env.LOCALTAKE_SMOKE_RESTART_COORDINATOR === "1")
     await restartCoordinator();

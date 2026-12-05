@@ -898,23 +898,57 @@ export class LocalStore {
       this.options.onWriteProgress,
     );
   }
+  async unfinishedRecording(request: RecordingMeta): Promise<RecordingMeta> {
+    const dir = await this.participant(
+      request.recordingId,
+      request.participantId,
+    );
+    const previous = recordingMetaSchema.parse(
+      await readJson(dir, "recording.json"),
+    );
+    if (
+      this.area !== "local" ||
+      previous.purpose !== "recording" ||
+      previous.recordingId !== request.recordingId ||
+      previous.participantId !== request.participantId ||
+      !request.roomId ||
+      previous.roomId !== request.roomId ||
+      !request.sessionStartedAt ||
+      previous.sessionStartedAt !== request.sessionStartedAt ||
+      previous.trackWindows ||
+      (await existingFile(dir, "completion.json"))
+    )
+      throw new Error(
+        "Der Aufnahmeordner enthält keinen offenen Originalbestand für diesen Take.",
+      );
+    return previous;
+  }
   async reviseRecording(
     recording: RecordingMeta,
     change:
-      | { add: string }
+      | { add: string | readonly string[] }
       | { trackWindows: NonNullable<RecordingMeta["trackWindows"]> },
   ): Promise<RecordingMeta> {
     const previous = recordingMetaSchema.parse(recording);
+    const additions =
+      "add" in change
+        ? typeof change.add === "string"
+          ? [change.add]
+          : change.add
+        : [];
     if (
       this.area !== "local" ||
       previous.purpose !== "recording" ||
       previous.trackWindows ||
-      ("add" in change && previous.trackIds.includes(change.add))
+      ("add" in change &&
+        (!additions.length ||
+          new Set([...previous.trackIds, ...additions]).size !==
+            previous.trackIds.length + additions.length))
     )
       throw new Error("Diese Aufnahmemetadaten können nicht erweitert werden.");
     const updated = recordingMetaSchema.parse(
       "add" in change
-        ? { ...previous, trackIds: [...previous.trackIds, change.add] }
+        ? { ...previous, trackIds: [...previous.trackIds, ...additions] }
         : { ...previous, trackWindows: change.trackWindows },
     );
     const dir = await this.participant(
@@ -931,12 +965,12 @@ export class LocalStore {
     const wanted = JSON.stringify(updated);
     await withOriginalFileLock(dir, name, async () => {
       const stored = await read();
-      if (stored === wanted) return;
       if (
-        stored !== JSON.stringify(previous) ||
-        (await existingFile(dir, "completion.json"))
+        (await existingFile(dir, "completion.json")) ||
+        (stored !== wanted && stored !== JSON.stringify(previous))
       )
         throw new Error("Aufnahmemetadaten wurden zwischenzeitlich geändert.");
+      if (stored === wanted) return;
       await replaceJson(dir, name, updated);
       if ((await read()) !== wanted)
         throw new Error(
@@ -1088,12 +1122,17 @@ export class LocalStore {
       recording.recordingId,
       recording.participantId,
     );
-    await writeJson(
-      await directory(base, ["events"], true, this.writerDirectories),
-      name,
-      event,
-      this.options.onWriteProgress,
-    );
+    const dir = await directory(base, ["events"], true, this.writerDirectories);
+    if (event.type === "marker" && (await existingFile(dir, name))?.size) {
+      const previous = recordingEventSchema.parse(await readJson(dir, name));
+      // The room marker is stable across page origins. Keep its original local time.
+      if (
+        JSON.stringify(previous) ===
+        JSON.stringify({ ...event, localMs: previous.localMs })
+      )
+        return;
+    }
+    await writeJson(dir, name, event, this.options.onWriteProgress);
   }
   async commit(
     recording: RecordingMeta,

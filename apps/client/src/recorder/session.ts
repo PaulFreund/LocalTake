@@ -27,6 +27,8 @@ const FINALIZE_MAX_MS = 120_000;
 const FINALIZE_METADATA_MS = 30_000;
 const CAPTURE_IDLE_MS = 8_000;
 const CAPTURE_REPLY_MS = 2_000;
+const RESTART_GAP =
+  "Das erneute Öffnen der Seite hat die lokale Aufnahme unterbrochen.";
 
 type Runner = {
   sourceId: string;
@@ -51,18 +53,21 @@ export class RecordingSession extends EventTarget {
   private sourceChange: Promise<void> | null = null;
   private candidate: Runner | null = null;
   private readonly sourceTimes = new Map<string, Partial<CaptureWindow>>();
+  private predecessor: RecordingMeta | null = null;
+  private resumeCommitted = false;
   private timing: CaptureWindow | null = null;
   private readonly mediaStarts = new Map<string, number>();
   private issues: string[] = [];
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private startedAtMs = performance.now();
+  private timelineStartMs = this.startedAtMs;
   private lastClockAt = 0;
   private clockWriting = false;
   private readonly clockTracks: TrackMeta[] = [];
   private reportedErrors = new Set<string>();
   private metadataJobs = new Set<Promise<unknown>>();
   get elapsedSeconds() {
-    return (performance.now() - this.startedAtMs) / 1000;
+    return (performance.now() - this.timelineStartMs) / 1000;
   }
   get savedThroughSeconds() {
     const progress = this.status.sources.map((source) => ({
@@ -83,9 +88,16 @@ export class RecordingSession extends EventTarget {
   get sourcesEditable() {
     return this.active && !this.stopRequested && !this.sourceChange;
   }
+  get resumePending() {
+    return !!this.resumeAt && !this.resumeCommitted;
+  }
+  get resumed() {
+    return this.resumeCommitted;
+  }
   hasSource(id: string) {
     return (
       this.meta.trackIds.includes(id) &&
+      !this.predecessor?.trackIds.includes(id) &&
       this.sourceTimes.get(id)?.stopMs === undefined
     );
   }
@@ -111,6 +123,7 @@ export class RecordingSession extends EventTarget {
       RecordingMeta,
       "roomId" | "sessionName" | "sessionStartedAt" | "purpose"
     >,
+    private readonly resumeAt?: () => number,
   ) {
     super();
     this.meta = {
@@ -227,8 +240,27 @@ export class RecordingSession extends EventTarget {
     this.checkOpen();
     this.releaseOriginals = await holdOriginals(this.meta);
     this.checkOpen();
+    let recording = this.meta;
     await storageDeadline(
-      () => this.store.initialize(this.meta),
+      async (signal) => {
+        if (this.resumeAt) {
+          const previous = await this.store.unfinishedRecording(this.meta);
+          signal.throwIfAborted();
+          this.resumeAt();
+          const trackIds = [...previous.trackIds, ...this.meta.trackIds];
+          if (
+            trackIds.length > 16 ||
+            new Set(trackIds).size !== trackIds.length
+          )
+            throw new Error(
+              "Für diese Quellen sind im Take keine freien Aufnahmespuren verfügbar.",
+            );
+          this.predecessor = previous;
+          recording = { ...previous, trackIds };
+        } else {
+          await this.store.initialize(this.meta);
+        }
+      },
       "Aufnahmemetadaten vorbereiten",
       30_000,
     );
@@ -241,7 +273,7 @@ export class RecordingSession extends EventTarget {
     for (const source of this.sources) {
       if (source.track.readyState !== "live")
         throw new Error(`${source.label}: Gerät nicht verfügbar.`);
-      this.runners.push(this.createRunner(source, context));
+      this.runners.push(this.createRunner(source, context, recording));
     }
     this.capture.addEventListener("ended", this.ended);
     await Promise.all(this.runners.map((r) => r.ready));
@@ -250,18 +282,31 @@ export class RecordingSession extends EventTarget {
     if (failed) throw new Error(`${failed.label}: ${failed.error}`);
   }
   async start(expectedStartMs?: number) {
-    await this.prepare();
-    this.checkOpen();
-    if (this.active) return;
-    for (const source of this.sources)
-      if (source.track.readyState !== "live")
-        throw new Error(`${source.label}: Gerät nicht verfügbar.`);
-    const failed = this.status.sources.find((s) => s.error);
-    if (failed) throw new Error(`${failed.label}: ${failed.error}`);
-    this.active = true;
-    this.startedAtMs = expectedStartMs ?? performance.now();
-    this.timing = { startMs: this.startedAtMs, stopMs: this.startedAtMs };
     try {
+      await this.prepare();
+      this.checkOpen();
+      if (this.active) return;
+      for (const source of this.sources)
+        if (source.track.readyState !== "live")
+          throw new Error(`${source.label}: Gerät nicht verfügbar.`);
+      const failed = this.status.sources.find((s) => s.error);
+      if (failed) throw new Error(`${failed.label}: ${failed.error}`);
+      if (this.resumeAt && this.predecessor) {
+        this.resumeAt();
+        this.meta = await this.store.reviseRecording(this.predecessor, {
+          add: this.sources.map((source) => source.id),
+        });
+        this.resumeCommitted = true;
+        this.issues.push(RESTART_GAP);
+        this.checkOpen();
+        this.timelineStartMs = this.resumeAt();
+        this.startedAtMs = performance.now();
+      } else {
+        this.startedAtMs = expectedStartMs ?? performance.now();
+        this.timelineStartMs = this.startedAtMs;
+      }
+      this.active = true;
+      this.timing = { startMs: this.startedAtMs, stopMs: this.startedAtMs };
       this.runners.forEach((r) => r.activate());
       this.statusTimer = setInterval(() => {
         this.publish();
@@ -719,7 +764,7 @@ export class RecordingSession extends EventTarget {
       "marker",
       {
         formatVersion: 1,
-        localMs: this.timing.startMs + marker.seconds * 1000,
+        localMs: this.timelineStartMs + marker.seconds * 1000,
         recordingId: this.meta.recordingId,
         markerId: marker.id,
         kind: marker.kind,
@@ -858,13 +903,48 @@ export class RecordingSession extends EventTarget {
         ? "saved"
         : "partial";
     try {
-      if (!sourceChangeSettled) {
+      if (!sourceChangeSettled || this.resumePending) {
         this.status.state = "partial";
         return;
       }
       await storageDeadline(
         async (signal) => {
-          if (trackWindows.length) {
+          if (this.predecessor) {
+            const previousIds = new Set(this.predecessor.trackIds);
+            const inventory = await this.store.scan(
+              this.meta.recordingId,
+              this.meta.participantId,
+            );
+            signal.throwIfAborted();
+            const verified = new Map<string, SourceStatus>();
+            for (const track of inventory.tracks) {
+              if (
+                !previousIds.has(track.trackId) ||
+                verified.has(track.trackId)
+              )
+                continue;
+              verified.set(track.trackId, {
+                trackId: track.trackId,
+                label: track.label,
+                kind: track.kind,
+                state: "partial",
+                capturedSeconds: 0,
+                savedSeconds: 0,
+                segments: 0,
+                bytes: 0,
+                error: RESTART_GAP,
+              });
+            }
+            for (const segment of inventory.segments) {
+              const status = verified.get(segment.trackId);
+              if (!status) continue;
+              status.savedSeconds += segment.mediaDurationUs / 1e6;
+              status.capturedSeconds = status.savedSeconds;
+              status.segments++;
+              status.bytes += segment.byteLength;
+            }
+            sources.unshift(...verified.values());
+          } else if (trackWindows.length) {
             this.meta = await this.store.reviseRecording(this.meta, {
               trackWindows,
             });
@@ -877,7 +957,11 @@ export class RecordingSession extends EventTarget {
             finishedAt: new Date().toISOString(),
             sources,
             issues: this.issues,
-            ...(this.timing ? { timing: this.timing } : {}),
+            // A page restart changes the monotonic origin. The track clocks
+            // retain both sets of timestamps without asserting a shared window.
+            ...(this.timing && !this.predecessor
+              ? { timing: this.timing }
+              : {}),
           });
         },
         "Aufnahmeabschluss speichern",
