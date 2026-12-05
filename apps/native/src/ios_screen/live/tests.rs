@@ -397,6 +397,27 @@ fn driver_bounds_send_rate_and_keeps_native_pts_separate_from_live_intervals() {
     assert_eq!(factory.0.lock().unwrap().creates, 1);
 }
 #[test]
+fn live_ios_screen_applies_recovery_on_the_next_picture_of_its_current_epoch() {
+    let mut rig = Rig::new(None);
+    let origin = Instant::now();
+    let pixel = Pixels::new();
+    let mut driver = rig.driver(1, TestFactory::default(), origin);
+    let mut outputs = Vec::new();
+    let mut sink = |out: Output<'_>| {
+        outputs.push((out.epoch, out.packet.key));
+        Ok(())
+    };
+    for (ms, request) in [(0, false), (100, false), (200, true), (350, true)] {
+        let at = origin + Duration::from_millis(ms);
+        assert!(rig.submit(ms as i64 * 1000, at, 1, &pixel));
+        assert!(driver.tick_with_recovery(at, || {
+            assert_ne!(ms, 0, "fresh encoder must start with its own IDR");
+            request
+        }, &mut sink).unwrap());
+    }
+    assert_eq!(outputs, [(1, true), (1, false), (1, true), (1, true)]);
+}
+#[test]
 fn static_hold_expires_without_inventing_frames_and_next_picture_starts_keyed_epoch() {
     let mut rig = Rig::new(None);
     let origin = Instant::now();

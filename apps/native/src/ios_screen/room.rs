@@ -280,10 +280,20 @@ impl<C: Capture> Owner<C> {
             state.input = Some(stop);
         }
         let mut sink = transport::Sink::new(lease.clone(), revision);
+        let recovery_lease = lease.clone();
+        let take_keyframe_request = move || {
+            let source = recovery_lease.0.lock().output.clone();
+            source.is_some_and(|source| source.take_keyframe_request(revision))
+        };
         let (worker, worker_result) = if lease.0.current(revision) {
-            match Worker::spawn_at(frames, settings, factory, lease.origin(), move |output| {
-                sink.push(output)
-            }) {
+            match Worker::spawn_at(
+                frames,
+                settings,
+                factory,
+                lease.origin(),
+                take_keyframe_request,
+                move |output| sink.push(output),
+            ) {
                 Ok(worker) => (Some(worker), None),
                 Err(error) => {
                     lease.0.close(Some(error));

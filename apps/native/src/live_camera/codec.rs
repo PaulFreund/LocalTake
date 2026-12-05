@@ -7,21 +7,21 @@ mod test_codec;
 #[cfg(test)]
 pub(crate) use test_codec::{Failure, Test};
 pub(super) enum Factory {
-    #[cfg(any(windows, target_os = "android", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios"))]
     Native(video_encoder::Factory),
     #[cfg(test)]
     Test(Test),
 }
 impl Factory {
     pub(super) fn current() -> Result<Self> {
-        #[cfg(any(windows, target_os = "android", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios"))]
         return video_encoder::Factory::current().map(Self::Native);
-        #[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "android", target_os = "macos", target_os = "ios")))]
         Err(video_encoder::Error::State)
     }
     pub(super) fn create(&self, settings: Settings, screen: bool) -> Result<Encoder> {
         match self {
-            #[cfg(any(windows, target_os = "android", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios"))]
             Self::Native(factory) => {
                 #[cfg(windows)]
                 if screen {
@@ -35,7 +35,7 @@ impl Factory {
                         .create_screen_live_sdr(settings)
                         .map(Encoder::Native);
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 let _ = screen;
                 factory.create_live(settings).map(Encoder::Native)
             }
@@ -45,7 +45,7 @@ impl Factory {
     }
 }
 pub(super) enum Encoder {
-    #[cfg(any(windows, target_os = "android", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios"))]
     Native(video_encoder::Encoder),
     #[cfg(test)]
     Test(test_codec::Encoder),
@@ -53,7 +53,7 @@ pub(super) enum Encoder {
 impl Encoder {
     pub(super) fn prime(&mut self) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "android", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios"))]
             Self::Native(codec) => codec.prime(),
             #[cfg(test)]
             Self::Test(codec) => codec.prime(),
@@ -63,7 +63,7 @@ impl Encoder {
         match self {
             #[cfg(windows)]
             Self::Native(codec) => Ok(codec.description()),
-            #[cfg(any(target_os = "android", target_os = "macos"))]
+            #[cfg(any(target_os = "android", target_os = "macos", target_os = "ios"))]
             Self::Native(codec) => codec.description(),
             #[cfg(test)]
             Self::Test(codec) => codec.description(),
@@ -73,7 +73,7 @@ impl Encoder {
         match self {
             #[cfg(any(windows, target_os = "android"))]
             Self::Native(codec) => codec.request_keyframe(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::Native(_) => Err(video_encoder::Error::State),
             #[cfg(test)]
             Self::Test(codec) => codec.request_keyframe(),
@@ -83,7 +83,7 @@ impl Encoder {
     /// changes its rate in place; elsewhere the profile rate stays.
     pub(super) fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
             Self::Native(codec) => codec.set_bitrate(bitrate),
             #[cfg(target_os = "android")]
             Self::Native(_) => {
@@ -98,13 +98,33 @@ impl Encoder {
         &mut self,
         bytes: &[u8],
         time: Time,
+        recover: bool,
         sink: &mut impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "android", target_os = "macos"))]
-            Self::Native(codec) => codec.push(bytes, time, sink),
+            #[cfg(windows)]
+            Self::Native(codec) => {
+                if recover {
+                    let _ = codec.request_live_keyframe();
+                }
+                codec.push(bytes, time, sink)
+            }
+            #[cfg(target_os = "android")]
+            Self::Native(codec) => {
+                if recover {
+                    codec.request_live_keyframe();
+                }
+                codec.push(bytes, time, sink)
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Native(codec) => codec.push_live(bytes, time, recover, sink),
             #[cfg(test)]
-            Self::Test(codec) => codec.push(bytes, time, sink),
+            Self::Test(codec) => {
+                if recover {
+                    let _ = codec.request_keyframe();
+                }
+                codec.push(bytes, time, sink)
+            }
         }
     }
 }

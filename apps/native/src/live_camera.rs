@@ -163,7 +163,7 @@ fn step_bitrate(target: Option<u64>, screen: bool, both: bool, step: &Step) -> u
         Some(bps) => bps.clamp(u64::from(step.min), u64::from(step.max)) as u32,
     }
 }
-#[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+#[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
 #[path = "live_camera/codec.rs"]
 pub(crate) mod codec;
 #[cfg(any(windows, test))]
@@ -773,7 +773,7 @@ pub(crate) mod own_screen {
     }
 }
 
-#[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+#[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
 fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_encoder::Error)> {
     use super::video_encoder::Time;
     struct Encoding {
@@ -941,10 +941,6 @@ fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_enc
             }
             let revision = *revision;
             let source = source.as_mut().unwrap();
-            if mailbox.screen_origin.is_some() && frame.at_us >= *next_key_us {
-                encoder.request_keyframe()?;
-                *next_key_us = frame.at_us.saturating_add(2_000_000);
-            }
             // Only Windows' source-derived BT.709 Screen tap is converted.
             // The encoder advertises sRGB for these new live pixels; camera
             // inputs and durable originals retain their own color contract.
@@ -963,6 +959,13 @@ fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_enc
             }
             #[cfg(not(windows))]
             let bytes = &frame.bytes;
+            let recover = if screen && frame.at_us >= *next_key_us {
+                encoder.request_keyframe()?;
+                *next_key_us = frame.at_us.saturating_add(2_000_000);
+                false
+            } else {
+                source.take_keyframe_request(revision)
+            };
             let at = end_us.unwrap_or(frame.at_us);
             *end_us = Some(at + duration);
             if times.len() >= 64 {
@@ -975,6 +978,7 @@ fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_enc
                     timestamp_us: at,
                     duration_us: duration as u32,
                 },
+                recover,
                 &mut |packet| {
                     // Packets leave in input order; skip pictures the encoder
                     // dropped and publish this one at its capture time.
@@ -1017,7 +1021,7 @@ fn run(mailbox: &Mailbox, factory: codec::Factory) -> Result<(), (u64, video_enc
     // thread; close retired its source before waiting for actual destruction.
     Ok(())
 }
-#[cfg(not(any(windows, target_os = "android", target_os = "macos", test)))]
+#[cfg(not(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test)))]
 fn run(mailbox: &Mailbox) -> Result<(), (u64, video_encoder::Error)> {
     Err((
         mailbox.camera.capture_revision().unwrap_or(0),
@@ -1043,14 +1047,14 @@ impl Worker {
         screen_origin: Option<Instant>,
         label: &'static str,
     ) -> Result<(Self, Input), String> {
-        #[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+        #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
         let factory = codec::Factory::current().map_err(|e| e.to_string())?;
         Self::spawn_owned(
             camera,
             settings,
             screen_origin,
             label,
-            #[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
             factory,
         )
     }
@@ -1059,7 +1063,7 @@ impl Worker {
         settings: Settings,
         screen_origin: Option<Instant>,
         label: &'static str,
-        #[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+        #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
         factory: codec::Factory,
     ) -> Result<(Self, Input), String> {
         let steps = steps(settings, screen_origin.is_some()).map_err(|e| e.to_string())?;
@@ -1092,7 +1096,7 @@ impl Worker {
                 let _retire = Retire(owner.clone());
                 if let Err((revision, _)) = run(
                     &owner,
-                    #[cfg(any(windows, target_os = "android", target_os = "macos", test))]
+                    #[cfg(any(windows, target_os = "android", target_os = "macos", target_os = "ios", test))]
                     factory,
                 ) {
                     owner.camera.failed(

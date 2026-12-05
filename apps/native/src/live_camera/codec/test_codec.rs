@@ -178,12 +178,12 @@ impl Encoder {
     }
     pub(super) fn request_keyframe(&mut self) -> Result<()> {
         self.check();
-        self.key = true;
         let mut s = self.test.0.0.lock().unwrap();
         s.proof.key_requests += 1;
         if s.failure == Some(Failure::Keyframe) {
             return Err(video_encoder::Error::Bitstream);
         }
+        self.key = true;
         Ok(())
     }
     pub(super) fn push(

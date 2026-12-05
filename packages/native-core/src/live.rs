@@ -18,6 +18,7 @@ const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FRAMES: usize = 32;
 const MAX_NALS: usize = 128;
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +35,8 @@ struct Inner {
     serial: u64,
     bytes: usize,
     frames: VecDeque<Arc<Frame>>,
+    keyframe_pending: bool,
+    last_keyframe_request: Option<Instant>,
     state: VideoState,
     stamp: Arc<Stamp>,
 }
@@ -156,6 +159,8 @@ impl Video {
                 serial: 0,
                 bytes: 0,
                 frames: VecDeque::new(),
+                keyframe_pending: false,
+                last_keyframe_request: None,
                 state: VideoState::default(),
                 stamp: stamp.clone(),
             })),
@@ -340,6 +345,22 @@ impl Video {
             && self.stamp.active.load(Ordering::Acquire)
             && self.stamp.generation.load(Ordering::Acquire) == generation
     }
+    /// One pending request for the current feed, shared across all its links.
+    pub(crate) fn request_keyframe(&self, generation: u64) {
+        if !self.current(generation) {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.generation == generation && inner.state.active {
+            inner.keyframe_pending = true;
+        }
+    }
+    fn take_keyframe_request(&self, id: Uuid, revision: u64) -> bool {
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return false;
+        };
+        inner.take_keyframe_request(id, revision, Instant::now())
+    }
     pub(crate) fn offered(&self) -> bool {
         self.stamp.offered.load(Ordering::Acquire)
     }
@@ -353,7 +374,23 @@ impl Inner {
             .store(self.generation, Ordering::Release);
         self.frames.clear();
         self.bytes = 0;
+        self.keyframe_pending = false;
+        self.last_keyframe_request = None;
         self.state.active = false;
+    }
+    fn take_keyframe_request(&mut self, id: Uuid, revision: u64, now: Instant) -> bool {
+        if self.source != Some(id)
+            || self.revision != revision
+            || !self.keyframe_pending
+            || self.last_keyframe_request.is_some_and(|last| {
+                now.saturating_duration_since(last) < KEYFRAME_REQUEST_INTERVAL
+            })
+        {
+            return false;
+        }
+        self.keyframe_pending = false;
+        self.last_keyframe_request = Some(now);
+        true
     }
 }
 impl Source {
@@ -362,6 +399,10 @@ impl Source {
             video: self.video.clone(),
             id: self.id,
         }
+    }
+    /// On the live codec's owner, immediately before submitting a picture.
+    pub fn take_keyframe_request(&self, revision: u64) -> bool {
+        self.video.take_keyframe_request(self.id, revision)
     }
     /// No capacity wait, no error propagated to the encoder/original sink.
     /// One bounded encoded copy is shared by all (at most three) room peers.
@@ -396,6 +437,10 @@ impl Source {
         }
         if !inner.state.active && !key {
             return;
+        }
+        if key {
+            // A periodic or requested IDR already satisfies this feedback.
+            inner.keyframe_pending = false;
         }
         while inner.frames.len() >= MAX_FRAMES || inner.bytes + avcc.len() > MAX_BYTES {
             if let Some(old) = inner.frames.pop_front() {
@@ -440,6 +485,10 @@ impl Drop for Source {
     }
 }
 impl Stop {
+    /// For an encoder whose transport adapter owns the publishing Source.
+    pub fn take_keyframe_request(&self, revision: u64) -> bool {
+        self.video.take_keyframe_request(self.id, revision)
+    }
     pub fn close(&self) {
         let mut inner = self.video.inner.lock().unwrap();
         if inner.source == Some(self.id) {

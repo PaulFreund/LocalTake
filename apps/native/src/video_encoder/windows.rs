@@ -458,16 +458,24 @@ impl Encoder {
         if self.failed || self.drained {
             return Err(Error::State);
         }
-        let result = (|| {
-            let codec: ICodecAPI = native("Screen-Schlüsselbildsteuerung", self.transform.cast())?;
-            native("Screen-Zeitschlüsselbild", unsafe {
-                codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
-            })
-        })();
+        let result = self.set_keyframe();
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+    /// Receiver feedback is best-effort. The periodic IDR can still recover.
+    pub(crate) fn request_live_keyframe(&self) -> Result<()> {
+        if self.failed || self.drained {
+            return Err(Error::State);
+        }
+        self.set_keyframe()
+    }
+    fn set_keyframe(&self) -> Result<()> {
+        let codec: ICodecAPI = native("H.264-Schlüsselbildsteuerung", self.transform.cast())?;
+        native("H.264-Schlüsselbild anfordern", unsafe {
+            codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
+        })
     }
     /// Live only: follow the room's congestion estimate while encoding. The
     /// Microsoft H.264 MFT accepts a new mean bitrate between samples; a

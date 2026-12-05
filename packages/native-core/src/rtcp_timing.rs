@@ -1,9 +1,9 @@
-//! Run after the default report/NACK/TWCC interceptors. Only sender clock data
-//! and receiver loss reports reach the application; no extra feedback or
-//! timer is introduced.
+//! Run after the default report/NACK/TWCC interceptors. Forward bounded clock
+//! data, loss reports and picture loss indications to the media workers.
 use ::rtc::{
     interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket},
     rtcp::{
+        payload_feedbacks::picture_loss_indication::PictureLossIndication,
         receiver_report::ReceiverReport,
         sender_report::SenderReport,
         source_description::{SdesType, SourceDescription, SourceDescriptionChunk},
@@ -18,7 +18,7 @@ pub(crate) struct Tap {
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
-fn clock_data(packets: &[Box<dyn ::rtc::rtcp::Packet>]) -> Vec<Box<dyn ::rtc::rtcp::Packet>> {
+fn media_feedback(packets: &[Box<dyn ::rtc::rtcp::Packet>]) -> Vec<Box<dyn ::rtc::rtcp::Packet>> {
     let mut selected: Vec<Box<dyn ::rtc::rtcp::Packet>> = Vec::with_capacity(8);
     for packet in packets.iter().take(64) {
         if selected.len() == 8 {
@@ -40,6 +40,15 @@ fn clock_data(packets: &[Box<dyn ::rtc::rtcp::Packet>]) -> Vec<Box<dyn ::rtc::rt
                     reports: report.reports.iter().take(8).cloned().collect(),
                     ..Default::default()
                 }));
+            }
+        } else if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
+            if !selected.iter().any(|packet| {
+                packet
+                    .as_any()
+                    .downcast_ref::<PictureLossIndication>()
+                    .is_some_and(|previous| previous.media_ssrc == pli.media_ssrc)
+            }) {
+                selected.push(Box::new(pli.clone()));
             }
         } else if let Some(description) = packet.as_any().downcast_ref::<SourceDescription>() {
             let chunks: Vec<_> = description
@@ -75,7 +84,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Tap {
         if let Packet::Rtcp(packets) = &mut msg.message.packet {
             // Defaults already consumed the complete compound. Keep at most
             // eight relevant packets for the existing bounded track event path.
-            *packets = clock_data(packets);
+            *packets = media_feedback(packets);
             if !packets.is_empty() {
                 msg.message.add(Attribute::DeliverToApplication);
             }
@@ -166,7 +175,7 @@ mod tests {
                 ..Default::default()
             }));
         }
-        let selected = clock_data(&packets);
+        let selected = media_feedback(&packets);
         assert_eq!(selected.len(), 8);
         let description = selected[0]
             .as_any()
@@ -181,14 +190,14 @@ mod tests {
         let report = selected[1].as_any().downcast_ref::<SenderReport>().unwrap();
         assert_eq!((report.ntp_time, report.rtp_time), (123, 456));
         assert_eq!(report.packet_count, 0);
-        assert!(clock_data(&[Box::new(ReceiverReport::default())]).is_empty());
+        assert!(media_feedback(&[Box::new(ReceiverReport::default())]).is_empty());
         // Loss reports about this endpoint's streams reach the live sender.
         let block = ::rtc::rtcp::reception_report::ReceptionReport {
             ssrc: 99,
             fraction_lost: 64,
             ..Default::default()
         };
-        let selected = clock_data(&[Box::new(ReceiverReport {
+        let selected = media_feedback(&[Box::new(ReceiverReport {
             ssrc: 7,
             reports: vec![block; 12],
             ..Default::default()
@@ -196,6 +205,28 @@ mod tests {
         let forwarded = selected[0].as_any().downcast_ref::<ReceiverReport>().unwrap();
         assert_eq!(forwarded.reports.len(), 8);
         assert_eq!((forwarded.reports[0].ssrc, forwarded.reports[0].fraction_lost), (99, 64));
+    }
+    #[test]
+    fn picture_loss_feedback_keeps_each_media_ssrc_once_per_compound() {
+        let packets = [100, 100, 200, 100, 200]
+            .into_iter()
+            .map(|media_ssrc| {
+                Box::new(PictureLossIndication { sender_ssrc: 7, media_ssrc })
+                    as Box<dyn ::rtc::rtcp::Packet>
+            })
+            .collect();
+        let mut tap = Tap::default();
+        tap.handle_read(tagged(Packet::Rtcp(packets))).unwrap();
+        let forwarded = tap.poll_read().unwrap();
+        assert!(forwarded.message.has(&Attribute::DeliverToApplication));
+        let Packet::Rtcp(packets) = forwarded.message.packet else {
+            panic!("expected RTCP");
+        };
+        let destinations: Vec<_> = packets
+            .iter()
+            .flat_map(|packet| packet.destination_ssrc())
+            .collect();
+        assert_eq!(destinations, [100, 200]);
     }
 }
 impl Interceptor for Tap {

@@ -133,6 +133,7 @@ pub(crate) trait Encode {
         &mut self,
         picture: &Picture<'_>,
         time: Time,
+        recover: bool,
         sink: &mut impl FnMut(Packet) -> video_encoder::Result<()>,
     ) -> video_encoder::Result<()>;
 }
@@ -147,9 +148,10 @@ impl<S: video_encoder::macos::Session> Encode for video_encoder::macos::ios_scre
         &mut self,
         p: &Picture<'_>,
         t: Time,
+        recover: bool,
         sink: &mut impl FnMut(Packet) -> video_encoder::Result<()>,
     ) -> video_encoder::Result<()> {
-        self.push(p, t, sink)
+        self.push(p, t, recover, sink)
     }
 }
 pub(crate) trait Factory {
@@ -217,15 +219,24 @@ impl<F: Factory> Driver<F> {
             failed: false,
         })
     }
-    pub(super) fn tick(
+    #[cfg(test)]
+    fn tick(
         &mut self,
         now: Instant,
+        sink: &mut impl FnMut(Output<'_>) -> video_encoder::Result<()>,
+    ) -> Result<bool> {
+        self.tick_with_recovery(now, || false, sink)
+    }
+    pub(super) fn tick_with_recovery(
+        &mut self,
+        now: Instant,
+        take_keyframe_request: impl FnOnce() -> bool,
         sink: &mut impl FnMut(Output<'_>) -> video_encoder::Result<()>,
     ) -> Result<bool> {
         if self.failed {
             return Err(Error::State);
         }
-        let result = self.tick_inner(now, sink);
+        let result = self.tick_inner(now, take_keyframe_request, sink);
         if result.is_err() {
             self.failed = true;
             self.frames.close();
@@ -237,6 +248,7 @@ impl<F: Factory> Driver<F> {
     fn tick_inner(
         &mut self,
         now: Instant,
+        take_keyframe_request: impl FnOnce() -> bool,
         sink: &mut impl FnMut(Output<'_>) -> video_encoder::Result<()>,
     ) -> Result<bool> {
         let elapsed = now.checked_duration_since(self.origin).ok_or(Error::Time)?;
@@ -284,7 +296,8 @@ impl<F: Factory> Driver<F> {
         {
             self.encoder.take();
         }
-        if self.encoder.is_none() {
+        let existing_encoder = self.encoder.is_some();
+        if !existing_encoder {
             let mut encoder = self
                 .factory
                 .create(self.converter.settings)
@@ -307,6 +320,9 @@ impl<F: Factory> Driver<F> {
         let source = frame.meta();
         let source_sequence = frame.sequence();
         let mut emitted = 0;
+        // A new codec already starts with an IDR. Only a continuing codec
+        // can consume feedback for the previous publication.
+        let recover = existing_encoder && take_keyframe_request();
         encoder
             .push(
                 &picture,
@@ -314,6 +330,7 @@ impl<F: Factory> Driver<F> {
                     timestamp_us: self.next_us,
                     duration_us,
                 },
+                recover,
                 &mut |packet| {
                     if emitted != 0 || !picture.current() || !self.frames.current() {
                         return Err(video_encoder::Error::Sink);

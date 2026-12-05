@@ -6,12 +6,18 @@ use crate::{
     outgoing_timing::Track,
     rtc::{Event, Link, MediaSlot},
 };
-use ::rtc::rtp_transceiver::rtp_sender::{RTCRtpCodecParameters, RtpCodecKind};
+use ::rtc::{
+    rtp::{header::Header, packet::Packet},
+    rtp_transceiver::rtp_sender::{RTCRtpCodecParameters, RtpCodecKind},
+};
 use futures_util::FutureExt;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 use webrtc::{
-    media_stream::track_local::TrackLocal,
+    media_stream::{track_local::TrackLocal, track_remote::TrackRemoteEvent},
     peer_connection::{MediaEngine, RTCConfigurationBuilder, RTCPeerConnectionState},
     rtp_transceiver::RTCRtpTransceiverDirection as Dir,
 };
@@ -73,6 +79,26 @@ fn picture(fill: u8) -> Vec<u8> {
     v.resize(3005, fill);
     v
 }
+async fn connect(offerer: &mut Link, answerer: &mut Link) {
+    let offer = offerer.offer().await.unwrap();
+    let answer = answerer.description(offer).await.unwrap().unwrap();
+    offerer.description(answer).await.unwrap();
+    let mut connected = [false; 2];
+    while !connected.iter().all(|&ready| ready) {
+        tokio::select! {
+            event = offerer.next() => match event.unwrap() {
+                Event::Candidate(candidate) => answerer.candidate(candidate).await.unwrap(),
+                Event::State(state) => connected[0] = state == RTCPeerConnectionState::Connected,
+                _ => {}
+            },
+            event = answerer.next() => match event.unwrap() {
+                Event::Candidate(candidate) => offerer.candidate(candidate).await.unwrap(),
+                Event::State(state) => connected[1] = state == RTCPeerConnectionState::Connected,
+                _ => {}
+            }
+        }
+    }
+}
 #[tokio::test]
 async fn negotiated_receiver_identity_keeps_screen_first_camera_second_separate_in_both_roles() {
     for offerer in [true, false] {
@@ -111,9 +137,8 @@ async fn negotiated_receiver_identity_keeps_screen_first_camera_second_separate_
         let mut roles = Vec::new();
         let mut seen = [0usize; 2];
         let outcome=std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(20),async {
-            if offerer{let offer=sender.offer().await.unwrap();let answer=receiver.description(offer).await.unwrap().unwrap();sender.description(answer).await.unwrap();}
-            else{let offer=receiver.offer().await.unwrap();let answer=sender.description(offer).await.unwrap().unwrap();receiver.description(answer).await.unwrap();}
-            let mut connected=[false;2];while !connected.into_iter().all(|v|v){tokio::select!{e=sender.next()=>match e.unwrap(){Event::Candidate(c)=>receiver.candidate(c).await.unwrap(),Event::State(s)=>connected[0]=s==RTCPeerConnectionState::Connected,_=>{}},e=receiver.next()=>match e.unwrap(){Event::Candidate(c)=>sender.candidate(c).await.unwrap(),Event::State(s)=>connected[1]=s==RTCPeerConnectionState::Connected,_=>{}}}}
+            if offerer { connect(&mut sender, &mut receiver).await; }
+            else { connect(&mut receiver, &mut sender).await; }
             for (index,feed) in [(1,(*camera).clone()),(2,(*screen).clone())]{workers.push(tokio::spawn(crate::live_rtp::send(feed,sender.slots().unwrap()[index].clone(),outgoing[index].clone(),Track::new(outgoing[index].ssrcs().await[0],90000))));}
             let mut cam=camera.source(&config()).unwrap();let mut scr=screen.source(&config()).unwrap();let mut serial=0u64;let mut phase=0;let mut ticks=tokio::time::interval(Duration::from_millis(30));
             loop{
@@ -159,6 +184,188 @@ async fn negotiated_receiver_identity_keeps_screen_first_camera_second_separate_
             Ok(Ok(())) => {}
             Ok(Err(_)) => panic!("receiver role deadline, offerer={offerer}"),
             Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_pli_recovers_the_lost_video_slot_while_audio_and_other_video_continue() {
+    for (lost, offerer) in [(0, true), (1, false), (0, false), (1, true)] {
+        let camera = Camera::default();
+        let screen = Screen::default();
+        let feeds = [camera.feed(), screen.feed()];
+        let received = [Video::available(), Video::available()];
+        let peer = Uuid::new_v4();
+        let clock_link = Uuid::new_v4();
+        for feed in &feeds {
+            feed.set_enabled(true);
+        }
+        let outgoing = crate::mesh::outputs(true, true, "pli-test-sender");
+        let incoming = crate::mesh::outputs(true, true, "pli-test-receiver");
+        let mut sender = Link::open_with_directions(
+            RTCConfigurationBuilder::new().build(),
+            media(&outgoing).await,
+            outgoing.clone(),
+            offerer,
+            "127.0.0.1:0".parse().unwrap(),
+            [Dir::Sendonly; 3],
+        )
+        .await
+        .unwrap();
+        let mut receiver = Link::open_with_directions(
+            RTCConfigurationBuilder::new().build(),
+            media(&incoming).await,
+            incoming,
+            !offerer,
+            "127.0.0.1:0".parse().unwrap(),
+            [Dir::Recvonly; 3],
+        )
+        .await
+        .unwrap();
+        let mut tasks = Vec::new();
+        let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
+            Duration::from_secs(8),
+            async {
+                if offerer {
+                    connect(&mut sender, &mut receiver).await;
+                } else {
+                    connect(&mut receiver, &mut sender).await;
+                }
+                let slots = sender.slots().unwrap();
+                let timing = [
+                    Track::new(outgoing[1].ssrcs().await[0], 90_000),
+                    Track::new(outgoing[2].ssrcs().await[0], 90_000),
+                ];
+                for (i, feed) in feeds.iter().enumerate() {
+                    tasks.push(tokio::spawn(crate::live_rtp::send(
+                        feed.clone(), slots[i + 1].clone(), outgoing[i + 1].clone(), timing[i],
+                    ).map(|_| ())));
+                }
+                let mut sources = feeds.each_ref().map(|feed| feed.source(&config()).unwrap());
+                let revisions = feeds.each_ref().map(|feed| feed.capture_revision().unwrap());
+                let audio_ssrc = outgoing[0].ssrcs().await[0];
+                let audio_received = Arc::new(AtomicUsize::new(0));
+                let dropped_at = Arc::new(Mutex::new(None::<Instant>));
+                let mut warm = [false; 2];
+                let mut ticks = tokio::time::interval(Duration::from_millis(25));
+                let mut tick = 0u32;
+                let mut other_delta = false;
+                let mut pre_loss_audio = None;
+                let mut forced = None;
+                let mut received_idr = None;
+                loop {
+                    tokio::select! {
+                        _ = ticks.tick() => {
+                            tick += 1;
+                            outgoing[0].write_rtp(Packet {
+                                header: Header {
+                                    version: 2, payload_type: 111, sequence_number: tick as u16,
+                                    timestamp: tick * 1_200, ssrc: audio_ssrc, ..Default::default()
+                                },
+                                payload: bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+                            }).await.unwrap();
+                            let mut idr = [false; 2];
+                            for (i, feed) in received.iter().enumerate() {
+                                for batch in feed.take(feed.state().revision).unwrap() {
+                                    let Some(unit) = batch.unit else { continue };
+                                    warm[i] |= unit.key;
+                                    other_delta |= i != lost && !unit.key;
+                                    if i == lost && unit.key && Some(unit.timestamp) == forced {
+                                        received_idr = Some(unit.received);
+                                    }
+                                }
+                                let recovery = sources[i].take_keyframe_request(revisions[i]);
+                                if recovery {
+                                    assert_eq!(i, lost);
+                                    assert!(dropped_at.lock().unwrap().is_some(), "PLI on intact startup");
+                                    assert!(forced.is_none(), "duplicate recovery request");
+                                    forced = Some(timing[i].timestamp(u64::from(tick) * 2_250));
+                                }
+                                idr[i] = !warm[i] || recovery;
+                            }
+                            let audio_count = audio_received.load(Ordering::Relaxed);
+                            if let Some(at) = *dropped_at.lock().unwrap() {
+                                let before = *pre_loss_audio.get_or_insert(audio_count);
+                                if let Some(idr_at) = received_idr
+                                    && other_delta && audio_count >= before + 3
+                                {
+                                    let delay = idr_at.duration_since(at);
+                                    assert!(delay < Duration::from_millis(800), "{delay:?}");
+                                    println!("pli slot={lost} offerer={offerer} recovery={delay:?}");
+                                    break;
+                                }
+                            }
+                            for (i, source) in sources.iter_mut().enumerate() {
+                                let mut bytes = picture(i as u8 + 0x11);
+                                if !idr[i] { bytes[4] = 0x41; }
+                                source.frame(u64::from(tick) * 25_000, idr[i], &bytes);
+                            }
+                        },
+                        event = sender.next() => {
+                            if let Event::Candidate(candidate) = event.unwrap() {
+                                receiver.candidate(candidate).await.unwrap();
+                            }
+                        },
+                        event = receiver.next() => match event.unwrap() {
+                            Event::Candidate(candidate) => sender.candidate(candidate).await.unwrap(),
+                            Event::Track(track) => match receiver.remote_slot(&track).await.unwrap() {
+                                MediaSlot::Audio => {
+                                    let received = audio_received.clone();
+                                    tasks.push(tokio::spawn(async move {
+                                        while let Some(event) = track.poll().await {
+                                            if matches!(event, TrackRemoteEvent::OnRtpPacket(_)) {
+                                                received.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }));
+                                }
+                                slot => {
+                                    let i = usize::from(slot == MediaSlot::Screen);
+                                    let feed = received[i].clone();
+                                    let dropped_at = dropped_at.clone();
+                                    tasks.push(tokio::spawn(async move {
+                                        let mut drop_middle = |packet: &Packet| {
+                                            let bytes = &packet.payload;
+                                            if i != lost || bytes.len() < 3 || bytes[0] & 31 != 28
+                                                || bytes[1] != 1
+                                            {
+                                                return false;
+                                            }
+                                            let mut dropped = dropped_at.lock().unwrap();
+                                            if dropped.is_some() {
+                                                return false;
+                                            }
+                                            *dropped = Some(Instant::now());
+                                            true
+                                        };
+                                        crate::incoming_video_rtp::receive_role(
+                                            feed, peer, clock_link, track, i == 1, Some(&mut drop_middle),
+                                        ).await;
+                                    }));
+                                }
+                            },
+                            _ => {}
+                        },
+                    }
+                }
+            },
+        )).catch_unwind().await;
+        for feed in &feeds {
+            feed.set_enabled(false);
+        }
+        for feed in &received {
+            feed.close();
+        }
+        sender.close().await.unwrap();
+        receiver.close().await.unwrap();
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!("PLI loopback deadline for slot {lost}, offerer={offerer}"),
+            Err(error) => std::panic::resume_unwind(error),
         }
     }
 }

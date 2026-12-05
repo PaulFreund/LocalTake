@@ -299,7 +299,7 @@ fn unfilled_or_mismatched_owned_copy_cannot_enter_codec() {
     let (mut codec, _) = super::codec(Signal::default());
     codec.prime().unwrap();
     assert_eq!(
-        codec.push_copy(&copy, super::time(0, 1), &mut |_| Ok(())),
+        codec.push_copy(&copy, super::time(0, 1), false, &mut |_| Ok(())),
         Err(video_encoder::Error::Input)
     );
     converted(settings(), |frame| copy.copy_from(frame).unwrap());

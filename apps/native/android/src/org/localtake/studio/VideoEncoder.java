@@ -112,13 +112,16 @@ public final class VideoEncoder {
     private void active(){thread();if(closed||failed)throw new IllegalStateException("Encoder closed/failed");}
     private static void timeout(long us){if(us<0||us>10000)throw new IllegalArgumentException("Codec wait budget");}
     public String codecName(){thread();return name;}
-    public void requestKeyFrame(){
+    public void requestKeyFrame(boolean required){
         active();
         try {
             Bundle parameters=new Bundle();
             parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);
             codec.setParameters(parameters);
-        }catch(Exception|Error error){failed=true;throw error;}
+        }catch(Exception|Error error){
+            if(required)failed=true;
+            throw error;
+        }
     }
     public int hardwareAccelerated(){active();return Build.VERSION.SDK_INT>=29?(codec.getCodecInfo().isHardwareAccelerated()?1:0):-1;}
     public Image acquireInput(long timeoutUs) {

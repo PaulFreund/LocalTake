@@ -26,13 +26,14 @@ impl Worker {
         factory: F,
         sink: impl FnMut(Output<'_>) -> video_encoder::Result<()> + Send + 'static,
     ) -> Result<Self> {
-        Self::spawn_at(frames, settings, factory, Instant::now(), sink)
+        Self::spawn_at(frames, settings, factory, Instant::now(), || false, sink)
     }
     pub(in crate::ios_screen) fn spawn_at<F: Factory + Send + 'static>(
         frames: Frames,
         settings: Settings,
         factory: F,
         origin: Instant,
+        mut take_keyframe_request: impl FnMut() -> bool + Send + 'static,
         mut sink: impl FnMut(Output<'_>) -> video_encoder::Result<()> + Send + 'static,
     ) -> Result<Self> {
         let wait = match period(settings) {
@@ -61,17 +62,21 @@ impl Worker {
                     if *owner.0.lock().unwrap() {
                         return Ok(());
                     }
-                    driver.tick(Instant::now(), &mut |output| {
-                        // Priming/encoding may block in the SDK. Recheck actual
-                        // delivery age after it returns, before external output.
-                        if Instant::now()
-                            .checked_duration_since(output.source.received)
-                            .is_none_or(|age| age > super::MAX_AGE)
-                        {
-                            return Err(video_encoder::Error::Timing);
-                        }
-                        sink(output)
-                    })?;
+                    driver.tick_with_recovery(
+                        Instant::now(),
+                        &mut take_keyframe_request,
+                        &mut |output| {
+                            // Priming/encoding may block in the SDK. Recheck
+                            // delivery age before external output.
+                            if Instant::now()
+                                .checked_duration_since(output.source.received)
+                                .is_none_or(|age| age > super::MAX_AGE)
+                            {
+                                return Err(video_encoder::Error::Timing);
+                            }
+                            sink(output)
+                        },
+                    )?;
                     let guard = owner.0.lock().unwrap();
                     let (closed, _) = owner
                         .1

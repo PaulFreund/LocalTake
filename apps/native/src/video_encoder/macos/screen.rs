@@ -54,20 +54,15 @@ impl<S: Session> Screen<S> {
         &mut self,
         frame: &LiveCopy,
         time: Time,
+        recover: bool,
         sink: &mut impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
         let Some(bytes) = frame.bytes() else {
             self.codec.failed = true;
             return Err(Error::Input);
         };
-        self.push_qualified(
-            frame.settings(),
-            frame.color(),
-            frame.chroma_location(),
-            bytes,
-            time,
-            sink,
-        )
+        self.check_qualified(frame.settings(), frame.color(), frame.chroma_location())?;
+        self.codec.push_live(bytes, time, recover, sink)
     }
     pub(crate) fn push_original(
         &mut self,

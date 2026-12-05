@@ -503,3 +503,145 @@ fn actual_microsoft_encoder_decoder_roundtrip_has_bounded_pixels() {
         assert!(timing.sender_time.is_none());
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn actual_windows_live_keyframe_restores_the_published_picture() {
+    use crate::video_encoder::{Packet, Settings, Time, windows::Encoder};
+
+    fn unit(packet: &Packet, config: &[u8]) -> port::Unit {
+        let mut bytes = Vec::new();
+        if packet.key {
+            let sps_len = u16::from_be_bytes(config[6..8].try_into().unwrap()) as usize;
+            let pps = 9 + sps_len;
+            let pps_len = u16::from_be_bytes(config[pps..pps + 2].try_into().unwrap()) as usize;
+            for nal in [&config[8..8 + sps_len], &config[pps + 2..pps + 2 + pps_len]] {
+                bytes.extend([0, 0, 0, 1]);
+                bytes.extend_from_slice(nal);
+            }
+        }
+        let mut avcc = packet.bytes.as_slice();
+        while !avcc.is_empty() {
+            let len = u32::from_be_bytes(avcc[..4].try_into().unwrap()) as usize;
+            bytes.extend([0, 0, 0, 1]);
+            bytes.extend_from_slice(&avcc[4..4 + len]);
+            avcc = &avcc[4 + len..];
+        }
+        port::Unit {
+            timestamp: (packet.timestamp_us / 33_333) as u32 * 3_000,
+            sender_time: None,
+            key: packet.key,
+            received: Instant::now(),
+            bytes,
+        }
+    }
+
+    let settings = Settings {
+        width: 320,
+        height: 180,
+        rate_num: 30,
+        rate_den: 1,
+        bitrate: 750_000,
+    };
+    for screen in [false, true] {
+        let audio =
+            crate::playback::factory_with(Default::default(), Arc::new(|_| panic!("muted")));
+        let factory = if screen {
+            attach_screen(audio, Default::default())
+        } else {
+            attach(audio, Default::default())
+        };
+        let mut playback = factory();
+        let video = if screen {
+            (*playback.screen).clone()
+        } else {
+            playback.video.clone()
+        };
+        let source = video.source(Uuid::new_v4()).unwrap();
+        let mut live = if screen {
+            Encoder::new_screen_live_srgb(settings)
+        } else {
+            Encoder::new(settings)
+        }
+        .unwrap();
+        live.prime().unwrap();
+        let config = live.description().to_vec();
+        let mut original = Encoder::new(settings).unwrap();
+        original.prime().unwrap();
+        let mut original_frames = Vec::new();
+        let mut encoded = Vec::new();
+        let mut pixels = vec![128; settings.frame_bytes().unwrap()];
+        let mut loss = None;
+        let mut recovered_idr = None;
+        let mut published = None;
+        for index in 0..12 {
+            if index == 3 {
+                assert!(published.is_some(), "no initial picture, screen={screen}");
+                source.lost();
+                loss = Some(Instant::now());
+                live.request_live_keyframe().unwrap();
+            }
+            pixels[..320 * 180].fill((32 + 14 * index) as u8);
+            let time = Time {
+                timestamp_us: 33_333 * index,
+                duration_us: 33_333,
+            };
+            original
+                .push(&pixels, time, &mut |packet| {
+                    original_frames.push(packet);
+                    Ok(())
+                })
+                .unwrap();
+            live.push(&pixels, time, &mut |packet| {
+                encoded.push(packet);
+                Ok(())
+            })
+            .unwrap();
+            for packet in encoded.drain(..) {
+                let picture = packet.timestamp_us / 33_333;
+                if picture == 2 {
+                    // This reference picture was incomplete at the RTP receiver.
+                    continue;
+                }
+                if picture == 3 {
+                    assert!(packet.key, "no forced IDR, screen={screen}");
+                    recovered_idr = Some(Instant::now());
+                }
+                assert!(source.submit(0, unit(&packet, &config)));
+            }
+            tokio::time::sleep(Duration::from_millis(33)).await;
+            let timestamp = video.state().rows[0]
+                .frame
+                .as_ref()
+                .and_then(|frame| frame.timing)
+                .map(|timing| timing.timestamp);
+            if index < 3 {
+                published = timestamp;
+            } else if timestamp.is_some_and(|timestamp| timestamp >= 9_000) {
+                break;
+            }
+        }
+        let display = video.state().rows[0].frame.clone().unwrap();
+        assert!(
+            display.timing.unwrap().timestamp >= 9_000,
+            "picture stayed frozen"
+        );
+        let loss = loss.unwrap();
+        let encode_delay = recovered_idr.unwrap().duration_since(loss);
+        let display_delay = loss.elapsed();
+        assert!(
+            display_delay < Duration::from_millis(500),
+            "{display_delay:?}"
+        );
+        original
+            .finish(&mut |packet| {
+                original_frames.push(packet);
+                Ok(())
+            })
+            .unwrap();
+        assert!(original_frames.len() >= 4);
+        assert!(original_frames.iter().skip(1).all(|packet| !packet.key));
+        println!("windows live screen={screen} idr={encode_delay:?} published={display_delay:?}");
+        playback.close().await.unwrap();
+    }
+}

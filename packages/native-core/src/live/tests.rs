@@ -1,5 +1,56 @@
 use super::*;
 #[test]
+fn keyframe_requests_coalesce_and_only_the_current_publisher_can_take_them() {
+    let camera = Camera::default();
+    let screen = Screen::default();
+    camera.set_enabled(true);
+    screen.set_enabled(true);
+    let revision = camera.capture_revision().unwrap();
+    let mut source = camera.source(&config()).unwrap();
+    let other = screen.source(&config()).unwrap();
+    let mut link = camera.subscribe();
+    source.frame(1, true, &picture(true, 20));
+    let generation = link.take().unwrap().generation;
+    for _ in 0..16 {
+        camera.request_keyframe(generation);
+    }
+
+    let now = Instant::now();
+    let take_at = |at| {
+        camera.inner.lock().unwrap().take_keyframe_request(source.id, revision, at)
+    };
+    assert!(!other.take_keyframe_request(screen.capture_revision().unwrap()));
+    assert!(take_at(now));
+    assert!(!take_at(now + KEYFRAME_REQUEST_INTERVAL));
+    camera.request_keyframe(generation);
+    assert!(!take_at(now + KEYFRAME_REQUEST_INTERVAL / 2));
+    assert!(take_at(now + KEYFRAME_REQUEST_INTERVAL));
+
+    camera.request_keyframe(generation);
+    source.frame(2, true, &picture(true, 20));
+    assert!(!source.take_keyframe_request(revision));
+    camera.request_keyframe(generation);
+    let mut replacement = camera.source(&config()).unwrap();
+    replacement.frame(3, true, &picture(true, 20));
+    camera.request_keyframe(generation);
+    assert!(!source.stopper().take_keyframe_request(revision));
+    assert!(!replacement.take_keyframe_request(revision));
+    let next_generation = link.take().unwrap().generation;
+    camera.request_keyframe(next_generation);
+    assert!(!source.take_keyframe_request(revision));
+    assert!(replacement.take_keyframe_request(revision));
+
+    camera.request_keyframe(next_generation);
+    camera.set_enabled(false);
+    camera.request_keyframe(next_generation);
+    assert!(!replacement.take_keyframe_request(revision));
+    camera.set_enabled(true);
+    let mut resumed = camera.source(&config()).unwrap();
+    resumed.frame(4, true, &picture(true, 20));
+    assert!(!resumed.take_keyframe_request(camera.capture_revision().unwrap()));
+}
+
+#[test]
 fn restart_gives_the_current_enabled_attempt_a_fresh_revision_without_changing_consent() {
     let camera = Camera::default();
     assert!(!camera.restart(0));

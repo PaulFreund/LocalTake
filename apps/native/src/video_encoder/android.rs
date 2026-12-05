@@ -526,11 +526,25 @@ impl Encoder {
         if !self.screen || self.failed || !self.primed || self.drained {
             return Err(Error::State);
         }
-        self.guarded(|this| {
-            this.codec.as_ref().ok_or(Error::State)?.call(|env, o| {
-                java(env.call_method(o, "requestKeyFrame", "()V", &[]))?;
-                Ok(())
-            })
+        self.guarded(|this| this.set_keyframe(true))
+    }
+    pub(crate) fn request_live_keyframe(&self) {
+        if self.set_keyframe(false).is_err() {
+            let _ = take_last_exception();
+        }
+    }
+    fn set_keyframe(&self, required: bool) -> Result<()> {
+        if self.failed || !self.primed || self.drained {
+            return Err(Error::State);
+        }
+        self.codec.as_ref().ok_or(Error::State)?.call(|env, o| {
+            java(env.call_method(
+                o,
+                "requestKeyFrame",
+                "(Z)V",
+                &[JValue::Bool(u8::from(required))],
+            ))?;
+            Ok(())
         })
     }
     fn input(

@@ -238,6 +238,11 @@ pub(crate) trait Session {
     /// a first real PTS of zero would repeat the probe's PTS in the same session.
     fn reset(&mut self) -> Result<()>;
 }
+enum Keyframe {
+    Automatic,
+    Preferred,
+    Required,
+}
 pub(crate) struct Codec<S: Session> {
     session: Option<S>,
     settings: Settings,
@@ -302,19 +307,19 @@ impl<S: Session> Codec<S> {
         })
     }
     fn encode(&mut self, bytes: &[u8], time: Time) -> Result<Packet> {
-        self.encode_key(bytes, time, false)
+        self.encode_key(bytes, time, Keyframe::Automatic)
     }
-    fn encode_key(&mut self, bytes: &[u8], time: Time, requested: bool) -> Result<Packet> {
+    fn encode_key(&mut self, bytes: &[u8], time: Time, request: Keyframe) -> Result<Packet> {
         self.timeline.check(time)?;
         if bytes.len() != self.settings.frame_bytes()? {
             return Err(Error::Input);
         }
         let first = self.timeline.outputs == 0;
-        let out =
-            self.session
-                .as_mut()
-                .ok_or(Error::State)?
-                .encode(bytes, time, first || requested)?;
+        let out = self.session.as_mut().ok_or(Error::State)?.encode(
+            bytes,
+            time,
+            first || !matches!(request, Keyframe::Automatic),
+        )?;
         if out.width != self.settings.width
             || out.height != self.settings.height
             || out.nal_width != 4
@@ -343,7 +348,7 @@ impl<S: Session> Codec<S> {
             return Err(Error::Bitstream);
         }
         let (bytes, key) = config.packet(&annex_b(&out.avc)?)?;
-        if requested && !key {
+        if matches!(request, Keyframe::Required) && !key {
             return Err(Error::Bitstream);
         }
         if out.pts.us()? != time.timestamp_us
@@ -374,7 +379,7 @@ impl<S: Session> Codec<S> {
         time: Time,
         sink: &mut impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
-        self.push_key(bytes, time, false, sink)
+        self.push_frame(bytes, time, Keyframe::Automatic, sink)
     }
     pub(super) fn push_key(
         &mut self,
@@ -383,11 +388,41 @@ impl<S: Session> Codec<S> {
         requested: bool,
         sink: &mut impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
+        let request = if requested {
+            Keyframe::Required
+        } else {
+            Keyframe::Automatic
+        };
+        self.push_frame(bytes, time, request, sink)
+    }
+    /// A recovery request is a hint. Keep delivering valid frames when
+    /// VideoToolbox declines it and let the next IDR recover the receiver.
+    pub(crate) fn push_live(
+        &mut self,
+        bytes: &[u8],
+        time: Time,
+        requested: bool,
+        sink: &mut impl FnMut(Packet) -> Result<()>,
+    ) -> Result<()> {
+        let request = if requested {
+            Keyframe::Preferred
+        } else {
+            Keyframe::Automatic
+        };
+        self.push_frame(bytes, time, request, sink)
+    }
+    fn push_frame(
+        &mut self,
+        bytes: &[u8],
+        time: Time,
+        request: Keyframe,
+        sink: &mut impl FnMut(Packet) -> Result<()>,
+    ) -> Result<()> {
         if self.failed || !self.primed || self.drained {
             return Err(Error::State);
         }
         self.guarded(|this| {
-            let packet = this.encode_key(bytes, time, requested)?;
+            let packet = this.encode_key(bytes, time, request)?;
             sink(packet)
         })
     }
@@ -481,11 +516,26 @@ mod decoder_clock_tests {
                 },
             )
             .unwrap();
+        codec
+            .push_live(
+                &bytes,
+                Time {
+                    timestamp_us: 500_000,
+                    duration_us: 500_000,
+                },
+                true,
+                &mut |packet| {
+                    assert!(!packet.key);
+                    delivered += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
         assert_eq!(
             codec.push_key(
                 &bytes,
                 Time {
-                    timestamp_us: 500_000,
+                    timestamp_us: 1_000_000,
                     duration_us: 500_000
                 },
                 true,
@@ -496,7 +546,7 @@ mod decoder_clock_tests {
             ),
             Err(Error::Bitstream)
         );
-        assert_eq!(delivered, 1);
+        assert_eq!(delivered, 2);
         assert_eq!(codec.finish(&mut |_| Ok(())), Err(Error::State));
     }
     #[test]

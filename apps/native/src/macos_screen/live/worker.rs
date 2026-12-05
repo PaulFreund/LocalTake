@@ -97,6 +97,7 @@ impl<S: Session, F: FnMut() -> Result<Codec<S>>> Owner<S, F> {
             sequence: info.sequence(),
         };
         let encoding = self.encoding.as_mut().ok_or(Error::State)?;
+        let recover = encoding.source.take_keyframe_request(shared.revision);
         encoding
             .codec
             .push_copy(
@@ -105,6 +106,7 @@ impl<S: Session, F: FnMut() -> Result<Codec<S>>> Owner<S, F> {
                     timestamp_us: pending.at,
                     duration_us: duration,
                 },
+                recover,
                 &mut |packet| {
                     if shared.lock().closed || !shared.current() {
                         return Ok(());

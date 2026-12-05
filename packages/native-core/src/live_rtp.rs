@@ -2,10 +2,13 @@
 //! incremental: one <=1200-byte RTP payload, never a full packet batch.
 use crate::live::{self, Frame, Video};
 use ::rtc::{
+    rtcp::{
+        payload_feedbacks::picture_loss_indication::PictureLossIndication,
+        receiver_report::ReceiverReport,
+    },
     rtp::{header::Header, packet::Packet},
     rtp_transceiver::rtp_sender::RtpCodecKind,
 };
-use ::rtc::rtcp::receiver_report::ReceiverReport;
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use webrtc::{
@@ -151,6 +154,10 @@ pub(crate) async fn send(
     let mut sequence = u16::from_be_bytes(random.as_bytes()[..2].try_into().unwrap());
     let mut subscription = video.subscribe();
     let mut last_us = None;
+    let mut sent_generation = None;
+    let accepts_pli = codec.rtp_codec.rtcp_feedback.iter().any(|feedback| {
+        feedback.typ == "nack" && feedback.parameter == "pli"
+    });
     // This link's rate estimate reaches the shared encoder through the feed
     // and is withdrawn with the link. Paul, 25.11.: stable live, down on a
     // bad link, up on a good one. The receiver's RTCP loss reports drive
@@ -166,18 +173,24 @@ pub(crate) async fn send(
     loop {
         let frame = tokio::select! {
             feedback = output.poll() => {
-                // Drain the library's bounded RTCP event queue. Periodic IDRs
-                // remain the recovery mechanism; no second encoder/control
-                // thread or on-demand keyframe request is introduced here.
+                // This link can only request recovery for the publication it has sent.
                 let packets = match feedback {
                     Some(TrackLocalEvent::OnRtcpPacket(packets)) => packets,
                     Some(_) => continue,
                     None => return Err(()),
                 };
-                for report in packets.iter().filter_map(|p| p.as_any().downcast_ref::<ReceiverReport>()) {
-                    for block in report.reports.iter().filter(|b| b.ssrc == ssrc) {
-                        let target = loss.update(std::time::Instant::now(), block.fraction_lost);
-                        video.report_target(link.1, target as u64);
+                for packet in &packets {
+                    if let Some(report) = packet.as_any().downcast_ref::<ReceiverReport>() {
+                        for block in report.reports.iter().filter(|b| b.ssrc == ssrc) {
+                            let target = loss.update(std::time::Instant::now(), block.fraction_lost);
+                            video.report_target(link.1, target as u64);
+                        }
+                    } else if accepts_pli
+                        && let Some(generation) = sent_generation
+                        && packet.as_any().downcast_ref::<PictureLossIndication>()
+                            .is_some_and(|pli| pli.media_ssrc == ssrc)
+                    {
+                        video.request_keyframe(generation);
                     }
                 }
                 continue;
@@ -211,6 +224,7 @@ pub(crate) async fn send(
                 };
                 sequence = sequence.wrapping_add(1);
                 output.write_rtp(packet).await.map_err(|_| ())?;
+                sent_generation = Some(frame.generation);
             }
             Ok::<_, ()>(())
         };

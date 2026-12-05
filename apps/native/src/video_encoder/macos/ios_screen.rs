@@ -37,18 +37,21 @@ impl<S: Session> Encoder<S> {
         &mut self,
         picture: &Picture<'_>,
         time: Time,
+        recover: bool,
         sink: &mut impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
         if picture.settings() != self.codec.settings || !picture.current() {
             self.codec.failed = true;
             return Err(Error::Input);
         }
-        let key = self
+        let periodic = self
             .key_at
             .is_none_or(|previous| time.timestamp_us.saturating_sub(previous) >= 1_000_000);
-        self.codec.push_key(picture.bytes(), time, key, sink)?;
-        if key {
+        if periodic {
+            self.codec.push_key(picture.bytes(), time, true, sink)?;
             self.key_at = Some(time.timestamp_us);
+        } else {
+            self.codec.push_live(picture.bytes(), time, recover, sink)?;
         }
         Ok(())
     }
