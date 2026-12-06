@@ -272,11 +272,11 @@ impl Buffer {
             let fraction = (phase - low as f64) as f32;
             // Causal 49-tap filter, 24-sample signal delay. Both adjacent phase
             // kernels contribute; no synthetic zero padding at either edge.
-            let value: f32 = kernel[low]
-                .iter()
-                .zip(&kernel[low + 1])
-                .enumerate()
-                .map(|(k, (a, b))| self.values[index - HISTORY + k] * (a + (b - a) * fraction))
+            let value: f32 = self
+                .values
+                .range(index - HISTORY..=index)
+                .zip(kernel[low].iter().zip(&kernel[low + 1]))
+                .map(|(sample, (a, b))| sample * (a + (b - a) * fraction))
                 .sum();
             *sample += value;
             *voices += 1;

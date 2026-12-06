@@ -154,6 +154,57 @@ fn controlled_arrival_jitter_is_continuous_after_priming() {
         "Controlled 4s arrival-jitter fixture: unbuffered gaps={unbuffered_gaps}, continuous buffered quanta={played}; startup reserve deliberately adds latency."
     );
 }
+
+fn expect_continuous_cadence(
+    packet_ms: u32,
+    first_mix_ms: u32,
+    tone_ms: u32,
+    end_ms: u32,
+    arrival_ms: impl Fn(u32) -> u32,
+) {
+    let start = Instant::now();
+    let mut buffer = Buffer::default();
+    let mut next = 0;
+    let samples_per_ms = RATE / 1000;
+    let packet_samples = packet_ms * samples_per_ms;
+    for ms in (first_mix_ms..=end_ms).step_by(10) {
+        while arrival_ms(next) <= ms {
+            let timestamp = next * packet_samples;
+            let pcm: Vec<_> = (timestamp..timestamp + packet_samples)
+                .map(|n| {
+                    if n < tone_ms * samples_per_ms {
+                        0.
+                    } else {
+                        0.3 * (std::f64::consts::TAU * 660. * f64::from(n) / f64::from(RATE)).sin()
+                            as f32
+                    }
+                })
+                .collect();
+            let received = start + Duration::from_millis(u64::from(arrival_ms(next)));
+            buffer.push(&pcm, timestamp, received);
+            next += 1;
+        }
+        let now = start + Duration::from_millis(u64::from(ms));
+        let (_, voices) = mixed(&mut buffer, now, 480);
+        assert!(voices.iter().all(|n| *n == 1), "playout gap at {ms} ms");
+    }
+}
+
+#[test]
+fn on_time_long_packets_keep_the_tone_continuous() {
+    for packet_ms in [60, 80, 120] {
+        expect_continuous_cadence(packet_ms, 20, 125, 360, |n| n * packet_ms);
+    }
+}
+
+#[test]
+fn two_delayed_twenty_ms_packets_keep_the_tone_continuous() {
+    expect_continuous_cadence(20, 120, 220, 420, |n| match n {
+        14 | 15 => 320,
+        _ => n * 20,
+    });
+}
+
 #[test]
 fn fractional_playout_retains_sine_phase_and_bandwidth() {
     let now = Instant::now();
