@@ -154,6 +154,87 @@ fn controlled_arrival_jitter_is_continuous_after_priming() {
         "Controlled 4s arrival-jitter fixture: unbuffered gaps={unbuffered_gaps}, continuous buffered quanta={played}; startup reserve deliberately adds latency."
     );
 }
+
+#[test]
+fn quiet_playout_sheds_old_reserve_between_arrival_bursts_without_underrun() {
+    let start = Instant::now();
+    let mut buffer = Buffer::default();
+    let packet = [0.; 960];
+    let mut next = 0u32;
+    let mut last_position = None;
+    let mut last_delay_ms = 0.;
+
+    // The device resumes with 120 ms of arrivals waiting. Packets continue
+    // every 20 ms with up to 12 ms of arrival jitter after that backlog.
+    for ms in (120..=340).step_by(10) {
+        loop {
+            let jitter = if next <= 6 {
+                0
+            } else {
+                [0, 4, 0, 9, 0, 12][next as usize % 6]
+            };
+            let arrival = next * 20 + jitter;
+            if arrival > ms {
+                break;
+            }
+            buffer.push(
+                &packet,
+                next * 960,
+                start + Duration::from_millis(arrival.into()),
+            );
+            next += 1;
+        }
+        let mut output = [0.; 480];
+        let mut contributors = [0; 480];
+        let window = buffer
+            .mix_timed(
+                start + Duration::from_millis(ms.into()),
+                &mut output,
+                &mut contributors,
+            )
+            .expect("continuous playout through a quiet backlog");
+        assert!(output.iter().all(|value| *value == 0.));
+        assert!(contributors.iter().all(|count| *count == 1));
+        if let Some(previous) = last_position {
+            let advance = window.first.distance(previous).unwrap();
+            assert!((479. ..=962.).contains(&advance));
+        }
+        last_position = Some(window.first);
+        let source_ms =
+            (f64::from(window.first.timestamp) + window.first.fraction) * 1000. / f64::from(RATE);
+        last_delay_ms = f64::from(ms) - source_ms;
+    }
+    println!("Synthetic quiet backlog: {last_delay_ms:.1} ms remaining after 220 ms");
+    assert!(
+        (30. ..=65.).contains(&last_delay_ms),
+        "{last_delay_ms} ms after recovery"
+    );
+}
+
+#[test]
+fn a_sound_inside_the_discard_window_keeps_the_original_audio_and_timestamp() {
+    let now = Instant::now();
+    let mut buffer = Buffer::default();
+    let mut samples = [0.; 5760];
+    samples[730] = 0.5;
+    buffer.push(&samples, 0, now);
+
+    let mut output = [0.; 480];
+    let mut contributors = [0; 480];
+    let first = buffer
+        .mix_timed(now, &mut output, &mut contributors)
+        .unwrap();
+    output.fill(0.);
+    contributors.fill(0);
+    let second = buffer
+        .mix_timed(now, &mut output, &mut contributors)
+        .unwrap();
+    let advance = second.first.distance(first.first).unwrap();
+    assert!((479. ..=481.).contains(&advance));
+    assert!(contributors.iter().all(|count| *count == 1));
+    assert!(output.iter().any(|value| value.abs() > 0.4));
+}
+
 #[test]
 fn fractional_playout_retains_sine_phase_and_bandwidth() {
     let now = Instant::now();
