@@ -21,8 +21,6 @@ const MIN_RESERVE: usize = 1440;
 const JITTER_FACTOR: f64 = 3.;
 const MAX_RESERVE: usize = 5760;
 const STEP: usize = 480;
-/// Peak level below which a playout splice may shorten a quiet interval.
-const QUIET_PEAK: f32 = 0.001; // -60 dBFS
 /// At most 0.2 % (3.5 cents, inaudible for speech): drains 2 ms of surplus
 /// delay per second. 0.1 % left an underrun's extra reserve for minutes (03.12.).
 const MAX_RATIO_DELTA: f64 = 0.002;
@@ -222,22 +220,6 @@ impl Buffer {
         let next = (self.position + count as f64 * ratio).floor() as usize;
         (end.max(next), next - HISTORY)
     }
-    fn trim_quiet_backlog(&mut self, required: usize) {
-        // Keep the entire output quantum and one extra step above the current
-        // jitter reserve. Check the skipped samples and the filter history on
-        // both sides of the splice, including the first sample after it.
-        let kept = required + self.timing.target() + STEP;
-        let splice_end = self.position.floor() as usize + STEP + 1;
-        if self.values.len() >= kept + STEP
-            && self
-                .values
-                .iter()
-                .take(splice_end)
-                .all(|sample| sample.abs() <= QUIET_PEAK)
-        {
-            self.discard(STEP);
-        }
-    }
     pub(super) fn needs_frames(&mut self, now: Instant, count: usize) -> bool {
         debug_assert!(count > 0);
         self.expire(now);
@@ -264,8 +246,7 @@ impl Buffer {
         }
         self.expire(now);
         let count = output.len();
-        let was_playing = self.playing;
-        if !was_playing {
+        if !self.playing {
             let needed = self.priming_frames(count);
             if self.values.len() < needed {
                 return None;
@@ -279,9 +260,6 @@ impl Buffer {
             self.position = HISTORY as f64;
             self.timing.underrun();
             return None;
-        }
-        if was_playing {
-            self.trim_quiet_backlog(required);
         }
         static KERNEL: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
         let window = self.window(count, ratio);
