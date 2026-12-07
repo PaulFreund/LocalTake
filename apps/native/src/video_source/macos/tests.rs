@@ -145,6 +145,7 @@ fn nv12_copy_uses_active_rows_and_keeps_padding_and_source_bytes_separate() {
     }
     let before = (y.clone(), uv.clone());
     let mut out = vec![0; layout.bytes];
+    assert_eq!(layout.extents(0, 32, 24), Ok((496, 184)));
     layout.copy(&y, 32, &uv, 24, &mut out).unwrap();
     for r in 0..16 {
         assert_eq!(&out[r * 16..(r + 1) * 16], &y[r * 32..r * 32 + 16]);
@@ -165,6 +166,7 @@ fn format_and_native_plane_extents_reject_overflow_padding_and_short_planes() {
     for (size, y, uv) in [
         (frame::MAX_NATIVE_BYTES + 1, 16, 16),
         (100, 16, 16),
+        (383, 16, 16),
         (4096, 15, 16),
         (4096, 16, 15),
         (frame::MAX_NATIVE_BYTES, usize::MAX, 16),
@@ -181,6 +183,13 @@ fn format_and_native_plane_extents_reject_overflow_padding_and_short_planes() {
     .unwrap();
     assert_eq!(max.bytes, 12_441_600);
     assert!(max.extents(frame::MAX_NATIVE_BYTES, 8192, 8192).is_ok());
+    let portrait = Layout::new(Settings {
+        width: 2160,
+        height: 3840,
+        ..settings()
+    })
+    .unwrap();
+    assert_eq!(portrait.extents(0, 8192, 8192), Err(Error::Format));
     assert!(
         Layout::new(Settings {
             width: 3841,

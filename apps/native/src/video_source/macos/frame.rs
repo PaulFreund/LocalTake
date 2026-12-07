@@ -79,7 +79,10 @@ impl Layout {
             |stride: usize, rows: usize| stride.checked_mul(rows - 1)?.checked_add(self.width);
         let y = extent(y_stride, self.height).ok_or(Error::Format)?;
         let uv = extent(uv_stride, self.height / 2).ok_or(Error::Format)?;
-        if y > size || uv > size {
+        let total = y.checked_add(uv).ok_or(Error::Format)?;
+        // Core Video reports a data size of zero for discontiguous planes.
+        // Their individually validated plane heights and strides still bound reads.
+        if total > MAX_NATIVE_BYTES || (size != 0 && total > size) {
             return Err(Error::Format);
         }
         Ok((y, uv))
