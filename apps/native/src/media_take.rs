@@ -1421,9 +1421,13 @@ impl Take {
             };
             let start_ms = start.local_start_ms();
             // A camera added during recording can take time to supply its
-            // first usable image. The start plan still owns the Stop identity.
+            // first usable image. A sample after the cutoff cannot establish
+            // coverage for this window. The start plan owns the Stop identity.
             let coverage_start = first_frame_us
-                .map_or(start_ms, |us| (us as f64 / 1000.).max(start_ms));
+                .map(|us| us as f64 / 1000.)
+                .filter(|first| *first < window.stop_ms)
+                .unwrap_or(start_ms)
+                .max(start_ms);
             window.start_ms = coverage_start.clamp(window.start_ms, window.stop_ms);
         }
         window
