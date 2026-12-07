@@ -160,7 +160,9 @@ async fn scoped_mac_devices_change_during_one_verified_take() {
             .is_ok()
     );
     assert_eq!(old.stops.load(Ordering::Acquire), 0);
-    frames(&old, &plan, &old_codec, from, 5..8).await;
+    // Keep the old source recording during a new camera's startup delay.
+    // The delay exceeds the archive's coverage tolerance.
+    frames(&old, &plan, &old_codec, from, 5..19).await;
     assert!(old.running());
     let next_from = plan.origin().elapsed().as_micros() as u64 + 3000;
     frames(&next, &plan, &next_codec, next_from, 0..5).await;
@@ -271,6 +273,15 @@ async fn scoped_mac_devices_change_during_one_verified_take() {
         assert!(old.start_ms < new.start_ms && new.start_ms <= old.stop_ms);
         assert!(old.stop_ms < new.stop_ms);
     }
+    let replacement = window("Kamera 1 (2)");
+    let first_segment = report
+        .segments
+        .iter()
+        .filter(|segment| segment.track_id == replacement.track_id)
+        .map(|segment| segment.media_start_us)
+        .min()
+        .unwrap();
+    assert!((replacement.start_ms * 1000. - first_segment as f64).abs() <= 1.);
     for track in report.tracks.iter().filter(|track| track.width.is_some()) {
         assert_eq!(
             track.settings["nativeMacCameraInput"],

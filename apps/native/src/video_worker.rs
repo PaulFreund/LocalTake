@@ -126,6 +126,7 @@ pub(crate) struct Status {
     pub(crate) bytes: u64,
     pub(crate) saved_us: u64,
     pub(crate) captured_us: u64,
+    pub(crate) first_frame_us: Option<u64>,
     pub(crate) error: Option<Error>,
 }
 impl Default for Status {
@@ -137,6 +138,7 @@ impl Default for Status {
             bytes: 0,
             saved_us: 0,
             captured_us: 0,
+            first_frame_us: None,
             error: None,
         }
     }
@@ -1170,6 +1172,7 @@ fn run(
         let mut start: Option<StartedTake> = None;
         let mut stop: Option<StoppedTake> = None;
         let mut captured_us = 0;
+        let mut first_frame_us = None;
         #[cfg(windows)]
         let mut screen_mux = mailbox.screen.then(screen::Mux::default);
         #[cfg(any(target_os = "macos", target_os = "ios", test))]
@@ -1277,6 +1280,9 @@ fn run(
                                 encoder.as_mut().unwrap().request_keyframe()?;
                             }
                         }
+                        // Keep the first admitted input time even if a later
+                        // encoder or archive write loses its corresponding packet.
+                        first_frame_us.get_or_insert(frame.at_us);
                         let result = encoder.as_mut().unwrap().push_frame(
                             &frame,
                             Time {
@@ -1354,6 +1360,7 @@ fn run(
         updates.send_modify(|s| {
             s.state = State::Finalizing;
             s.captured_us = captured_us;
+            s.first_frame_us = first_frame_us;
         });
         let mut error = attempt.err();
         // Drain the codec into the independently owned encoded queue. No file

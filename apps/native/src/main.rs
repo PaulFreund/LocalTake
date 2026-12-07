@@ -1128,8 +1128,13 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
             s.sources
                 .iter()
                 .map(|source| {
-                    use localtake_native_core::originals::SourceState;
+                    use localtake_native_core::originals::{Kind, SourceState};
                     let status = match source.state {
+                        SourceState::Recording
+                            if source.kind == Kind::Video && source.captured_seconds == 0. =>
+                        {
+                            "läuft an"
+                        }
                         SourceState::Recording => "läuft",
                         SourceState::Finalizing => "wird gesichert",
                         SourceState::Saved if state.recorder.phase == Phase::Recording => {

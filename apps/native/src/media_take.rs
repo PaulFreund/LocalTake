@@ -5,7 +5,7 @@ use super::{audio_worker as audio, video_encoder, video_worker as video};
 use localtake_native_core::{
     PreparedTake, StartedTake, StoppedTake,
     originals::{
-        Archive, CaptureWindow, Completion, MeasuredClock, OriginalError, Recording, Report,
+        Archive, CaptureWindow, Completion, Kind, MeasuredClock, OriginalError, Recording, Report,
         SourceState, SourceStatus, Track, TrackWindow,
     },
 };
@@ -1411,11 +1411,20 @@ impl Take {
     }
     fn window_for(&self, index: usize, mut window: CaptureWindow) -> CaptureWindow {
         let timing = &self.source_timing[index];
-        if let Some(start) = &timing.start {
-            window.start_ms = start.local_start_ms().clamp(window.start_ms, window.stop_ms);
-        }
         if let Some(stop) = timing.stop_ms {
-            window.stop_ms = window.stop_ms.min(stop).max(window.start_ms);
+            window.stop_ms = stop.clamp(window.start_ms, window.stop_ms);
+        }
+        if let Some(start) = &timing.start {
+            let first_frame_us = match (&self.workers[index], self.tracks[index].kind) {
+                (Worker::Video(_, updates), Kind::Video) => updates.borrow().first_frame_us,
+                _ => None,
+            };
+            let start_ms = start.local_start_ms();
+            // A camera added during recording can take time to supply its
+            // first usable image. The start plan still owns the Stop identity.
+            let coverage_start = first_frame_us
+                .map_or(start_ms, |us| (us as f64 / 1000.).max(start_ms));
+            window.start_ms = coverage_start.clamp(window.start_ms, window.stop_ms);
         }
         window
     }
