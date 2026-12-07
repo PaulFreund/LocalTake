@@ -140,6 +140,37 @@ fn camera_sei_preserves_rational_pts_duration_relation_bounds_sequence_and_prese
     assert!(m.empty());
 }
 #[test]
+fn avfoundation_rounded_pts_and_duration_keep_their_flags_and_qualify_at_30_fps() {
+    let origin = Instant::now() - Duration::from_secs(1);
+    let rounded = |value, local_ns, sequence| Origin {
+        stamp: crate::video_source::macos::original_tests::fact(
+            origin,
+            local_ns,
+            Time { value, scale: 100_000, flags: 3, epoch: 0 },
+            0,
+        ),
+        duration: Time { value: 3334, scale: 100_000, flags: 3, epoch: 0 },
+        sequence,
+    };
+    let first = rounded(61_460_792_621, 10_000_000, 1);
+    let next = rounded(61_460_795_955, 43_340_000, 2);
+    assert!(first.period(settings()));
+    assert!(next.follows(first));
+    let mut skipped = rounded(61_460_799_288, 76_670_000, 2);
+    assert!(!skipped.follows(first));
+    skipped.duration = Time { flags: 7, ..first.duration };
+    assert!(!skipped.period(settings()));
+    skipped.duration = Time { flags: 3, ..duration() };
+    assert!(!skipped.period(settings()));
+    let mut mux = Mux::default();
+    let elapsed = (next.at_us() - first.at_us()) as u32;
+    mux.accept(first.at_us(), elapsed, first).unwrap();
+    mux.accept(next.at_us(), next.tail_us().unwrap(), next).unwrap();
+    let bytes = payload(&mux.packet(packet(first.at_us(), elapsed)).unwrap().bytes);
+    assert_eq!(&bytes[29..33], &3u32.to_be_bytes());
+    assert_eq!(&bytes[53..57], &3u32.to_be_bytes());
+}
+#[test]
 fn provenance_preserves_native_prefix_and_rejects_packet_reordering_or_missing_units() {
     let o = facts(0);
     let at = o.at_us();

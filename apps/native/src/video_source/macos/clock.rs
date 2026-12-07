@@ -52,18 +52,10 @@ struct Range {
 }
 impl Range {
     fn time(time: Time) -> Result<Self> {
-        if !time.valid() {
-            return Err(fault("ungültiger Zeitwert der Kamerauhr"));
-        }
-        // A rounded time is only known to within one tick of its own scale.
-        let tick = i128::from(time.flags & 2 != 0);
-        let numerator = i128::from(time.value).checked_mul(NS).ok_or(Error::Time)?;
-        let denominator = i128::from(time.scale);
-        let tick_ns = tick * ((NS + denominator - 1) / denominator);
-        Ok(Self {
-            low: numerator / denominator - tick_ns,
-            high: numerator / denominator + i128::from(numerator % denominator != 0) + tick_ns,
-        })
+        let (low, high) = time
+            .bounds_ns()
+            .ok_or_else(|| fault("ungültiger Zeitwert der Kamerauhr"))?;
+        Ok(Self { low, high })
     }
     fn add(self, other: Self) -> Result<Self> {
         Ok(Self {

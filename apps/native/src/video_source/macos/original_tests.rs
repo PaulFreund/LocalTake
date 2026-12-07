@@ -509,6 +509,7 @@ fn startup_pictures_with_srgb_tag_or_odd_duration_are_skipped_before_the_first_p
     let rounded = Time {
         value: 3333,
         scale: 100_000,
+        flags: 3,
         ..duration()
     };
     assert!(
