@@ -161,6 +161,28 @@ fn nv12_copy_uses_active_rows_and_keeps_padding_and_source_bytes_separate() {
     assert_eq!((y, uv), before);
 }
 #[test]
+fn nv12_copy_does_not_read_uninitialized_row_padding() {
+    use std::mem::MaybeUninit;
+
+    let layout = Layout::new(settings()).unwrap();
+    let mut y = [MaybeUninit::<u8>::uninit(); 32 * 16];
+    let mut uv = [MaybeUninit::<u8>::uninit(); 24 * 8];
+    for row in y.chunks_exact_mut(32) {
+        row[..16].fill(MaybeUninit::new(16));
+    }
+    for row in uv.chunks_exact_mut(24) {
+        row[..16].fill(MaybeUninit::new(128));
+    }
+    assert_eq!(layout.extents(0, 32, 24), Ok((496, 184)));
+    let mut output = vec![0; layout.bytes];
+    unsafe {
+        layout.copy_active_rows(y.as_ptr().cast(), 32, uv.as_ptr().cast(), 24, &mut output)
+    }.unwrap();
+    assert!(output[..256].iter().all(|byte| *byte == 16));
+    assert!(output[256..].iter().all(|byte| *byte == 128));
+}
+
+#[test]
 fn format_and_native_plane_extents_reject_overflow_padding_and_short_planes() {
     let l = Layout::new(settings()).unwrap();
     for (size, y, uv) in [

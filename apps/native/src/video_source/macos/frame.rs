@@ -99,6 +99,32 @@ impl Layout {
                 Ok(Ordering::Equal | Ordering::Less)
             )
     }
+    /// The planes have validated dimensions and strides. Each active row
+    /// must be initialized and readable for this copy, separately from output.
+    pub(super) unsafe fn copy_active_rows(
+        self,
+        y: *const u8,
+        ys: usize,
+        uv: *const u8,
+        uvs: usize,
+        output: &mut [u8],
+    ) -> Result<()> {
+        if output.len() != self.bytes {
+            return Err(Error::Format);
+        }
+        let (luma, chroma) = output.split_at_mut(self.width * self.height);
+        for (plane, stride, destination) in [(y, ys, luma), (uv, uvs, chroma)] {
+            for (row, pixels) in destination.chunks_exact_mut(self.width).enumerate() {
+                let active = unsafe {
+                    std::slice::from_raw_parts(plane.add(row * stride), self.width)
+                };
+                pixels.copy_from_slice(active);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn copy(
         self,
         y: &[u8],
@@ -108,19 +134,10 @@ impl Layout {
         output: &mut [u8],
     ) -> Result<()> {
         let (yn, uvn) = self.extents(MAX_NATIVE_BYTES, ys, uvs)?;
-        if y.len() < yn || uv.len() < uvn || output.len() != self.bytes {
+        if y.len() < yn || uv.len() < uvn {
             return Err(Error::Format);
         }
-        for row in 0..self.height {
-            output[row * self.width..(row + 1) * self.width]
-                .copy_from_slice(&y[row * ys..row * ys + self.width]);
-        }
-        let base = self.width * self.height;
-        for row in 0..self.height / 2 {
-            output[base + row * self.width..base + (row + 1) * self.width]
-                .copy_from_slice(&uv[row * uvs..row * uvs + self.width]);
-        }
-        Ok(())
+        unsafe { self.copy_active_rows(y.as_ptr(), ys, uv.as_ptr(), uvs, output) }
     }
 }
 struct Record {

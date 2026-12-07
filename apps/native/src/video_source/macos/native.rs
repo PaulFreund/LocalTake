@@ -494,19 +494,13 @@ unsafe fn copy_image(sample: Handle, layout: Layout, out: &mut [u8]) -> Result<C
             CVPixelBufferGetBaseAddressOfPlane(pixel, 1).cast::<u8>(),
         )
     };
-    let (yn, uvn) = layout.extents(size, ys, uvs)?;
+    layout.extents(size, ys, uvs)?;
     if y.is_null() || uv.is_null() {
         return Err(Error::Format);
     }
-    unsafe {
-        layout.copy(
-            std::slice::from_raw_parts(y, yn),
-            ys,
-            std::slice::from_raw_parts(uv, uvn),
-            uvs,
-            out,
-        )
-    }?;
+    // The pixel is locked. The SDK supplies active samples in each row,
+    // while the row padding need not hold initialized Rust values.
+    unsafe { layout.copy_active_rows(y, ys, uv, uvs, out) }?;
     // Read this exact pixel's attachments while its sample/lock are alive.
     // Only the copied enum leaves the callback, alongside these owned bytes.
     let color = unsafe { super::color::native(pixel) };
