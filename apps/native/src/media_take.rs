@@ -1579,6 +1579,7 @@ impl Take {
                     || verified_bytes != source.bytes
                     || tracks.is_empty()
                     || overlap
+                    || end <= window.start_ms
                     || missing > tolerance
                 {
                     source.state = if segments.is_empty() {

@@ -149,6 +149,9 @@ impl Encoder {
                 if bytes.len() != codec.frame_bytes {
                     return Err(video_encoder::Error::Input);
                 }
+                if codec.codec.panic_after == Some(codec.frames) {
+                    panic!("Synthetic codec panic");
+                }
                 if codec.codec.fail_after == Some(codec.frames) {
                     return Err(video_encoder::Error::Platform("Synthetic push", -1));
                 }
@@ -252,6 +255,7 @@ impl Encoder {
 #[derive(Clone, Default)]
 pub(crate) struct Synthetic {
     pub(crate) fail_after: Option<usize>,
+    pub(crate) panic_after: Option<usize>,
     pub(crate) finish_error: bool,
     pub(crate) trace: std::sync::Arc<std::sync::Mutex<Trace>>,
     pub(crate) consumed: std::sync::Arc<std::sync::Condvar>,

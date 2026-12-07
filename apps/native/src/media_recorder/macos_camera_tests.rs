@@ -366,6 +366,33 @@ async fn codec_push_failure_retires_source_and_cannot_publish_a_successful_take(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn codec_unwind_keeps_the_first_admitted_picture_time() {
+    let codec = video_worker::codec::Synthetic {
+        panic_after: Some(2),
+        ..Default::default()
+    };
+    let mut f = Fixture::prepared(codec, false).await;
+    let mut writer = f.take.worker.as_ref().unwrap().video_updates(0).unwrap();
+    f.start().await;
+    let facts = f.frames(3).await;
+    let at = facts[2].at_us() + 33333;
+    tokio::time::sleep_until((f.plan.origin() + Duration::from_micros(at)).into()).await;
+    f.probe.sample(&f.plan, at, 3);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.changed().await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(writer.borrow().first_frame_us, Some(facts[0].at_us()));
+    f.take
+        .finish(&f.updates, Some(f.stop.clone()), String::new(), true)
+        .await;
+    let report = f.reopen();
+    assert!(!report.complete);
+    assert_eq!(report.segments.len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn codec_finish_failure_remains_partial_despite_full_coverage_and_common_stop() {
     let codec = video_worker::codec::Synthetic {
         finish_error: true,

@@ -276,7 +276,7 @@ impl Archive {
                 end = end.max(stop);
             }
             missing += (window.stop_ms - end).max(0.0);
-            if media.is_empty() || missing > tolerance {
+            if end <= window.start_ms || missing > tolerance {
                 issues.push(format!(
                     "Spur {id}: Aufnahmezeitraum nicht vollständig belegt."
                 ));
