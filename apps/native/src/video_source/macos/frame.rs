@@ -31,20 +31,6 @@ impl Time {
     pub(crate) fn rounded(self) -> bool {
         self.flags & 2 != 0
     }
-    pub(crate) fn bounds_ns(self) -> Option<(i128, i128)> {
-        if !self.valid() {
-            return None;
-        }
-        const NS: i128 = 1_000_000_000;
-        let numerator = i128::from(self.value) * NS;
-        let denominator = i128::from(self.scale);
-        // A rounded time is only known to within one tick of its own scale.
-        let tick = i128::from(self.rounded()) * ((NS + denominator - 1) / denominator);
-        Some((
-            numerator / denominator - tick,
-            numerator / denominator + i128::from(numerator % denominator != 0) + tick,
-        ))
-    }
     pub(super) fn compare(self, other: Self) -> Result<Ordering> {
         if !self.valid() || !other.valid() {
             return Err(Error::Time);

@@ -1,7 +1,7 @@
 //! Camera facts travel with each original AVC access unit. MP4 presentation
 //! time is an explicit microsecond projection, not the raw acquisition clock.
 use super::super::video_encoder::{self, Packet};
-use crate::video_source::macos::{Stamp, Time};
+use crate::video_source::macos::{Stamp, Time, time_bounds_ns};
 use std::collections::VecDeque;
 pub(crate) const MARKER: &str = "avfoundation-nv12-bt709-limited-v1";
 pub(crate) const UUID: [u8; 16] = [
@@ -84,9 +84,9 @@ impl Origin {
             return false;
         }
         let (Some((a, b)), Some((pa, pb)), Some((da, db))) = (
-            self.stamp.source().bounds_ns(),
-            p.stamp.source().bounds_ns(),
-            p.duration.bounds_ns(),
+            time_bounds_ns(self.stamp.source()),
+            time_bounds_ns(p.stamp.source()),
+            time_bounds_ns(p.duration),
         ) else {
             return false;
         };

@@ -12,6 +12,19 @@ const NS: i128 = 1_000_000_000;
 const RATE_DEN: i128 = 1 << 52;
 const MAX_ANCHOR_DISTANCE_NS: i128 = 366 * 24 * 60 * 60 * NS;
 const MAX_LOCAL_NS: i128 = 9_007_199_254_740_991 * 1000;
+pub(crate) fn time_bounds_ns(time: Time) -> Option<(i128, i128)> {
+    if !time.valid() {
+        return None;
+    }
+    let numerator = i128::from(time.value) * NS;
+    let denominator = i128::from(time.scale);
+    // A rounded time is only known to within one tick of its own scale.
+    let tick = i128::from(time.flags & 2 != 0) * ((NS + denominator - 1) / denominator);
+    Some((
+        numerator / denominator - tick,
+        numerator / denominator + i128::from(numerator % denominator != 0) + tick,
+    ))
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Relation {
     pub rate: f64, // source units per host second; invert when mapping to host.
@@ -52,8 +65,7 @@ struct Range {
 }
 impl Range {
     fn time(time: Time) -> Result<Self> {
-        let (low, high) = time
-            .bounds_ns()
+        let (low, high) = time_bounds_ns(time)
             .ok_or_else(|| fault("ungültiger Zeitwert der Kamerauhr"))?;
         Ok(Self { low, high })
     }

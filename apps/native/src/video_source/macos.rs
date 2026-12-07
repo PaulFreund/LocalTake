@@ -29,7 +29,7 @@ mod color;
 #[cfg(test)]
 #[path = "macos/color_tests.rs"]
 mod color_tests;
-pub(crate) use clock::Stamp;
+pub(crate) use clock::{Stamp, time_bounds_ns};
 #[cfg(test)]
 #[path = "macos/clock_tests.rs"]
 mod clock_tests;
