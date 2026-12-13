@@ -83,9 +83,12 @@ it("opens the start page with the invitation when the folder needs permission ag
   expect(f.studio.error).toBe("");
 });
 
-it("still joins directly when the remembered folder is granted", async () => {
+it("keeps an unfamiliar invitation pending even when the remembered folder is granted", async () => {
   const f = opened(true);
   await f.restore();
+  expect(f.room.accept).not.toHaveBeenCalled();
+  expect(f.studio.invite).toBe("invitation-token");
+  await f.studio.joinRoom();
   expect(f.room.accept).toHaveBeenCalledWith(
     "invitation-token",
     "Gast",

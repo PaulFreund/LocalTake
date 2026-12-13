@@ -1983,18 +1983,13 @@ export class StudioRuntime extends EventTarget {
         this.notice = `Der Browser braucht erneut Zugriff auf den Aufnahmeordner „${this.directoryToReconnect.name}“. Freigeben und danach dem Raum beitreten.`;
         return;
       }
-      this.resetRoomContext();
-      this.invite = linked.invite;
       if (saved) {
+        this.resetRoomContext();
         await this.room.join(saved.credentials, this.name);
-      } else if (linked.invite && this.name.trim()) {
-        await this.room.accept(
-          linked.invite,
-          this.name.trim(),
-          linked.roomId || undefined,
-        );
-      } else if (linked.roomId && !linked.invite) {
-        throw new Error(MISSING_ROOM_ACCESS);
+      } else {
+        if (linked.roomId && !linked.invite) throw new Error(MISSING_ROOM_ACCESS);
+        this.invite = linked.invite;
+        this.roomLinkNeedsConfirmation = Boolean(linked.invite);
       }
       // A newer navigation invalidates the API request before it can join.
       if (this.room.credentials) this.updateRoomLink();
