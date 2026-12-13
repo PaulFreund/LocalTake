@@ -8,6 +8,7 @@ import {
 import { LocalStore } from "../storage/store.js";
 import { encodeWav } from "./wav.js";
 import { preparedVideoEncoder, within } from "./encoder.js";
+import { cameraGapIssue } from "../../../../packages/protocol/src/coverage.js";
 import type {
   RecordingMeta,
   SourceStatus,
@@ -166,13 +167,11 @@ async function committed(
 }
 async function finished() {
   await chain;
-  status.state = failure
-    ? status.segments
+  status.state = status.segments
+    ? status.error
       ? "partial"
-      : "failed"
-    : status.segments
-      ? "saved"
-      : "failed";
+      : "saved"
+    : "failed";
   if (!status.segments && !status.error)
     status.error = "Keine Medien empfangen.";
   host.postMessage({ type: "finished", status });
@@ -302,7 +301,8 @@ async function video() {
   let origin: number | null = null,
     nextKeyframe = 0,
     lastTimestamp: number | null = null,
-    gaps = 0;
+    gaps = 0,
+    missingUs = 0;
   try {
     while (running) {
       const { value: frame, done } = await reader.read();
@@ -329,8 +329,10 @@ async function video() {
         if (
           lastTimestamp !== null &&
           timestamp - lastTimestamp > Math.max(100_000, 2.5e6 / fps)
-        )
+        ) {
           gaps++;
+          missingUs += timestamp - lastTimestamp - 1e6 / fps;
+        }
         lastTimestamp = timestamp;
         if (encoder.encodeQueueSize > Math.max(8, fps))
           throw new Error(
@@ -382,7 +384,9 @@ async function video() {
           type: "video-gaps",
           localMs: localNow(),
           trackId: meta.trackId,
+          epochId: meta.epochId,
           gaps,
+          missingUs,
         })
         .catch(fail);
       status.warning =
@@ -390,6 +394,8 @@ async function video() {
           0,
           300,
         );
+      if (meta.kind === "video")
+        status.error ??= cameraGapIssue(missingUs, fps);
     }
     await finished();
   }

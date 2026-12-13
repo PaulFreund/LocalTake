@@ -176,6 +176,66 @@ function fixture(cacheDirectories = false) {
   return { root, store, recording, track, info, bytes };
 }
 describe("local recording durability contract", () => {
+  it("retains media and rejects full coverage when held camera frames span a proven gap", async () => {
+    const f = fixture();
+    const track = {
+      ...f.track,
+      kind: "video" as const,
+      codec: "avc" as const,
+      frameRate: 30,
+    };
+    await f.store.initialize(f.recording);
+    await f.store.initializeTrack(f.recording, track);
+    await f.store.commit(
+      f.recording,
+      track,
+      {
+        sequence: 0,
+        fileName: "000000_000000000000us.mp4",
+        mediaStartUs: 0,
+        mediaDurationUs: 2_000_000,
+        frameCount: 29,
+        firstFrameIsKey: true,
+      },
+      f.bytes,
+    );
+    await f.store.event(f.recording, {
+      type: "video-gaps",
+      localMs: 2001,
+      trackId: track.trackId,
+      epochId: track.epochId,
+      gaps: 1,
+      missingUs: 1_100_000,
+    });
+    await f.store.finish(f.recording, {
+      formatVersion: 1,
+      recordingId: f.recording.recordingId,
+      participantId: f.recording.participantId,
+      finishedAt: new Date().toISOString(),
+      sources: [
+        {
+          trackId: track.trackId,
+          label: "Kamera",
+          kind: "video",
+          state: "saved",
+          savedSeconds: 2,
+          capturedSeconds: 2,
+          bytes: f.bytes.byteLength,
+          segments: 1,
+        },
+      ],
+      timing: { startMs: 10, stopMs: 2010 },
+    });
+    const inventory = await f.store.scan(
+      f.recording.recordingId,
+      f.recording.participantId,
+    );
+    expect(inventory.segments).toHaveLength(1);
+    expect(inventory.coverageVerified).toBe(false);
+    expect(inventory.complete).toBe(false);
+    expect(inventory.issues.join(" ")).toContain("1.10 s ohne neues Bild");
+  });
+
   it.each(["clock", "kind", "stored duration", "captured duration"])(
     "rejects a completion with contradictory %s evidence",
     async (conflict) => {

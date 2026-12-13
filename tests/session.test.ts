@@ -645,12 +645,18 @@ it.each(["late-start", "early-end"])(
     if (problem === "late-start")
       f.worker.emit({ type: "media-start", localStartMs: started + 3900 });
     const stopped = f.session.stop();
+    const mediaStart = problem === "late-start" ? started + 3900 : started;
+    const seconds = problem === "late-start" ? 0.033333 : 1;
+    f.worker.emit({
+      type: "committed-media",
+      interval: { startMs: mediaStart, endMs: mediaStart + seconds * 1000 },
+    });
     f.worker.emit({
       type: "finished",
       status: {
         ...f.status(1, "saved"),
-        savedSeconds: problem === "late-start" ? 0.033333 : 1,
-        capturedSeconds: problem === "late-start" ? 0.033333 : 1,
+        savedSeconds: seconds,
+        capturedSeconds: seconds,
       },
     });
     await stopped;

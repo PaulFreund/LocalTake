@@ -672,7 +672,7 @@ describe("coordinator over real WebSockets", () => {
       }),
     ]);
   });
-  it("makes the host the receiver, lets only the host set the quality and reports a participant's blocking reason", async () => {
+  it("limits room readiness and archive progress to shared status", async () => {
     const f = await fixture();
     const host = await f.connect(f.host, "Host");
     const credentials = await f.join();
@@ -709,15 +709,40 @@ describe("coordinator over real WebSockets", () => {
       type: "ready",
       ready: false,
       archiveReady: false,
-      reason: "Speicherordner nicht freigegeben",
+      reason: "Lokaler Testordner",
     });
     await host.wait(
       (m) =>
         m.type === "room.state" &&
         m.state.peers.some(
-          (p) => p.readyReason === "Speicherordner nicht freigegeben",
+          (p) =>
+            p.id === credentials.participantId &&
+            p.readyReason === "Speicherordner nicht freigegeben",
         ),
     );
+    guest.send({
+      type: "archive.status",
+      status: {
+        state: "error",
+        pending: 1,
+        bytes: 0,
+        total: 1024,
+        reason: "Lokales Testarchiv nicht beschreibbar",
+      },
+    });
+    const uploadState = await host.wait(
+      (m) =>
+        m.type === "room.state" &&
+        m.state.peers.some(
+          (p) =>
+            p.id === credentials.participantId && p.upload?.state === "error",
+        ),
+    );
+    expect(
+      uploadState.type === "room.state" &&
+        uploadState.state.peers.find((p) => p.id === credentials.participantId)
+          ?.upload,
+    ).toEqual({ state: "error", pending: 1, bytes: 0, total: 1024 });
     host.send({ type: "record.prepare", commandId: randomUUID() });
     expect(await host.wait((m) => m.type === "record.prepare")).toMatchObject({
       take: {
@@ -786,7 +811,7 @@ describe("coordinator over real WebSockets", () => {
         participants: [goodId.participantId],
         ready: [goodId.participantId],
         excluded: {
-          [badId.participantId]: "Kameraformat",
+          [badId.participantId]: "Aufnahmevorbereitung nicht bereit.",
           [f.host.participantId]: "Nur Archiv",
         },
       },

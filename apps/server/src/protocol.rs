@@ -104,8 +104,8 @@ fn media(value: &mut Value) -> Result<(), InvalidMessage> {
     Ok(())
 }
 
-/// Live diagnostics a participant reports about itself (Paul, 04.12.): chosen
-/// devices, app version, coordinator round trip, own send rate and what it
+/// Live diagnostics a participant reports about itself (Paul, 04.12.): active
+/// source kinds, app version, coordinator round trip, send rate and what it
 /// receives from each peer. Relayed to hosts only, never stored or broadcast.
 fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
     object(
@@ -128,6 +128,39 @@ fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
     }
     optional(obj, "version", |v| string(v, 40))?;
     optional(obj, "platform", |v| string(v, 20))?;
+    if obj
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| {
+            let mut parts = version.split(' ');
+            let release = parts.next().unwrap_or_default().trim_start_matches('v');
+            let digits = release.split('.').collect::<Vec<_>>();
+            let valid_release = digits.len() == 3
+                && digits.iter().all(|n| {
+                    !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit())
+                });
+            let valid_build = parts.next().is_none_or(|build| {
+                matches!(build, "dev" | "unknown")
+                    || ((7..=40).contains(&build.len())
+                        && build.bytes().all(|b| b.is_ascii_hexdigit()))
+            });
+            !(valid_release && valid_build && parts.next().is_none())
+        })
+    {
+        obj.remove("version");
+    }
+    if obj
+        .get("platform")
+        .and_then(Value::as_str)
+        .is_some_and(|platform| {
+            !matches!(
+                platform,
+                "Web" | "Windows" | "macOS" | "Android" | "iOS" | "Linux"
+            )
+        })
+    {
+        obj.remove("platform");
+    }
     optional(obj, "rttMs", |v| number(v, false, 600_000.0))?;
     optional(obj, "sendKbps", |v| number(v, true, 1_000_000.0))?;
     // Wall clock minus room clock: signed, any plausible epoch value.

@@ -18,6 +18,7 @@ import {
   type TrackMeta,
 } from "../../../../packages/protocol/src/index.js";
 import {
+  cameraGapIssue,
   captureClockIssue,
   coverageIssue,
   inventoryCoverage,
@@ -1921,8 +1922,33 @@ export class LocalStore {
       }
     }
     if (firstVerifiedSegment) return result;
-    for (const file of await this.auxiliary(recording))
+    let hasCameraGap = false;
+    for (const file of await this.auxiliary(recording)) {
       if (file.issue) result.issues.push(file.issue);
+      const event = file.data;
+      if (
+        !event ||
+        typeof event !== "object" ||
+        !("type" in event) ||
+        event.type !== "video-gaps" ||
+        !("trackId" in event) ||
+        !("epochId" in event) ||
+        !("missingUs" in event) ||
+        typeof event.missingUs !== "number"
+      )
+        continue;
+      const track = result.tracks.find(
+        (track) =>
+          track.kind === "video" &&
+          track.trackId === event.trackId &&
+          track.epochId === event.epochId,
+      );
+      const issue = track && cameraGapIssue(event.missingUs, track.frameRate);
+      if (issue) {
+        hasCameraGap = true;
+        result.issues.push(issue);
+      }
+    }
     try {
       const completion = completionSchema.parse(
         await readJson(base, "completion.json"),
@@ -1938,9 +1964,10 @@ export class LocalStore {
         result.coverageVerified = false;
         result.issues.push(clockIssue);
       }
+      if (hasCameraGap) result.coverageVerified = false;
       if (!fitsTrackWindows(recording, completion.timing)) {
         result.issues.push("Spurzeitraum passt nicht zum Aufnahmeabschluss.");
-      } else if (completion.timing && !clockIssue) {
+      } else if (completion.timing && !clockIssue && !hasCameraGap) {
         result.coverageVerified = true;
         for (const media of inventoryCoverage(result)) {
           const window = trackWindow(recording, media.trackId);

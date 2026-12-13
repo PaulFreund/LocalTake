@@ -24,6 +24,24 @@ const SIGNALING_GRACE: Duration = Duration::from_secs(3);
 const STOP_TIMEOUT_MS: f64 = 120_000.0;
 const ARCHIVE_PENDING: &str = "Abschluss freigegeben. Originale einzelner Teilnehmer stehen aus.";
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+const PREPARATION_UNAVAILABLE: &str = "Aufnahmevorbereitung nicht bereit.";
+
+fn shared_exclusion_reason(reason: &str) -> &str {
+    match reason {
+        "Nur Archiv"
+        | "Speicherordner nicht freigegeben"
+        | "Quellen und Speicher noch nicht bereit."
+        | "Quellen und Speicher werden geprüft."
+        | "Lokale Aufnahmefreigabe zurückgezogen."
+        | "Verbindung während der Vorbereitung ersetzt."
+        | "Verbindung während der Vorbereitung unterbrochen."
+        | "Vorbereitung nicht rechtzeitig bestätigt."
+        | "Bitte LocalTake neu öffnen. Diese Version bestätigt noch keinen vorbereiteten Recorder." => {
+            reason
+        }
+        _ => PREPARATION_UNAVAILABLE,
+    }
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -437,7 +455,7 @@ mod tests {
         SocketHandle::test_texts(&mut guest_rx);
         SocketHandle::test_texts(&mut other_rx);
         let message = crate::protocol::client_message(json!({"type": "diag", "diag": {
-            "mic": "USB-Mikrofon", "version": "v0.1.0", "rttMs": 23.5, "sendKbps": 1800,
+            "mic": "USB-Mikrofon", "output": "Test-Ausgabegerät", "version": "v0.1.0", "platform": "Lokale Diagnose", "rttMs": 23.5, "sendKbps": 1800,
             "wallOffsetMs": -317.0,
             "secret": "dropped",
             "peers": [{"id": Uuid::new_v4().to_string(), "videoKbps": 900, "videoLoss": 1.5}]
@@ -450,6 +468,9 @@ mod tests {
         assert_eq!(relayed["type"], "peer.diag");
         assert_eq!(relayed["from"], guest_id);
         assert_eq!(relayed["diag"]["mic"], "Mikrofon");
+        assert_eq!(relayed["diag"]["output"], "Audioausgabe");
+        assert_eq!(relayed["diag"]["version"], "v0.1.0");
+        assert!(relayed["diag"].get("platform").is_none());
         assert!(relayed["diag"].get("secret").is_none());
         assert_eq!(relayed["diag"]["wallOffsetMs"], -317.0);
         assert!(SocketHandle::test_texts(&mut guest_rx).is_empty());
@@ -522,7 +543,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(
             take_snapshot(&app, &room_id).excluded[&identity.participant_id],
-            "Disk"
+            PREPARATION_UNAVAILABLE
         );
         assert!(
             app.with_room(&room_id, None, |room| room.timer.is_none())
@@ -689,7 +710,11 @@ impl Room {
             })
             .collect();
         self.commands = checkpoint.commands;
-        self.take = Some(checkpoint.take);
+        let mut take = checkpoint.take;
+        for reason in take.excluded.values_mut() {
+            *reason = shared_exclusion_reason(reason).to_owned();
+        }
+        self.take = Some(take);
     }
 
     pub fn state(&self) -> Value {
@@ -728,7 +753,7 @@ impl Room {
             take.ready.retain(|peer| peer != id);
             take.excluded
                 .entry(id.to_owned())
-                .or_insert_with(|| reason.to_owned());
+                .or_insert_with(|| shared_exclusion_reason(reason).to_owned());
         }
     }
     fn resolve_preparation(&mut self, now: f64, timed_out: bool) -> bool {
@@ -1390,7 +1415,16 @@ impl Coordinator {
                 let peer = &mut room.members[index].peer;
                 peer.ready = message["ready"].as_bool().unwrap();
                 peer.archive_ready = message["archiveReady"].as_bool().unwrap_or(peer.ready);
-                peer.ready_reason = message["reason"].as_str().map(str::to_owned);
+                peer.ready_reason = (!peer.ready).then(|| {
+                    if peer.archive_ready && message["reason"] == "Nur Archiv" {
+                        "Nur Archiv"
+                    } else if peer.archive_ready {
+                        "Quellen und Speicher noch nicht bereit."
+                    } else {
+                        "Speicherordner nicht freigegeben"
+                    }
+                    .to_owned()
+                });
                 self.publish(room);
             }
             "room.quality" => {
@@ -1409,11 +1443,15 @@ impl Coordinator {
                 self.publish(room);
             }
             "archive.status" => {
-                room.members[index].peer.upload = Some(message["status"].clone());
+                let mut status = message["status"].clone();
+                if let Some(fields) = status.as_object_mut() {
+                    fields.remove("reason");
+                }
+                room.members[index].peer.upload = Some(status);
                 self.publish(room);
             }
             "diag" => {
-                // Hosts only: device names stay out of other guests' view.
+                // Hosts receive the protocol's redacted diagnostics.
                 let forwarded = socket::encode(
                     &json!({"type": "peer.diag", "from": identity.participant_id, "diag": message["diag"]}),
                 );
@@ -1550,8 +1588,7 @@ impl Coordinator {
                         id,
                         message["reason"]
                             .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Aufnahme noch nicht bereit."),
+                            .unwrap_or(PREPARATION_UNAVAILABLE),
                     );
                 } else if message["prepared"] != true {
                     room.exclude_preparing(id, "Bitte LocalTake neu öffnen. Diese Version bestätigt noch keinen vorbereiteten Recorder.");

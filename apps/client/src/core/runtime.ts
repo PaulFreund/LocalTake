@@ -1792,7 +1792,7 @@ export class StudioRuntime extends EventTarget {
         !this.recording &&
         !this.pendingStart &&
         !this.storageChoosing,
-      reason: this.readinessReason.slice(0, 300),
+      reason: this.optedOut ? "Nur Archiv" : undefined,
       archiveReady: Boolean(
         this.store &&
         !this.directoryToReconnect &&
@@ -2612,7 +2612,7 @@ export class StudioRuntime extends EventTarget {
         type: "record.ready",
         recordingId: take.id,
         ready: false,
-        reason: String(error).slice(0, 200),
+        reason: "Aufnahmevorbereitung nicht bereit.",
       });
       this.report(error);
     } finally {
@@ -3337,7 +3337,10 @@ export class StudioRuntime extends EventTarget {
       const upload = this.sync.status;
       const key = JSON.stringify(upload);
       if (this.room.connected && key !== this.uploadSent) {
-        this.room.send({ type: "archive.status", status: upload });
+        this.room.send({
+          type: "archive.status",
+          status: { ...upload, reason: undefined },
+        });
         this.uploadSent = key;
       }
       const pendingUpload = Boolean(

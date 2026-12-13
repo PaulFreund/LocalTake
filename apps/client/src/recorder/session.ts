@@ -1128,7 +1128,7 @@ export class RecordingSession extends EventTarget {
                 : startMs + source.capturedSeconds * 1000,
             savedMs: source.savedSeconds * 1000,
             frameRate: track?.frameRate,
-            intervals: this.committedMedia.get(source.trackId),
+            intervals: this.committedMedia.get(source.trackId) ?? [],
           },
           window,
         );

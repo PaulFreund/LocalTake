@@ -1741,7 +1741,16 @@ impl From<Error> for ConnectionError {
     }
 }
 
-async fn send(socket: &mut Socket, message: Value) -> Result<(), ConnectionError> {
+async fn send(socket: &mut Socket, mut message: Value) -> Result<(), ConnectionError> {
+    match message["type"].as_str() {
+        Some("ready") if message["reason"] != "Nur Archiv" => {
+            message.as_object_mut().unwrap().remove("reason");
+        }
+        Some("record.ready") => {
+            message.as_object_mut().unwrap().remove("reason");
+        }
+        _ => {}
+    }
     timeout(
         Duration::from_secs(5),
         socket.send(Message::Text(message.to_string().into())),

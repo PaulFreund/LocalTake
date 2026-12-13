@@ -15,6 +15,10 @@ export function captureClockIssue(tracks: readonly TrackMeta[]) {
   if (new Set(tracks.map((track) => track.clock.epoch)).size > 1)
     return "Zeitbasenwechsel innerhalb der Aufnahme: gemeinsamer Zeitraum nicht eindeutig belegt.";
 }
+export function cameraGapIssue(missingUs: number, frameRate = 30) {
+  if (missingUs > Math.max(250_000, 2_000_000 / frameRate))
+    return `Kameraaufnahme enthält ${(missingUs / 1e6).toFixed(2)} s ohne neues Bild.`;
+}
 function union(intervals: MediaInterval[]) {
   const merged: MediaInterval[] = [];
   for (const interval of [...intervals].sort((a, b) => a.startMs - b.startMs)) {
