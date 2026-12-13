@@ -129,18 +129,55 @@ function connectionFixture(participantId = selfId) {
   const room = Object.assign(new EventTarget(), {
     credentials: { participantId },
     connected: true,
-    state: { roomId: "test-room", peers: [peer], take: null },
+    state: { roomId: "test-room", peers: [peer], take: null } as RoomState,
     send: vi.fn(),
   });
   mesh = new LiveMesh(
     room as unknown as RoomClient,
     new EventTarget() as CaptureManager,
   );
-  const publish = (detail: unknown) =>
+  const publish = (detail: unknown) => {
+    const state = (detail as { state?: RoomState }).state;
+    if (state) room.state = state;
     room.dispatchEvent(new CustomEvent("message", { detail }));
+  };
   publish({ type: "room.state", state: room.state });
   return { room, publish };
 }
+
+it("keeps a screen track detached if the peer's admission changes during an encoding update", async () => {
+  const { room, publish } = connectionFixture();
+  await vi.waitFor(() => expect(mesh.remotes.has(peer.id)).toBe(true));
+  const remote = mesh.remotes.get(peer.id)!;
+  const pc = remote.pc as unknown as Connection;
+  pc.iceConnectionState = pc.connectionState = "connected";
+  const track = { getSettings: () => ({ width: 640, height: 480 }) };
+  Object.assign(mesh.capture, { screenTrack: track });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const setParameters = vi.fn(() => pending);
+  const replaceTrack = vi.fn(async (_track: unknown) => {});
+  remote.senders.screen = {
+    getParameters: () => ({ encodings: [{}] }),
+    setParameters,
+    replaceTrack,
+  } as unknown as RTCRtpSender;
+  const update = mesh.setCompatibleScreen(true);
+  await vi.waitFor(() => expect(setParameters).toHaveBeenCalled());
+  publish({
+    type: "room.state",
+    state: {
+      ...room.state,
+      peers: [{ ...peer, connected: false, reconnecting: true }],
+    },
+  });
+  release();
+  await update;
+  expect(replaceTrack).toHaveBeenCalledWith(null);
+  expect(replaceTrack).not.toHaveBeenCalledWith(track);
+});
 
 it("recreates an unanswered initial offer when the offerer retries", async () => {
   connectionFixture("00000000-0000-4000-a000-000000000000");

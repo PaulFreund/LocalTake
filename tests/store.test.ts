@@ -176,6 +176,59 @@ function fixture(cacheDirectories = false) {
   return { root, store, recording, track, info, bytes };
 }
 describe("local recording durability contract", () => {
+  it.each(["clock", "kind", "stored duration", "captured duration"])(
+    "rejects a completion with contradictory %s evidence",
+    async (conflict) => {
+      const f = fixture();
+      const next = {
+        ...f.track,
+        epochId: crypto.randomUUID(),
+        localStartMs: f.track.localStartMs + 2000,
+        clock: {
+          ...f.track.clock,
+          id: crypto.randomUUID(),
+          epoch: conflict === "clock" ? "next-clock" : f.track.clock.epoch,
+        },
+      };
+      await f.store.initialize(f.recording);
+      for (const track of [f.track, next]) {
+        await f.store.initializeTrack(f.recording, track);
+        await f.store.commit(f.recording, track, f.info, f.bytes);
+      }
+      await f.store.finish(f.recording, {
+        formatVersion: 1,
+        recordingId: f.recording.recordingId,
+        participantId: f.recording.participantId,
+        finishedAt: new Date().toISOString(),
+        sources: [
+          {
+            trackId: f.track.trackId,
+            label: f.track.label,
+            kind: conflict === "kind" ? "video" : "audio",
+            state: "saved",
+            savedSeconds: conflict === "stored duration" ? 3 : 4,
+            capturedSeconds: conflict === "captured duration" ? 3 : 4,
+            bytes: 2 * f.bytes.byteLength,
+            segments: 2,
+          },
+        ],
+        timing: { startMs: 10, stopMs: 4010 },
+      });
+      const inventory = await f.store.scan(
+        f.recording.recordingId,
+        f.recording.participantId,
+      );
+      expect(inventory.segments).toHaveLength(2);
+      expect(inventory.coverageVerified).toBe(false);
+      expect(inventory.complete).toBe(false);
+      expect(inventory.issues.join(" ")).toContain(
+        conflict === "clock"
+          ? "Zeitbasenwechsel"
+          : "kein vollständiger Abschluss",
+      );
+    },
+  );
+
   it("independently rejects a late short original even if completion calls every source saved", async () => {
     const f = fixture();
     f.track.localStartMs = 3910;

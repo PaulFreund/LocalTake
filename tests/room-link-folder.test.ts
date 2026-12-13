@@ -93,6 +93,18 @@ it("still joins directly when the remembered folder is granted", async () => {
   );
 });
 
+it("keeps a new invitation in the current tab pending until the guest joins explicitly", async () => {
+  const f = opened(true);
+  const onRoomLinkChange = f.studio as unknown as { onRoomLinkChange(): void };
+  onRoomLinkChange.onRoomLinkChange();
+  await f.restore();
+  expect(f.studio.invite).toBe("invitation-token");
+  expect(f.room.accept).not.toHaveBeenCalled();
+  expect(f.room.join).not.toHaveBeenCalled();
+  await f.studio.joinRoom();
+  expect(f.room.accept).toHaveBeenCalledOnce();
+});
+
 it("waits for the folder check before deciding", async () => {
   const f = opened(true);
   let settle!: () => void;

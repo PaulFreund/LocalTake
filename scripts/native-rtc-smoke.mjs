@@ -347,12 +347,12 @@ try {
       osc.frequency.value=660;osc.connect(audio);osc.start();const audioTrack=audio.stream.getAudioTracks()[0];
       await s.capture.register({id:crypto.randomUUID(),label:'Synthetic 660 Hz audio',kind:'audio',stream:audio.stream,track:audioTrack,settings:audioTrack.getSettings(),synthetic:true,cleanup:()=>osc.stop()});
       if(!s.capture.sources.some(x=>x.kind==='video'))await s.capture.addDefault('video','720');
-      const canvas=document.createElement('canvas');canvas.width=320;canvas.height=200;const ctx=canvas.getContext('2d');let frame=0;
-      const timer=setInterval(()=>{ctx.fillStyle=frame++%2?'#009966':'#CC4400';ctx.fillRect(0,0,320,200);},125);
-      const stream=canvas.captureStream(8),track=stream.getVideoTracks()[0];
-      await s.capture.register({id:crypto.randomUUID(),label:'Synthetic canvas screen',kind:'screen',stream,track,settings:track.getSettings(),synthetic:true,cleanup:()=>clearInterval(timer)});
       await s.createRoom();`);
       await browser.wait("s.room.connected", "Actual Web host creates room");
+      await browser.act(`const canvas=document.createElement('canvas');canvas.width=320;canvas.height=200;const ctx=canvas.getContext('2d');let frame=0;
+      const timer=setInterval(()=>{ctx.fillStyle=frame++%2?'#009966':'#CC4400';ctx.fillRect(0,0,320,200);},125);
+      const stream=canvas.captureStream(8),track=stream.getVideoTracks()[0];
+      await s.capture.register({id:crypto.randomUUID(),label:'Synthetic canvas screen',kind:'screen',stream,track,settings:track.getSettings(),synthetic:true,cleanup:()=>clearInterval(timer)});`);
       console.log("Web room created with three synthetic sources");
       const credentials = await browser.read("s.room.credentials");
       const response = await fetch(origin + "/api/rooms/join", {

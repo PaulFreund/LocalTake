@@ -138,6 +138,7 @@ export class StudioRuntime extends EventTarget {
         return 96_000;
       return 2_000_000;
     },
+    (remote) => this.mesh.isAdmitted(remote),
   );
   readonly sync = new AutomaticSync(this.transfer, () => ({
     roomId: this.room.credentials?.roomId,
@@ -146,6 +147,7 @@ export class StudioRuntime extends EventTarget {
     store: this.store,
     library: this.library,
     canWork:
+      this.room.connected &&
       this.storageWritable &&
       !this.directoryToReconnect &&
       !this.recording &&
@@ -244,6 +246,7 @@ export class StudioRuntime extends EventTarget {
   chat: { id: string; name: string; text: string }[] = [];
   invite = new URLSearchParams(location.hash.slice(1)).get("invite") || "";
   private roomLinkPending = false;
+  private roomLinkNeedsConfirmation = false;
   private restoringRoomLink: { hash: string } | null = null;
   // Settles once the remembered folder has been checked (granted or not).
   private storageRestored: Promise<void> = Promise.resolve();
@@ -320,7 +323,10 @@ export class StudioRuntime extends EventTarget {
       }),
       () => this.telemetrySample(),
     );
-    this.room.addEventListener("change", () => this.telemetry.refresh());
+    this.room.addEventListener("change", () => {
+      this.transfer.reconcileAdmission();
+      this.telemetry.refresh();
+    });
     this.diagnostics.record("app", "started");
     for (const [scope, source] of [
       ["signaling", this.room],
@@ -352,13 +358,7 @@ export class StudioRuntime extends EventTarget {
         if (name === "online") this.room.resume();
       });
     window.addEventListener("pageshow", () => this.room.resume());
-    window.addEventListener("hashchange", () => {
-      this.room.cancelPendingJoin();
-      this.invite =
-        new URLSearchParams(location.hash.slice(1)).get("invite") || "";
-      this.changed();
-      void this.restoreLinkedRoom();
-    });
+    window.addEventListener("hashchange", () => this.onRoomLinkChange());
     localStorage.setItem("localtake-owner", this.ownerId);
     for (const source of [
       this.capture,
@@ -1870,6 +1870,22 @@ export class StudioRuntime extends EventTarget {
       ? linked
       : roomFromLink(new URLSearchParams({ invite: this.invite }).toString());
   }
+  private onRoomLinkChange() {
+    this.roomAccessRevision++;
+    this.room.cancelPendingJoin();
+    this.roomLinkPending = false;
+    const linked = roomFromLink(location.hash);
+    const sameRoom =
+      linked.roomId && linked.roomId === this.room.credentials?.roomId;
+    this.roomLinkNeedsConfirmation =
+      !sameRoom && Boolean(linked.roomId || linked.invite);
+    this.invite = this.roomLinkNeedsConfirmation ? linked.invite : "";
+    if (this.roomLinkNeedsConfirmation && this.room.state) {
+      this.notice =
+        "Einladung geöffnet. Nach dem Verlassen kannst du dem neuen Raum beitreten.";
+    }
+    this.changed();
+  }
   invitation() {
     return this.room.credentials
       ? // /join: the Android app claims exactly these links (App Links).
@@ -1880,6 +1896,7 @@ export class StudioRuntime extends EventTarget {
     if (!this.room.credentials) return;
     history.replaceState(null, "", this.invitation());
     this.invite = "";
+    this.roomLinkNeedsConfirmation = false;
     this.changed();
   }
   private assertRoomChange() {
@@ -1922,6 +1939,7 @@ export class StudioRuntime extends EventTarget {
     this.capture.stopScreenShare();
   }
   private async restoreLinkedRoom() {
+    if (this.roomLinkNeedsConfirmation) return;
     const hash = location.hash;
     if (this.restoringRoomLink?.hash === hash) return;
     const attempt = { hash };
@@ -2016,7 +2034,7 @@ export class StudioRuntime extends EventTarget {
     this.roomLinkPending = false;
     this.leaveRequested = false;
     this.syncDialog = false;
-    history.replaceState(null, "", "/");
+    if (!this.roomLinkNeedsConfirmation) history.replaceState(null, "", "/");
     await this.refreshSync();
     this.changed();
   }

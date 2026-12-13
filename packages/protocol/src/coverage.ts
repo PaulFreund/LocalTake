@@ -1,6 +1,6 @@
 // Compare media timestamps with the requested recording window, never the time
 // spent closing files. Small capture/stop scheduling delays are tolerated.
-import type { Inventory, RecordingMeta } from "./index.js";
+import type { Inventory, RecordingMeta, TrackMeta } from "./index.js";
 export type CaptureWindow = { startMs: number; stopMs: number };
 export type MediaInterval = { startMs: number; endMs: number };
 export type MediaCoverage = {
@@ -11,6 +11,10 @@ export type MediaCoverage = {
   frameRate?: number;
   intervals?: MediaInterval[];
 };
+export function captureClockIssue(tracks: readonly TrackMeta[]) {
+  if (new Set(tracks.map((track) => track.clock.epoch)).size > 1)
+    return "Zeitbasenwechsel innerhalb der Aufnahme: gemeinsamer Zeitraum nicht eindeutig belegt.";
+}
 function union(intervals: MediaInterval[]) {
   const merged: MediaInterval[] = [];
   for (const interval of [...intervals].sort((a, b) => a.startMs - b.startMs)) {
@@ -138,15 +142,27 @@ export function takeCoverage<T extends Inventory>(
   inventories: T[],
   expectedMs = 0,
 ): T[] {
+  const clockIssues = inventories.map((inventory) =>
+    captureClockIssue(inventory.tracks),
+  );
   const mediaByInventory = inventories.map(inventoryCoverage);
   const reference = Math.max(
     expectedMs,
     0,
-    ...mediaByInventory.flatMap((tracks) =>
-      tracks.map((track) => track.savedMs),
+    ...mediaByInventory.flatMap((tracks, index) =>
+      clockIssues[index] ? [] : tracks.map((track) => track.savedMs),
     ),
   );
   return inventories.map((inventory, index) => {
+    const clockIssue = clockIssues[index];
+    if (clockIssue) {
+      return {
+        ...inventory,
+        complete: false,
+        coverageVerified: false,
+        issues: [...new Set([...inventory.issues, clockIssue])],
+      };
+    }
     const tracks = mediaByInventory[index];
     const issues: string[] = [];
     for (const window of inventory.recording.trackWindows ?? []) {

@@ -18,6 +18,7 @@ import {
   type TrackMeta,
 } from "../../../../packages/protocol/src/index.js";
 import {
+  captureClockIssue,
   coverageIssue,
   inventoryCoverage,
   takeCoverage,
@@ -1932,9 +1933,14 @@ export class LocalStore {
       )
         throw new Error("Abschluss passt nicht zur Aufnahme.");
       result.issues.push(...(completion.issues ?? []));
+      const clockIssue = captureClockIssue(result.tracks);
+      if (clockIssue) {
+        result.coverageVerified = false;
+        result.issues.push(clockIssue);
+      }
       if (!fitsTrackWindows(recording, completion.timing)) {
         result.issues.push("Spurzeitraum passt nicht zum Aufnahmeabschluss.");
-      } else if (completion.timing) {
+      } else if (completion.timing && !clockIssue) {
         result.coverageVerified = true;
         for (const media of inventoryCoverage(result)) {
           const window = trackWindow(recording, media.trackId);
@@ -1946,6 +1952,8 @@ export class LocalStore {
       for (const trackId of recording.trackIds) {
         const source = completion.sources.find((s) => s.trackId === trackId);
         const segments = result.segments.filter((s) => s.trackId === trackId);
+        const savedSeconds =
+          segments.reduce((n, s) => n + s.mediaDurationUs, 0) / 1e6;
         if (source?.warning)
           (result.warnings ??= []).push(`${source.label}: ${source.warning}`);
         if (source?.error)
@@ -1954,9 +1962,16 @@ export class LocalStore {
           !source ||
           source.state !== "saved" ||
           source.segments !== segments.length ||
-          source.bytes !== segments.reduce((n, s) => n + s.byteLength, 0)
-        )
+          source.bytes !== segments.reduce((n, s) => n + s.byteLength, 0) ||
+          Math.abs(source.savedSeconds - savedSeconds) >= 0.001 ||
+          source.capturedSeconds + 0.001 < source.savedSeconds ||
+          result.tracks.some(
+            (track) => track.trackId === trackId && track.kind !== source.kind,
+          )
+        ) {
+          if (result.coverageVerified) result.coverageVerified = false;
           result.issues.push(`Spur ${trackId}: kein vollständiger Abschluss.`);
+        }
       }
       result.complete = result.issues.length === 0;
     } catch (error) {

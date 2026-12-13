@@ -54,8 +54,19 @@ async function fixture(ageDays = 0) {
   const a = new Mesh(),
     b = new Mesh();
   let allowed = true;
-  const sender = new TransferManager(a as unknown as LiveMesh, () => allowed),
-    receiver = new TransferManager(b as unknown as LiveMesh, () => allowed);
+  let admitted = true;
+  const sender = new TransferManager(
+      a as unknown as LiveMesh,
+      () => allowed,
+      () => 0,
+      () => admitted,
+    ),
+    receiver = new TransferManager(
+      b as unknown as LiveMesh,
+      () => allowed,
+      () => 0,
+      () => admitted,
+    );
   const ac = new Channel("localtake-control"),
     bc = new Channel("localtake-control"),
     af = new Channel("localtake-files"),
@@ -177,6 +188,11 @@ async function fixture(ageDays = 0) {
     offer,
     af,
     bc,
+    setAdmission: (value: boolean) => {
+      admitted = value;
+      sender.reconcileAdmission();
+      receiver.reconcileAdmission();
+    },
     senderId,
     receiverId,
     replaceChannels: () => {
@@ -213,6 +229,21 @@ async function fixture(ageDays = 0) {
   };
 }
 describe("P2P file protocol", () => {
+  it("keeps originals and requires a fresh offer after signaling admission expires", async () => {
+    const f = await fixture();
+    const id = await f.offer();
+    f.setAdmission(false);
+    await expect(f.receiver.accept(id, f.target)).rejects.toThrow();
+    expect(f.sender.transfers.get(id)?.state).toBe("error");
+    expect(f.af.sent).toBe(0);
+    f.setAdmission(true);
+    const retry = await f.offer();
+    await f.receiver.accept(retry, f.target);
+    await waitFor(() =>
+      expect(f.sender.transfers.get(retry)?.state).toBe("done"),
+    );
+  });
+
   function changeStoredEvent(file: MemoryFile) {
     const event = new TextDecoder().decode(file.bytes);
     file.bytes = new TextEncoder().encode(

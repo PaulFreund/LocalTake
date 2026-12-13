@@ -496,7 +496,7 @@ export class LiveMesh extends EventTarget {
     return remote;
   }
   private async update(remote: Remote) {
-    if (this.suppressLive || !remote.peer.connected) {
+    if (this.suppressLive || !this.isAdmitted(remote)) {
       const results = await Promise.allSettled(
         Object.values(remote.senders).map(async (sender) => {
           await sender?.replaceTrack(null);
@@ -513,7 +513,9 @@ export class LiveMesh extends EventTarget {
     }
     await remote.senders.audio?.replaceTrack(this.capture.audioTrack);
     await remote.senders.video?.replaceTrack(
-      this.suppressLive ? null : this.capture.cameraTrack,
+      this.suppressLive || !this.isAdmitted(remote)
+        ? null
+        : this.capture.cameraTrack,
     );
     await this.parameters(remote);
   }
@@ -623,6 +625,17 @@ export class LiveMesh extends EventTarget {
       remote.pc.signalingState !== "closed"
     );
   }
+  isAdmitted(remote: Remote) {
+    const peer = this.room.state?.peers.find((entry) => entry.id === remote.id);
+    return (
+      this.room.connected &&
+      !this.signalingSuspended &&
+      this.current(remote) &&
+      remote.peer.connected &&
+      peer?.connected === true &&
+      peer.connectionId === remote.peer.connectionId
+    );
+  }
   private healthy(remote: Remote) {
     return (
       remote.pc.connectionState === "connected" &&
@@ -634,10 +647,10 @@ export class LiveMesh extends EventTarget {
     remote: Remote,
     kinds: readonly ("audio" | "video" | "screen")[],
   ) {
-    if (!this.current(remote) || !remote.peer.connected) return;
     const quality = remote.stats.quality;
     const receivers = Math.max(1, this.remotes.size);
     for (const kind of kinds) {
+      if (!this.isAdmitted(remote)) return;
       const sender = remote.senders[kind];
       if (!sender) continue;
       const compatible = kind === "screen" && this.compatibleScreen;
@@ -651,6 +664,7 @@ export class LiveMesh extends EventTarget {
         // Set the compatible envelope while detached, including after source
         // replacement. Capture tracks also feed originals; never constrain them.
         await sender.replaceTrack(compatible ? null : track);
+        if (!this.isAdmitted(remote)) return;
       }
       if (!track) continue;
       const p = sender.getParameters();
@@ -705,7 +719,7 @@ export class LiveMesh extends EventTarget {
           this.compatibleScreen &&
           !this.suppressLive &&
           this.capture.screenTrack === track &&
-          this.current(remote)
+          this.isAdmitted(remote)
         )
           await sender.replaceTrack(track);
       } catch (error) {

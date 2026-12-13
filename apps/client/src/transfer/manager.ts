@@ -126,6 +126,7 @@ export class TransferManager extends EventTarget {
     readonly mesh: LiveMesh,
     readonly canTransfer: (peerId: string) => boolean,
     readonly bytesPerSecond: (peerId: string) => number = () => 0,
+    private readonly admitted: (remote: Remote) => boolean = () => true,
   ) {
     super();
     mesh.addEventListener("channel", (event) => {
@@ -137,6 +138,15 @@ export class TransferManager extends EventTarget {
   }
   private changed() {
     this.dispatchEvent(new Event("change"));
+  }
+  reconcileAdmission() {
+    for (const [id, remote] of this.connections)
+      if (!this.admitted(remote))
+        this.error(
+          id,
+          "Raumverbindung unterbrochen. Gespeicherter Bestand bleibt erhalten.",
+          false,
+        );
   }
   private withStore<T>(
     store: LocalStore,
@@ -212,7 +222,7 @@ export class TransferManager extends EventTarget {
     }
   }
   private control(remote: Remote, value: z.infer<typeof controlSchema>) {
-    if (remote.control?.readyState !== "open")
+    if (!this.admitted(remote) || remote.control?.readyState !== "open")
       throw new Error(
         "Dateikanal nicht verbunden. Bestand später erneut freigeben.",
       );
@@ -239,7 +249,8 @@ export class TransferManager extends EventTarget {
         this.incoming.delete(remote.id);
     });
     channel.addEventListener("message", ({ data }) => {
-      if (this.mesh.remotes.get(remote.id) !== remote) return;
+      if (this.mesh.remotes.get(remote.id) !== remote || !this.admitted(remote))
+        return;
       const bytes = data instanceof ArrayBuffer ? data.byteLength : 0;
       const queued = this.queuedFileBytes.get(channel) ?? 0;
       if (bytes && queued + bytes > 8 * 1024 * 1024) {
@@ -258,7 +269,11 @@ export class TransferManager extends EventTarget {
       // Keep control and file processing separate; a sender waiting for backpressure must not block receipts.
       const next = (this.chains.get(channel) ?? Promise.resolve())
         .then(() => {
-          if (this.mesh.remotes.get(remote.id) !== remote) return;
+          if (
+            this.mesh.remotes.get(remote.id) !== remote ||
+            !this.admitted(remote)
+          )
+            return;
           return channel.label === "localtake-control"
             ? this.onControl(remote, data)
             : this.onFile(remote, data);
@@ -301,7 +316,8 @@ export class TransferManager extends EventTarget {
         "Originale sind bereits im Cutter-Ordner oder beim Master gesichert.",
       );
     const remote = this.mesh.remotes.get(peerId);
-    if (!remote) throw new Error("Empfänger nicht verbunden.");
+    if (!remote || !this.admitted(remote))
+      throw new Error("Empfänger nicht verbunden.");
     const releaseOriginals = await holdOriginals(
       inventory.recording,
       storageActivity(store.root)?.signal,
@@ -416,7 +432,7 @@ export class TransferManager extends EventTarget {
         index: 0,
         releaseOriginals,
       };
-      if (this.mesh.remotes.get(peerId) !== remote)
+      if (this.mesh.remotes.get(peerId) !== remote || !this.admitted(remote))
         throw new Error(
           "Dateiverbindung wurde während des Angebots ersetzt. Erneut versuchen.",
         );
@@ -727,7 +743,11 @@ export class TransferManager extends EventTarget {
   }
   private async allowed(transfer: Transfer, remote: Remote) {
     while (!this.canTransfer(remote.id)) {
-      if (transfer.state === "error" || remote.files?.readyState !== "open")
+      if (
+        transfer.state === "error" ||
+        !this.admitted(remote) ||
+        remote.files?.readyState !== "open"
+      )
         throw new Error("Übertragung unterbrochen.");
       if (transfer.state !== "paused") {
         transfer.state = "paused";
@@ -735,7 +755,8 @@ export class TransferManager extends EventTarget {
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
-    if (transfer.state === "error") throw new Error("Übertragung angehalten.");
+    if (transfer.state === "error" || !this.admitted(remote))
+      throw new Error("Übertragung angehalten.");
     if (transfer.state !== "transferring") {
       transfer.state = "transferring";
       this.changed();
@@ -768,6 +789,9 @@ export class TransferManager extends EventTarget {
       channel.addEventListener("close", close);
     });
   }
+  private requireAdmission(remote: Remote) {
+    if (!this.admitted(remote)) throw new Error("Raumverbindung unterbrochen.");
+  }
   private async sendFile(remote: Remote, transfer: Transfer, index: number) {
     const channel = remote.files;
     if (!channel || channel.readyState !== "open")
@@ -790,6 +814,7 @@ export class TransferManager extends EventTarget {
       );
     await this.drain(channel);
     await this.allowed(transfer, remote);
+    this.requireAdmission(remote);
     channel.send(JSON.stringify({ type: "begin", id: transfer.id, index }));
     const limit = Math.min(16_384, remote.pc.sctp?.maxMessageSize || 16_384);
     for (let offset = 0; offset < file.size; offset += limit) {
@@ -805,10 +830,12 @@ export class TransferManager extends EventTarget {
           await new Promise((resolve) => setTimeout(resolve, at - now));
       }
       await this.allowed(transfer, remote);
+      this.requireAdmission(remote);
       channel.send(chunk);
     }
     await this.drain(channel);
     await this.allowed(transfer, remote);
+    this.requireAdmission(remote);
     channel.send(JSON.stringify({ type: "end", id: transfer.id, index }));
   }
   private async onFile(remote: Remote, data: unknown) {
@@ -822,15 +849,16 @@ export class TransferManager extends EventTarget {
         })
         .parse(JSON.parse(data));
       const transfer = this.transfers.get(marker.id);
-      if (transfer?.state === "error" && this.discardedFiles.has(remote))
+      if (transfer?.state === "error") {
+        this.discardedFiles.add(remote);
         return;
+      }
       if (
         !transfer ||
         transfer.direction !== "receive" ||
         transfer.peerId !== remote.id ||
         !this.receivingStore.has(marker.id) ||
-        transfer.index !== marker.index ||
-        transfer.state === "error"
+        transfer.index !== marker.index
       )
         throw new Error("Dateiübernahme nicht freigegeben.");
       const entry = transfer.files[marker.index];
