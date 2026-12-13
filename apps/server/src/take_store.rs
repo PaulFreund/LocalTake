@@ -156,7 +156,11 @@ impl TakeStore {
         }
     }
 
-    pub(crate) fn expire(&self, now: u64) -> io::Result<()> {
+    pub(crate) fn expire(
+        &self,
+        now: u64,
+        unlink: impl Fn(Option<&str>, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -174,7 +178,7 @@ impl TakeStore {
                 let path = entry.path();
                 if id.is_none() || !read::<Checkpoint>(&path).is_ok_and(|value| self.fresh(&value))
                 {
-                    fs::remove_file(path)?;
+                    unlink(id, &path)?;
                 }
             }
         }

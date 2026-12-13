@@ -10,7 +10,13 @@ use ::rtc::{
     rtp_transceiver::rtp_sender::RtpCodecKind,
 };
 use bytes::Bytes;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use webrtc::{
     media_stream::track_local::{TrackLocal, TrackLocalEvent},
     rtp_transceiver::RtpTransceiver,
@@ -135,11 +141,22 @@ impl SentPublication {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn send(
     video: Video,
     slot: Arc<dyn RtpTransceiver>,
     output: Arc<dyn TrackLocal>,
     timing: crate::outgoing_timing::Track,
+) -> Result<(), ()> {
+    send_admitted(video, slot, output, timing, Arc::new(AtomicBool::new(true))).await
+}
+
+pub(crate) async fn send_admitted(
+    video: Video,
+    slot: Arc<dyn RtpTransceiver>,
+    output: Arc<dyn TrackLocal>,
+    timing: crate::outgoing_timing::Track,
+    admitted: Arc<AtomicBool>,
 ) -> Result<(), ()> {
     let sender = slot.sender().await.map_err(|_| ())?.ok_or(())?;
     let params = sender.get_parameters().await.map_err(|_| ())?;
@@ -183,6 +200,7 @@ pub(crate) async fn send(
     }
     let link = Withdraw(video.clone(), uuid::Uuid::new_v4());
     let mut loss = LinkRate::new();
+    let mut interrupted = false;
     loop {
         let frame = tokio::select! {
             feedback = output.poll() => {
@@ -213,6 +231,16 @@ pub(crate) async fn send(
             }
             frame = subscription.next() => frame.ok_or(())?,
         };
+        if !admitted.load(Ordering::Acquire) {
+            interrupted = true;
+            continue;
+        }
+        if interrupted && !frame.key {
+            video.request_keyframe(frame.generation);
+            subscription.reset();
+            continue;
+        }
+        interrupted = false;
         let ticks = ((u128::from(frame.at_us) * 90_000) / 1_000_000) as u64;
         if last_ticks.is_some_and(|last| ticks <= last) {
             // A fresh take has the same room clock, but a malformed adapter may
@@ -224,7 +252,8 @@ pub(crate) async fn send(
         let timestamp = timing.timestamp(ticks);
         let send = async {
             for (payload, marker) in Payloads::new(&frame) {
-                if !video.current(frame.generation) {
+                if !admitted.load(Ordering::Acquire) || !video.current(frame.generation) {
+                    interrupted = true;
                     return Err(());
                 }
                 let packet = Packet {

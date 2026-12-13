@@ -56,6 +56,13 @@ const NATIVE_MAX = [3840, 2160];
 export class LiveMesh extends EventTarget {
   remotes = new Map<string, Remote>();
   paused = false;
+  private pendingPause?: boolean;
+  get pausing() {
+    return this.pendingPause !== undefined;
+  }
+  private get suppressLive() {
+    return this.signalingSuspended || (this.pendingPause ?? this.paused);
+  }
   economyVideo = false;
   // The screen attaches only after its live envelope is set, so no first
   // picture can exceed what native receivers decode. On by default since
@@ -64,6 +71,8 @@ export class LiveMesh extends EventTarget {
   private iceServers: IceServer[] = [];
   private iceTransportPolicy: RTCIceTransportPolicy = "all";
   private localConnectionId?: string;
+  private serverEpoch?: string;
+  private signalingSuspended = false;
   private updating = Promise.resolve();
   private parameterUpdates = new WeakMap<Remote, Promise<void>>();
   private signaling = Promise.resolve();
@@ -76,11 +85,22 @@ export class LiveMesh extends EventTarget {
     super();
     room.addEventListener("message", (event) => {
       const credentials = room.credentials;
+      const transportRevision = room.transportRevision;
       this.signaling = this.signaling
         .then(() => {
-          if (room.credentials === credentials)
+          if (
+            room.credentials === credentials &&
+            room.transportRevision === transportRevision
+          )
             return this.message((event as CustomEvent<ServerMessage>).detail);
         })
+        .catch((error) => this.error(error));
+    });
+    room.addEventListener("change", () => {
+      if (room.connected || this.signalingSuspended) return;
+      this.signalingSuspended = true;
+      this.updating = this.updating
+        .then(() => this.refresh())
         .catch((error) => this.error(error));
     });
     capture.addEventListener("change", () => {
@@ -123,42 +143,69 @@ export class LiveMesh extends EventTarget {
     );
   }
   private async message(message: ServerMessage) {
+    let refresh = false;
     if (message.type === "welcome") {
       const connectionId = message.state.peers.find(
         (peer) => peer.id === message.participantId,
       )?.connectionId;
-      // An offer sent before a signaling reconnect may never have reached its
-      // recipient. Recreate both ends instead of keeping an unanswered offer.
-      if (
-        this.localConnectionId &&
-        connectionId &&
-        connectionId !== this.localConnectionId
-      )
-        for (const remote of this.remotes.values()) this.remove(remote);
+      if (this.localConnectionId || this.signalingSuspended) {
+        const sameSession =
+          !!connectionId &&
+          connectionId === this.localConnectionId &&
+          !!message.serverEpoch &&
+          message.serverEpoch === this.serverEpoch;
+        for (const remote of this.remotes.values()) {
+          if (!sameSession || !this.healthy(remote)) this.remove(remote);
+          else this.diagnostic("connection.signaling_resumed", remote);
+        }
+      }
+      refresh = this.signalingSuspended && this.room.connected;
+      this.signalingSuspended = !this.room.connected;
       this.localConnectionId = connectionId;
+      this.serverEpoch = message.serverEpoch;
       this.iceServers = message.iceServers;
       this.iceTransportPolicy = message.iceTransportPolicy ?? "all";
       for (const remote of this.remotes.values())
-        remote.pc.setConfiguration({
-          iceServers: this.iceServers,
-          iceTransportPolicy: this.iceTransportPolicy,
-        });
+        try {
+          remote.pc.setConfiguration({
+            ...remote.pc.getConfiguration(),
+            iceServers: this.iceServers,
+            iceTransportPolicy: this.iceTransportPolicy,
+          });
+        } catch {
+          this.diagnostic("connection.configuration_rejected", remote);
+          this.remove(remote);
+          refresh = true;
+        }
     }
     if (message.type === "room.state" || message.type === "welcome") {
       const peers = new Map(message.state.peers.map((peer) => [peer.id, peer]));
       for (const remote of this.remotes.values()) {
         const peer = peers.get(remote.id);
         if (
-          !peer?.connected ||
-          (peer.connectionId && peer.connectionId !== remote.peer.connectionId)
-        )
+          !peer ||
+          peer.connectionId !== remote.peer.connectionId ||
+          (!peer.connected &&
+            !(peer.reconnecting && !!peer.connectionId && this.healthy(remote)))
+        ) {
           this.remove(remote);
+          refresh = true;
+        } else {
+          refresh ||= remote.peer.connected !== peer.connected;
+          remote.peer = peer;
+        }
       }
       for (const peer of message.state.peers) {
         if (peer.id === this.room.credentials?.participantId) continue;
-        const remote = this.remotes.get(peer.id);
-        if (remote) remote.peer = peer;
-        else if (peer.connected) await this.add(peer);
+        if (!this.remotes.has(peer.id) && peer.connected) {
+          await this.add(peer);
+          refresh = true;
+        }
+      }
+      if (refresh) {
+        const operation = this.updating.then(() => this.refresh());
+        this.updating = operation.catch(() => undefined);
+        await operation;
       }
       this.changed();
     }
@@ -449,22 +496,54 @@ export class LiveMesh extends EventTarget {
     return remote;
   }
   private async update(remote: Remote) {
-    await remote.senders.audio?.replaceTrack(
-      this.paused ? null : this.capture.audioTrack,
-    );
+    if (this.suppressLive || !remote.peer.connected) {
+      const results = await Promise.allSettled(
+        Object.values(remote.senders).map(async (sender) => {
+          await sender?.replaceTrack(null);
+        }),
+      );
+      if (
+        results.some((result) => result.status === "rejected") &&
+        this.current(remote)
+      ) {
+        this.diagnostic("pause.connection-closed", remote);
+        this.remove(remote);
+      }
+      return;
+    }
+    await remote.senders.audio?.replaceTrack(this.capture.audioTrack);
     await remote.senders.video?.replaceTrack(
-      this.paused ? null : this.capture.cameraTrack,
+      this.suppressLive ? null : this.capture.cameraTrack,
     );
     await this.parameters(remote);
   }
   async refresh() {
-    for (const remote of this.remotes.values())
-      if (remote.pc.signalingState !== "closed") await this.update(remote);
+    const results = await Promise.allSettled(
+      [...this.remotes.values()]
+        .filter((remote) => this.current(remote))
+        .map((remote) => this.update(remote)),
+    );
     this.changed();
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
   }
   async pause(paused: boolean) {
-    this.paused = paused;
-    await this.refresh();
+    if (this.pausing || paused === this.paused) return;
+    this.pendingPause = paused;
+    this.changed();
+    const operation = this.updating.then(() => this.refresh());
+    this.updating = operation.catch(() => undefined);
+    try {
+      await operation;
+      this.paused = paused;
+    } catch (error) {
+      this.pendingPause = this.paused;
+      await this.refresh();
+      throw error;
+    } finally {
+      this.pendingPause = undefined;
+      this.changed();
+    }
   }
   async setEconomyVideo(enabled: boolean) {
     this.economyVideo = enabled;
@@ -544,19 +623,27 @@ export class LiveMesh extends EventTarget {
       remote.pc.signalingState !== "closed"
     );
   }
+  private healthy(remote: Remote) {
+    return (
+      remote.pc.connectionState === "connected" &&
+      remote.pc.signalingState === "stable" &&
+      ["connected", "completed"].includes(remote.pc.iceConnectionState)
+    );
+  }
   private async applyParameters(
     remote: Remote,
     kinds: readonly ("audio" | "video" | "screen")[],
   ) {
-    if (!this.current(remote)) return;
+    if (!this.current(remote) || !remote.peer.connected) return;
     const quality = remote.stats.quality;
+    const receivers = Math.max(1, this.remotes.size);
     for (const kind of kinds) {
       const sender = remote.senders[kind];
       if (!sender) continue;
       const compatible = kind === "screen" && this.compatibleScreen;
       const track =
         kind === "screen"
-          ? this.paused
+          ? this.suppressLive
             ? null
             : this.capture.screenTrack
           : sender.track;
@@ -574,8 +661,11 @@ export class LiveMesh extends EventTarget {
       else {
         const settings = track.getSettings();
         const [w, h] = [settings.width || 1280, settings.height || 720];
-        p.encodings[0].maxBitrate =
-          kind === "video" ? CAMERA_RATES[quality] : SCREEN_RATES[quality];
+        const rates = kind === "video" ? CAMERA_RATES : SCREEN_RATES;
+        p.encodings[0].maxBitrate = Math.min(
+          rates[quality],
+          Math.floor(rates[0] / receivers),
+        );
         p.encodings[0].maxFramerate =
           kind === "video" ? (quality === 3 ? 20 : 30) : [15, 8, 4, 2][quality];
         // Up to the source on a good link (Paul, 25.11.), never above the
@@ -613,7 +703,7 @@ export class LiveMesh extends EventTarget {
         if (
           compatible &&
           this.compatibleScreen &&
-          !this.paused &&
+          !this.suppressLive &&
           this.capture.screenTrack === track &&
           this.current(remote)
         )
@@ -680,6 +770,7 @@ export class LiveMesh extends EventTarget {
   close() {
     for (const remote of this.remotes.values()) this.remove(remote);
     this.localConnectionId = undefined;
+    this.serverEpoch = undefined;
     this.changed();
   }
   private remove(remote: Remote) {

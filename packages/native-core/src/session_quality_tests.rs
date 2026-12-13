@@ -60,6 +60,7 @@ async fn coordinator_restart_restores_only_the_same_hosts_idle_quality() {
                 role: role.into(),
                 connected: true,
                 connection_id: Some(Uuid::new_v4()),
+                reconnecting: None,
                 ready: false,
                 archive_ready: false,
                 recording: None,

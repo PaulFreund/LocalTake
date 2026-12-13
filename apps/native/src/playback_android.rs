@@ -227,6 +227,9 @@ impl Output for Render {
             observed.duration_since(began),
             xrun < 0 || xrun != self.counts.xruns,
         );
+        if let Some(position) = &mut self.position {
+            position.device = device_position(self.raw);
+        }
         self.counts.xruns = xrun;
         Ok(Some(self.quantum))
     }
@@ -261,6 +264,36 @@ impl Output for Render {
     fn position(&self) -> Option<Position> {
         self.position
     }
+}
+fn device_position(raw: *mut AAudioStream) -> Option<super::port::DevicePosition> {
+    let begin = Instant::now();
+    let (mut frame, mut timestamp_ns) = (0, 0);
+    if unsafe {
+        AAudioStream_getTimestamp(raw, libc::CLOCK_MONOTONIC, &mut frame, &mut timestamp_ns)
+    } != 0
+    {
+        return None;
+    }
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let time = unsafe { time.assume_init() };
+    let now = Instant::now();
+    let native_now = u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)?;
+    let timestamp_ns = u64::try_from(timestamp_ns).ok()?;
+    let age = Duration::from_nanos(native_now.checked_sub(timestamp_ns)?);
+    let position = super::port::DevicePosition {
+        ticks: u64::try_from(frame).ok()?,
+        frequency: u64::from(RATE),
+        qpc: timestamp_ns / 100,
+        observed: now.checked_sub(age)?,
+        uncertainty: now.duration_since(begin),
+    };
+    position.fresh(now).then_some(position)
 }
 impl Drop for Render {
     fn drop(&mut self) {

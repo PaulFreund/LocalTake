@@ -176,6 +176,7 @@ async function fixture(ageDays = 0) {
     inventory,
     offer,
     af,
+    bc,
     senderId,
     receiverId,
     replaceChannels: () => {
@@ -212,6 +213,36 @@ async function fixture(ageDays = 0) {
   };
 }
 describe("P2P file protocol", () => {
+  it("counts each stored file once when receipts arrive out of order", async () => {
+    const f = await fixture();
+    const id = await f.offer();
+    const transfer = f.sender.transfers.get(id)!;
+    const files = transfer.files;
+    const confirm = (index: number) =>
+      f.bc.send(
+        JSON.stringify({
+          type: "stored",
+          id,
+          index,
+          hash: files[index].hash,
+        }),
+      );
+    const last = files.length - 1;
+    confirm(last);
+    confirm(last);
+    await waitFor(() => expect(transfer.bytes).toBe(files[last].bytes));
+    confirm(0);
+    confirm(0);
+    await waitFor(() =>
+      expect(transfer.bytes).toBe(files[last].bytes + files[0].bytes),
+    );
+    for (let index = 1; index < last; index++) confirm(index);
+    f.bc.send(JSON.stringify({ type: "complete", id }));
+    await waitFor(() => expect(transfer.state).toBe("done"));
+    expect(transfer.bytes).toBe(transfer.total);
+    expect(transfer.files).toHaveLength(0);
+  });
+
   it.each(["", "{unfinished", "null"])(
     "re-proves an interrupted transfer receipt %j without sending media again",
     async (contents) => {
@@ -385,19 +416,17 @@ describe("P2P file protocol", () => {
       const pending = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const read = store.fileBytes.bind(store),
-        receive = store.receive.bind(store);
+      const read = store.file.bind(store),
+        receive = store.receiveStream.bind(store);
       const fault =
         direction === "send"
-          ? vi
-              .spyOn(store, "fileBytes")
-              .mockImplementationOnce(async (...args) => {
-                entered = true;
-                await pending;
-                return read(...args);
-              })
+          ? vi.spyOn(store, "file").mockImplementationOnce(async (...args) => {
+              entered = true;
+              await pending;
+              return read(...args);
+            })
           : vi
-              .spyOn(store, "receive")
+              .spyOn(store, "receiveStream")
               .mockImplementationOnce(async (...args) => {
                 entered = true;
                 await pending;
@@ -909,7 +938,7 @@ describe("P2P file protocol", () => {
       library: [],
     }));
     await sender.refresh();
-    vi.spyOn(f.target, "receive").mockRejectedValueOnce(
+    vi.spyOn(f.target, "receiveStream").mockRejectedValueOnce(
       new Error("Speicher nicht freigegeben"),
     );
     await sender.tick();
@@ -939,7 +968,7 @@ describe("P2P file protocol", () => {
     const f = await fixture(),
       id = await f.offer();
     const receive = vi
-      .spyOn(f.target, "receive")
+      .spyOn(f.target, "receiveStream")
       .mockRejectedValueOnce(new Error("Disk full"));
     await f.receiver.accept(id, f.target);
     await waitFor(() =>
@@ -959,17 +988,19 @@ describe("P2P file protocol", () => {
   it("does not acknowledge a write completed after cancellation", async () => {
     const f = await fixture(),
       id = await f.offer();
-    const receive = f.target.receive.bind(f.target);
+    const receive = f.target.receiveStream.bind(f.target);
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
     let writing = false;
-    vi.spyOn(f.target, "receive").mockImplementationOnce(async (...args) => {
-      writing = true;
-      await pending;
-      return receive(...args);
-    });
+    vi.spyOn(f.target, "receiveStream").mockImplementationOnce(
+      async (...args) => {
+        writing = true;
+        await pending;
+        return receive(...args);
+      },
+    );
     await f.receiver.accept(id, f.target);
     await waitFor(() => expect(writing).toBe(true));
     f.receiver.cancel(id);

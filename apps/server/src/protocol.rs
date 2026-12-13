@@ -116,8 +116,15 @@ fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
         ],
     )?;
     let obj = value.as_object_mut().ok_or(InvalidMessage)?;
-    for key in ["mic", "camera", "output"] {
+    for (key, label) in [
+        ("mic", "Mikrofon"),
+        ("camera", "Kamera"),
+        ("output", "Audioausgabe"),
+    ] {
         optional(obj, key, |v| string(v, 120))?;
+        if let Some(value) = obj.get_mut(key) {
+            *value = Value::String(label.into());
+        }
     }
     optional(obj, "version", |v| string(v, 40))?;
     optional(obj, "platform", |v| string(v, 20))?;
@@ -157,7 +164,7 @@ fn diag(value: &mut Value) -> Result<(), InvalidMessage> {
     Ok(())
 }
 
-fn recording(value: &mut Value) -> Result<(), InvalidMessage> {
+pub(crate) fn recording(value: &mut Value) -> Result<(), InvalidMessage> {
     object(value, &["recordingId", "state", "sources"])?;
     let obj = value.as_object_mut().ok_or(InvalidMessage)?;
     required(obj, "recordingId", id)?;
@@ -186,7 +193,7 @@ fn recording(value: &mut Value) -> Result<(), InvalidMessage> {
                 "warning",
             ],
         )?;
-        let src = source.as_object().ok_or(InvalidMessage)?;
+        let src = source.as_object_mut().ok_or(InvalidMessage)?;
         required(src, "trackId", id)?;
         required(src, "label", |v| string(v, 120))?;
         required(src, "kind", |v| {
@@ -202,6 +209,20 @@ fn recording(value: &mut Value) -> Result<(), InvalidMessage> {
         for key in ["error", "warning"] {
             optional(src, key, |v| string(v, 300))?;
         }
+        let label = match src["kind"].as_str() {
+            Some("audio") => "Mikrofon",
+            Some("video") => "Kamera",
+            _ => "Bildschirm",
+        };
+        src.insert("label".into(), Value::String(label.into()));
+        for (key, message) in [
+            ("error", "Aufnahmequelle unterbrochen."),
+            ("warning", "Aufnahmequelle mit Warnung."),
+        ] {
+            if let Some(value) = src.get_mut(key) {
+                *value = Value::String(message.into());
+            }
+        }
     }
     Ok(())
 }
@@ -213,7 +234,7 @@ pub fn client_message(mut value: Value) -> Result<Value, InvalidMessage> {
         .ok_or(InvalidMessage)?
         .to_owned();
     let fields: &[&str] = match kind.as_str() {
-        "auth" => &["type", "version", "token", "name"],
+        "auth" => &["type", "version", "token", "name", "signalingSession"],
         "clock.probe" => &["type", "t1"],
         "peer.signal" => &[
             "type",
@@ -242,6 +263,7 @@ pub fn client_message(mut value: Value) -> Result<Value, InvalidMessage> {
         "auth" => {
             required(obj, "version", |v| v.as_f64() == Some(1.0))?;
             required(obj, "token", |v| string(v, 4096))?;
+            optional(obj, "signalingSession", id)?;
             let name = name(obj.get("name").ok_or(InvalidMessage)?).ok_or(InvalidMessage)?;
             obj.insert("name".into(), name.into());
         }
@@ -390,6 +412,8 @@ pub struct Peer {
     pub role: String,
     pub connected: bool,
     pub connection_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnecting: Option<bool>,
     pub media: Value,
     pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

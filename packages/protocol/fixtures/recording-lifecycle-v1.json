@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "coverage": [
+    { "name": "short window before media", "startMs": 20, "stopMs": 135, "firstSampleMs": 0, "mediaStartMs": 0, "mediaDurationMs": 20, "complete": false },
+    { "name": "short window with media", "startMs": 20, "stopMs": 135, "firstSampleMs": 20, "mediaStartMs": 20, "mediaDurationMs": 20, "complete": true },
+    { "name": "positive overlap at closing edge", "startMs": 20, "stopMs": 135, "firstSampleMs": 134, "mediaStartMs": 134, "mediaDurationMs": 20, "complete": true },
+    { "name": "touching closing edge is empty", "startMs": 20, "stopMs": 135, "firstSampleMs": 135, "mediaStartMs": 135, "mediaDurationMs": 20, "complete": false },
+    { "name": "media after window", "startMs": 20, "stopMs": 135, "firstSampleMs": 165, "mediaStartMs": 165, "mediaDurationMs": 20, "complete": false }
+  ],
+  "admission": [
+    { "phase": "recording", "ready": true, "previous": null, "unreported": true },
+    { "phase": "stopping", "ready": true, "previous": null, "unreported": true },
+    { "phase": "recording", "ready": false, "previous": null, "unreported": false },
+    { "phase": "recording", "ready": true, "previous": "recording", "unreported": false },
+    { "phase": "recording", "ready": true, "previous": "saved", "unreported": false }
+  ],
+  "settle": [
+    { "phase": "stopping", "deadlineElapsed": true, "recordersOnline": true, "allFinal": false, "released": true, "archivePending": true },
+    { "phase": "stopping", "deadlineElapsed": false, "recordersOnline": true, "allFinal": false, "released": false, "archivePending": false },
+    { "phase": "stopping", "deadlineElapsed": false, "recordersOnline": true, "allFinal": true, "released": true, "archivePending": false },
+    { "phase": "stopping", "deadlineElapsed": false, "recordersOnline": false, "allFinal": false, "released": true, "archivePending": true }
+  ]
+}

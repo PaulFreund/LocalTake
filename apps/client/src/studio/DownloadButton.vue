@@ -70,8 +70,8 @@ const others = computed(
         <p class="text-xs text-muted-foreground">{{ primary.note }}</p>
       </template>
       <p v-else class="text-xs text-muted-foreground">
-        Für dieses Gerät gibt es noch keine App – LocalTake läuft hier im
-        Browser.
+        Für dieses Gerät ist hier keine App verfügbar. Du kannst im Browser
+        teilnehmen.
       </p>
       <div class="flex flex-col gap-1">
         <p class="text-xs text-muted-foreground">

@@ -3,6 +3,7 @@ import type { Remote } from "../live/mesh.js";
 import { PROTOCOL_VERSION } from "../../../../packages/protocol/src/index.js";
 import {
   compactDiagnostic,
+  diagnosticDeviceKey,
   diagnosticSecretKey,
   redactDiagnosticText,
 } from "../../../../packages/protocol/src/telemetry.js";
@@ -33,7 +34,9 @@ export function redactDiagnostics(value: unknown): unknown {
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [
         key,
-        diagnosticSecretKey.test(key) ? "[redacted]" : redactDiagnostics(item),
+        diagnosticSecretKey.test(key) || diagnosticDeviceKey.test(key)
+          ? "[redacted]"
+          : redactDiagnostics(item),
       ]),
     );
   return value;

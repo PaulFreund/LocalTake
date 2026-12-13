@@ -14,6 +14,10 @@ import {
 import { SessionClock } from "../core/clock.js";
 import { backgroundStorage } from "../storage/activity.js";
 import { storageDeadline } from "../storage/deadline.js";
+import {
+  sharedRecordingStatus,
+  sourceKindLabel,
+} from "../../../../packages/protocol/src/index.js";
 import type {
   RecordingMeta,
   RecordingStatus,
@@ -25,6 +29,7 @@ import type { Init, RecorderPerformance } from "./worker.js";
 import {
   coverageIssue,
   type CaptureWindow,
+  type MediaInterval,
 } from "../../../../packages/protocol/src/coverage.js";
 
 const FINALIZE_IDLE_MS = 30_000;
@@ -66,6 +71,7 @@ export class RecordingSession extends EventTarget {
   private resumeCommitted = false;
   private timing: CaptureWindow | null = null;
   private readonly mediaStarts = new Map<string, number>();
+  private readonly committedMedia = new Map<string, MediaInterval[]>();
   private issues: string[] = [];
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private startedAtMs = performance.now();
@@ -532,7 +538,7 @@ export class RecordingSession extends EventTarget {
       formatVersion: 1,
       trackId: source.id,
       epochId: crypto.randomUUID(),
-      label: source.label,
+      label: sourceKindLabel(source.kind),
       kind: source.kind,
       codec: source.kind === "audio" ? "pcm-f32" : "avc",
       width: settings.width,
@@ -547,8 +553,21 @@ export class RecordingSession extends EventTarget {
       clock: this.clock.snapshot(),
       settings: {
         ...Object.fromEntries(
-          Object.entries(settings).filter(([, value]) =>
-            ["string", "number", "boolean"].includes(typeof value),
+          Object.entries(settings).filter(
+            ([key, value]) =>
+              [
+                "width",
+                "height",
+                "frameRate",
+                "sampleRate",
+                "sampleSize",
+                "channelCount",
+                "echoCancellation",
+                "noiseSuppression",
+                "autoGainControl",
+                "resizeMode",
+              ].includes(key) &&
+              ["string", "number", "boolean"].includes(typeof value),
           ),
         ),
         synthetic: Boolean(source.synthetic),
@@ -793,8 +812,15 @@ export class RecordingSession extends EventTarget {
       metrics?: RecorderPerformance;
       localStartMs?: number;
       requestId?: number;
+      interval?: MediaInterval;
     }>) => {
       if (done) return;
+      if (data.type === "committed-media" && data.interval) {
+        const intervals = this.committedMedia.get(source.id) ?? [];
+        intervals.push(data.interval);
+        this.committedMedia.set(source.id, intervals);
+        return;
+      }
       if (data.type === "media-start") {
         if (
           typeof data.localStartMs === "number" &&
@@ -1102,6 +1128,7 @@ export class RecordingSession extends EventTarget {
                 : startMs + source.capturedSeconds * 1000,
             savedMs: source.savedSeconds * 1000,
             frameRate: track?.frameRate,
+            intervals: this.committedMedia.get(source.trackId),
           },
           window,
         );
@@ -1167,13 +1194,26 @@ export class RecordingSession extends EventTarget {
             });
           }
           signal.throwIfAborted();
+          const stored = sharedRecordingStatus({
+            recordingId: this.meta.recordingId,
+            state: finalState,
+            sources,
+          });
+          const hardwareLabels = [
+            ...new Set(this.sources.map((source) => source.label)),
+          ].filter(Boolean);
           await this.store.finish(this.meta, {
             formatVersion: 1,
             recordingId: this.meta.recordingId,
             participantId: this.meta.participantId,
             finishedAt: new Date().toISOString(),
-            sources,
-            issues: this.issues,
+            sources: stored.sources,
+            issues: this.issues.map((issue) =>
+              hardwareLabels.reduce(
+                (text, label) => text.replaceAll(label, "Aufnahmequelle"),
+                issue,
+              ),
+            ),
             // A page restart changes the monotonic origin. The track clocks
             // retain both sets of timestamps without asserting a shared window.
             ...(this.timing && !this.predecessor

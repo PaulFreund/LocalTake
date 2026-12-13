@@ -29,6 +29,7 @@ fn host() -> Snapshot {
             role: "host".into(),
             connected: true,
             connection_id: Some(Uuid::new_v4()),
+            reconnecting: None,
             ready: false,
             archive_ready: false,
             recording: None,
@@ -74,6 +75,7 @@ async fn shared_stop_revalidates_role_phase_identity_and_lifecycle_before_queuei
         Control::RecordStop(RecordStop {
             command_id,
             recording_id,
+            local_cutoff: None,
             epoch: "synthetic-stop-epoch".into(),
         })
     };
@@ -238,8 +240,13 @@ async fn shared_stop_uses_validated_welcome_and_state_and_clears_on_room_close()
     // No capture factory exists. A shared host action must still be possible.
     #[cfg(all(feature = "rtc", feature = "originals"))]
     assert_eq!(
-        state.borrow().recorder.phase,
-        crate::recording::Phase::Unavailable
+        state
+            .borrow()
+            .recorder
+            .status
+            .as_ref()
+            .map(|status| status.state),
+        Some(crate::originals::SourceState::Failed)
     );
     room_state.take = Some(take(own, "preparing"));
     let current_id = room_state.take.as_ref().unwrap().id;
@@ -313,6 +320,50 @@ async fn shared_stop_uses_validated_welcome_and_state_and_clears_on_room_close()
     })
     .await;
     assert_eq!(state.borrow().stop_recording_id(), None);
+    room_state.take = Some(take(own, "recording"));
+    let offline_id = room_state.take.as_ref().unwrap().id;
+    socket
+        .send(Message::Text(
+            json!({"type":"room.state","state":room_state})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    wait(&mut state, |s| s.record_stop_target() == Some(offline_id)).await;
+    drop(socket);
+    wait(&mut state, |s| {
+        !s.connected && s.record_stop_target() == Some(offline_id)
+    })
+    .await;
+    let offline_command = Uuid::new_v4();
+    sender
+        .send(Command::RecordStop {
+            command_id: offline_command,
+            recording_id: offline_id,
+        })
+        .await
+        .unwrap();
+    wait(&mut state, |s| s.group_stop_pending).await;
+    let tcp = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    socket
+        .send(Message::Text(
+            json!({"type":"welcome","participantId":own,
+        "serverEpoch":"synthetic-stop-epoch","state":room_state})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let received = next_stop(&mut socket).await;
+    assert_eq!(received["recordingId"], offline_id.to_string());
+    assert_eq!(received["commandId"], offline_command.to_string());
     sender.send(Command::Disconnect).await.unwrap();
     wait(&mut state, |s| !s.session_open && !s.busy).await;
     assert!(state.borrow().room_take.is_none());

@@ -3,6 +3,46 @@ use crate::{Credentials, Endpoint, Peer};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+#[tokio::test]
+async fn admitted_take_with_no_first_status_reports_an_explicit_failure_without_local_evidence() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../protocol/fixtures/recording-lifecycle-v1.json"
+    ))
+    .unwrap();
+    for example in vectors["admission"].as_array().unwrap() {
+        let mut f = Fixture::new().await;
+        let mut admitted = take(&f.room);
+        let own = f.room.credentials.participant_id;
+        admitted.phase = example["phase"].as_str().unwrap().into();
+        admitted.start_at = Some(f.clock.now_ms());
+        if example["ready"] == true {
+            admitted.ready.push(own);
+        }
+        let mut room = state(&f.room, Some(admitted.clone()));
+        room.peers[0].recording = example["previous"]
+            .as_str()
+            .map(|status| wire_recording(admitted.id, status));
+        f.session.reconcile(&room, &f.clock, own);
+        let messages = f.session.flush(&f.clock);
+        if example["unreported"] == true {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(
+                messages[0]["status"]["recordingId"],
+                admitted.id.to_string()
+            );
+            assert_eq!(messages[0]["status"]["state"], "failed");
+        } else {
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message["status"]["state"] != "failed")
+            );
+        }
+        assert!(f.io.commands.is_empty());
+        f.close().await;
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn periodic_clock_observation_reaches_running_recorder_after_actual_start() {
     let mut f = Fixture::new().await;
@@ -280,8 +320,18 @@ async fn authenticated_interruption_starts_only_after_local_resume_and_preparati
         previous.ready = previous.participants.clone();
         previous.start_at = Some(1.);
         let mut room = state(&f.room, Some(previous.clone()));
-        room.peers[0].recording = Some(wire_recording(previous.id, "recording"));
         let own = f.room.credentials.participant_id;
+        if stop_during_preparation {
+            room.peers[0].recording = Some(wire_recording(previous.id, "recording"));
+        }
+        let archive = Arc::new(Archive::open(f._root.path().join("resume-fixture")).unwrap());
+        let (mut original, track) = crate::original_tests::fixture();
+        original.recording_id = previous.id;
+        original.participant_id = own;
+        original.room_id = Some(room.room_id);
+        original.created_at = previous.created_at.clone();
+        archive.prepare(&original, &track).unwrap();
+        f.session.set_archive(Some(archive));
 
         f.session.reconcile(&room, &f.clock, own);
         assert_eq!(f.session.resume_id(), Some(previous.id));
@@ -529,6 +579,7 @@ fn state(room: &SavedRoom, take: Option<RecorderTake>) -> RoomState {
             role: "host".into(),
             connected: true,
             connection_id: Some(Uuid::new_v4()),
+            reconnecting: None,
             ready: true,
             archive_ready: true,
             recording: None,

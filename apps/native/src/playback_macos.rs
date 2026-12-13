@@ -165,6 +165,10 @@ impl Callback {
     }
 }
 trait Registration {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn raw_queue(&self) -> *mut ffi::Queue {
+        ptr::null_mut()
+    }
     // Even a constructor error with a partial queue must return an owner; report
     // that error from prepare so the common shutdown still disposes it.
     fn prepare(&mut self) -> Result<()>;
@@ -194,6 +198,8 @@ struct Render<R: Registration> {
     /// Frames handed to the queue, including the silent priming buffers.
     submitted: u64,
     position: Option<Position>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    clock: Option<QueueClock>,
 }
 impl<R: Registration> Render<R> {
     fn build(
@@ -222,9 +228,18 @@ impl<R: Registration> Render<R> {
             closed: None,
             submitted: 0,
             position: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            clock: None,
         };
         if let Err(error) = render.prepare() {
             return render.close().and(Err(error));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            render.clock = render
+                .registration
+                .as_ref()
+                .and_then(|registration| QueueClock::new(registration.raw_queue()));
         }
         Ok(render)
     }
@@ -279,6 +294,8 @@ impl<R: Registration> Render<R> {
             return result;
         }
         self.callback.close();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        drop(self.clock.take());
         let mut registration = self.registration.take().ok_or(INVALID)?;
         registration.drain();
         let stopped = if self.attempted_start {
@@ -351,16 +368,13 @@ impl<R: Registration> Output for Render<R> {
         }
         result
     }
-    // Reusable buffers do not prove audible playback: no device clock is
-    // published (lip sync stays off here). The application read position
-    // below is measured from buffer returns, like Windows' padding.
     fn position(&self) -> Option<Position> {
         self.position
     }
 }
 impl<R: Registration> Render<R> {
     /// Frames still queued when the last buffer came back, minus what the
-    /// queue consumed since. Diagnostics/head only, never a device clock.
+    /// queue consumed since. The timeline clock is sampled independently.
     fn read_position(&self) -> Option<Position> {
         let queued = self
             .callback
@@ -373,14 +387,102 @@ impl<R: Registration> Render<R> {
         let returned = self.callback.returned_us.load(Ordering::Acquire);
         let since = (self.callback.origin.elapsed().as_micros() as u64).checked_sub(returned)?;
         let consumed = (since * u64::from(RATE) / 1_000_000) as usize;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let device = match self.clock.as_ref().and_then(QueueClock::position) {
+            Some(Ok(position)) => Some(position),
+            Some(Err(())) => return None,
+            None => None,
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let device = None;
         Some(Position {
-            device: None,
+            device,
             submitted: self.submitted,
             queued: queued.saturating_sub(consumed),
             observed: now,
             // Over 10 ms (or before any return) the head rejects it.
             uncertainty: Duration::from_micros(since),
         })
+    }
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+struct QueueClock {
+    queue: *mut ffi::Queue,
+    timeline: *mut std::ffi::c_void,
+    timebase: ffi::os::MachTimebase,
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl QueueClock {
+    fn new(queue: *mut ffi::Queue) -> Option<Self> {
+        use ffi::os::*;
+        let mut timebase = MachTimebase::default();
+        let mut timeline = ptr::null_mut();
+        if queue.is_null()
+            || unsafe { mach_timebase_info(&mut timebase) } != 0
+            || timebase.denominator == 0
+            || unsafe { AudioQueueCreateTimeline(queue, &mut timeline) } != 0
+            || timeline.is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            queue,
+            timeline,
+            timebase,
+        })
+    }
+
+    fn position(&self) -> Option<std::result::Result<super::port::DevicePosition, ()>> {
+        use ffi::os::*;
+        let before = Instant::now();
+        let mut timestamp = ffi::Timestamp::default();
+        let mut discontinuity = 0;
+        if unsafe {
+            AudioQueueGetCurrentTime(
+                self.queue,
+                self.timeline,
+                &mut timestamp,
+                &mut discontinuity,
+            )
+        } != 0
+        {
+            return None;
+        }
+        if discontinuity != 0 {
+            return Some(Err(()));
+        }
+        let host_now = unsafe { mach_absolute_time() };
+        let now = Instant::now();
+        if timestamp.flags & 3 != 3
+            || !timestamp.sample_time.is_finite()
+            || timestamp.sample_time < 0.
+        {
+            return None;
+        }
+        let to_nanos = |ticks| {
+            u64::try_from(
+                u128::from(ticks) * u128::from(self.timebase.numerator)
+                    / u128::from(self.timebase.denominator),
+            )
+            .ok()
+        };
+        let age = Duration::from_nanos(to_nanos(host_now.checked_sub(timestamp.host_time)?)?);
+        let position = super::port::DevicePosition {
+            ticks: (timestamp.sample_time * 256.) as u64,
+            frequency: u64::from(RATE) * 256,
+            qpc: to_nanos(timestamp.host_time)? / 100,
+            observed: now.checked_sub(age)?,
+            uncertainty: now.duration_since(before),
+        };
+        position.fresh(now).then_some(Ok(position))
+    }
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl Drop for QueueClock {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::os::AudioQueueDisposeTimeline(self.queue, self.timeline);
+        }
     }
 }
 impl<R: Registration> Drop for Render<R> {

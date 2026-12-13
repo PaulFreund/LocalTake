@@ -15,6 +15,7 @@ import type {
   RoomState,
 } from "../packages/protocol/src/index.js";
 import { MemoryDirectory } from "./helpers/memory-files.js";
+import recordingCases from "../packages/protocol/fixtures/recording-lifecycle-v1.json";
 
 const active: RecordingStatus = {
   recordingId: crypto.randomUUID(),
@@ -33,6 +34,48 @@ const active: RecordingStatus = {
   ],
 };
 describe("recording status after reconnect", () => {
+  it.each(recordingCases.admission)(
+    "identifies admission without a first report in $phase",
+    (example) => {
+      const self = crypto.randomUUID();
+      const take = {
+        id: active.recordingId,
+        commandId: crypto.randomUUID(),
+        phase: example.phase as "recording" | "stopping",
+        participants: [self],
+        ready: example.ready ? [self] : [],
+        startAt: 123,
+      };
+      const room: RoomState = {
+        roomId: crypto.randomUUID(),
+        take,
+        peers: [
+          {
+            id: self,
+            name: "Gast",
+            connected: true,
+            role: "guest",
+            ready: false,
+            media: {
+              micMuted: false,
+              camMuted: false,
+              sharing: false,
+              livePaused: false,
+            },
+            recording: example.previous
+              ? {
+                  ...active,
+                  state: example.previous as RecordingStatus["state"],
+                }
+              : null,
+          },
+        ],
+      };
+      expect(Boolean(unreportedAdmittedTake(room, self))).toBe(
+        example.unreported,
+      );
+    },
+  );
   it("offers continuation only for an acknowledged participant with a live status for this take", () => {
     const self = crypto.randomUUID();
     const take = {

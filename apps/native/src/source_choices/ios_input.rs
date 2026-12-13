@@ -6,6 +6,7 @@ pub(crate) struct InputChange {
     room: watch::Receiver<Arc<Vec<Spec>>>,
     slot: Option<usize>,
     previous_live: Option<(bool, bool)>,
+    pub(crate) previous_label: Option<String>,
     pub(crate) keep_output: bool,
 }
 
@@ -80,6 +81,7 @@ impl Choices {
             }
             (None, None)
         };
+        let previous_label = index.map(|index| self.entries[index].label.clone());
         let keep_output = self.pause_ios_room_playback();
         if let Some(index) = index {
             self.remove_entry(index, true)?;
@@ -90,6 +92,7 @@ impl Choices {
             room,
             slot,
             previous_live,
+            previous_label,
             keep_output,
         })
     }

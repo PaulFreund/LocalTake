@@ -2,6 +2,13 @@
 param(
     [string]$SdkRoot = $env:ANDROID_HOME,
     [switch]$SignDebug,
+    [switch]$Release,
+    [int]$VersionCode,
+    [int]$PreviousVersionCode = 1,
+    [string]$VersionName,
+    [string]$ReleaseKeyStore,
+    [string]$ReleaseKeyAlias,
+    [string]$ExpectedSignerSha256,
     [switch]$CameraJniProbe,
     [switch]$VideoEncoderProbe,
     [switch]$VideoSourceProbe,
@@ -17,6 +24,19 @@ param(
 $ErrorActionPreference = 'Stop'
 if (([int][bool]$CameraJniProbe+[int][bool]$VideoEncoderProbe+[int][bool]$VideoSourceProbe+[int][bool]$Camera2SourceProbe+[int][bool]$DocumentOwnerProbe) -gt 1) { throw 'Choose one isolated fixture.' }
 if ($DiagnosticX86_64 -and -not $Camera2SourceProbe) { throw 'DiagnosticX86_64 requires the isolated Camera2SourceProbe.' }
+if ($Release) {
+    if ($SignDebug -or $CameraJniProbe -or $VideoEncoderProbe -or $VideoSourceProbe -or $Camera2SourceProbe -or $DocumentOwnerProbe) {
+        throw 'Release requires the regular app and its configured release signer.'
+    }
+    if ($PreviousVersionCode -lt 1 -or $VersionCode -le $PreviousVersionCode -or $VersionCode -gt 2100000000 -or $VersionName -notmatch '^[0-9][0-9A-Za-z._-]{0,63}$') {
+        throw 'Set the release version name and a version code greater than the last distribution.'
+    }
+    if (-not $ReleaseKeyStore -or -not $ReleaseKeyAlias -or $ExpectedSignerSha256 -notmatch '^[a-fA-F0-9]{64}$' -or
+        -not $env:LOCALTAKE_APK_STORE_PASSWORD -or -not $env:LOCALTAKE_APK_KEY_PASSWORD) {
+        throw 'Supply the release keystore, alias, expected signer SHA-256 and signing passwords through the environment.'
+    }
+    $ReleaseKeyStore = (Resolve-Path -LiteralPath $ReleaseKeyStore).Path
+}
 if (-not $IsWindows) { throw 'This helper uses the Windows NDK; use the equivalent SDK/NDK tools on other build hosts.' }
 if (-not $SdkRoot) { $SdkRoot = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 $taskRoot = Split-Path -Parent $PSScriptRoot
@@ -99,7 +119,12 @@ try {
     # Only the Android cdylib is selected: desktop examples and main are not Android entry points.
     $taskCargoEvents = Join-Path $taskStage 'cargo-build.jsonl'
     $taskCargoArgs = @('build', '-p', 'localtake-native', '--lib', '--target', $taskTarget, '--locked', '--offline', '--config', 'profile.dev.package.sha2.opt-level=3', '--message-format=json-render-diagnostics')
-    if ($OptimizeNative) {
+    $taskProfile = if ($Release) { 'release' } else { 'debug' }
+    $taskDebugAssertions = -not $Release
+    if ($Release) {
+        $taskCargoArgs += @('--release', '--config', 'profile.release.opt-level=3',
+            '--config', 'profile.release.panic="unwind"', '--config', 'profile.release.overflow-checks=true')
+    } elseif ($OptimizeNative) {
         $taskCargoArgs += @('--config', 'profile.dev.opt-level=3', '--config', 'profile.dev.build-override.opt-level=0')
     }
     if ($CameraJniProbe) { $taskCargoArgs += @('--features','android-camera-jni-probe') }
@@ -112,13 +137,13 @@ try {
     $taskNativeArtifacts = @($taskCargoMessages | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'localtake_native' -and $_.target.kind -contains 'cdylib' -and -not $_.profile.test
     })
-    $taskExpectedOpt = if ($OptimizeNative) { '3' } else { '0' }
+    $taskExpectedOpt = if ($Release -or $OptimizeNative) { '3' } else { '0' }
     if ($taskNativeArtifacts.Count -ne 1 -or $taskNativeArtifacts[0].profile.opt_level -ne $taskExpectedOpt -or
-        -not $taskNativeArtifacts[0].profile.debug_assertions -or -not $taskNativeArtifacts[0].profile.overflow_checks) {
-        throw 'Native Cargo artifact does not match requested dev optimization/assertion/overflow settings.'
+        $taskNativeArtifacts[0].profile.debug_assertions -ne $taskDebugAssertions -or -not $taskNativeArtifacts[0].profile.overflow_checks) {
+        throw 'Native Cargo artifact does not match the requested optimization and checks.'
     }
     $taskNativeProfile = $taskNativeArtifacts[0].profile
-    $taskRuntimePrefix = [IO.Path]::GetFullPath((Join-Path $taskRoot ('target\' + $taskTarget + '\debug'))) + [IO.Path]::DirectorySeparatorChar
+    $taskRuntimePrefix = [IO.Path]::GetFullPath((Join-Path $taskRoot ('target\' + $taskTarget + '\' + $taskProfile))) + [IO.Path]::DirectorySeparatorChar
     $taskCriticalRuntimeNames = @('localtake_native_core', 'i_slint_core', 'jni', 'i_slint_renderer_skia', 'i_slint_backend_android_activity')
     $taskRuntimeProfiles = @($taskCargoMessages | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.target.name -in $taskCriticalRuntimeNames -and
@@ -129,10 +154,10 @@ try {
     foreach ($taskRuntimeName in $taskCriticalRuntimeNames) {
         $taskMatches = @($taskRuntimeProfiles | Where-Object { $_.name -eq $taskRuntimeName })
         if ($taskMatches.Count -eq 0 -or @($taskMatches | Where-Object {
-            $_.optLevel -ne $taskExpectedOpt -or -not $_.debugAssertions -or -not $_.overflowChecks -or $_.test
+            $_.optLevel -ne $taskExpectedOpt -or $_.debugAssertions -ne $taskDebugAssertions -or -not $_.overflowChecks -or $_.test
         }).Count -gt 0) { throw ('Client runtime profile not confirmed: ' + $taskRuntimeName) }
     }
-    $taskLibrary = Join-Path $taskRoot ('target\' + $taskTarget + '\debug\liblocaltake_native.so')
+    $taskLibrary = Join-Path $taskRoot ('target\' + $taskTarget + '\' + $taskProfile + '\liblocaltake_native.so')
     $taskAbi = Join-Path $taskStage ('lib\' + $taskAndroidAbi)
     New-Item -ItemType Directory -Path $taskAbi -Force | Out-Null
     $taskCameraCopy = & (Join-Path $PSScriptRoot 'native-android-camera-copy-build.ps1') -OutputDirectory $taskAbi -SdkRoot $taskSdk -CameraColorProbe:$Camera2SourceProbe -DiagnosticX86_64:$DiagnosticX86_64 | ConvertFrom-Json
@@ -184,11 +209,16 @@ try {
         $taskJavaSources += Join-Path $taskRoot 'tests\android-camera2-source\Camera2SourceProbe.java'
         $taskManifest = Join-Path $taskRoot 'tests\android-camera2-source\AndroidManifest.xml'
     }
-    Invoke-AndroidTool 'javac' (@('--release', '8', '-g', '-classpath', $taskAndroidJar, '-d', $taskClasses) + $taskJavaSources)
+    $taskJavaDebug = if ($Release) { '-g:none' } else { '-g' }
+    $taskDexMode = if ($Release) { '--release' } else { '--debug' }
+    Invoke-AndroidTool 'javac' (@('--release', '8', $taskJavaDebug, '-classpath', $taskAndroidJar, '-d', $taskClasses) + $taskJavaSources)
     $taskClassFiles = @(Get-ChildItem -LiteralPath $taskClasses -Filter '*.class' -File -Recurse | Sort-Object FullName | ForEach-Object FullName)
-    Invoke-AndroidTool (Join-Path $taskTools 'd8.bat') (@('--debug', '--min-api', '26', '--lib', $taskAndroidJar, '--output', $taskDex) + $taskClassFiles)
+    Invoke-AndroidTool (Join-Path $taskTools 'd8.bat') (@($taskDexMode, '--min-api', '26', '--lib', $taskAndroidJar, '--output', $taskDex) + $taskClassFiles)
     $taskUnsigned = Join-Path $taskStage 'unaligned.apk'
-    Invoke-AndroidTool (Join-Path $taskTools 'aapt2.exe') @('link', '-o', $taskUnsigned, '--manifest', $taskManifest, '-I', $taskAndroidJar, $taskResources)
+    $taskLink = @('link', '-o', $taskUnsigned, '--manifest', $taskManifest, '-I', $taskAndroidJar)
+    if ($Release) { $taskLink += @('--version-code', "$VersionCode", '--version-name', $VersionName, '--replace-version') }
+    else { $taskLink += '--debug-mode' }
+    Invoke-AndroidTool (Join-Path $taskTools 'aapt2.exe') ($taskLink + $taskResources)
     $taskZip = [System.IO.Compression.ZipFile]::Open($taskUnsigned, [System.IO.Compression.ZipArchiveMode]::Update)
     try {
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($taskZip, (Join-Path $taskDex 'classes.dex'), 'classes.dex', [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
@@ -198,7 +228,21 @@ try {
     } finally { $taskZip.Dispose() }
     $taskApk = Join-Path $taskStage ($taskApkStem + '-unsigned.apk')
     Invoke-AndroidTool (Join-Path $taskTools 'zipalign.exe') @('-P', '16', '-f', '4', $taskUnsigned, $taskApk)
-    if ($SignDebug) {
+    if ($Release) {
+        $taskSigned = Join-Path $taskStage ($taskApkStem + '-release.apk')
+        $taskSigner = Join-Path $taskTools 'apksigner.bat'
+        Invoke-AndroidTool $taskSigner @('sign', '--ks', $ReleaseKeyStore, '--ks-key-alias', $ReleaseKeyAlias, '--ks-pass', 'env:LOCALTAKE_APK_STORE_PASSWORD', '--key-pass', 'env:LOCALTAKE_APK_KEY_PASSWORD', '--out', $taskSigned, $taskApk)
+        $taskCertificates = @(Invoke-AndroidTool $taskSigner @('verify', '--verbose', '--print-certs', $taskSigned) |
+            Select-String '^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})$')
+        if ($taskCertificates.Count -ne 1 -or $taskCertificates[0].Matches[0].Groups[1].Value -ne $ExpectedSignerSha256) {
+            throw 'APK signer does not match the intended release certificate.'
+        }
+        $taskBadging = Invoke-AndroidTool (Join-Path $taskTools 'aapt2.exe') @('dump', 'badging', $taskSigned)
+        if ($taskBadging -match '^application-debuggable' -or -not ($taskBadging -match "versionCode='$VersionCode'")) {
+            throw 'APK debug or version settings do not match the requested release.'
+        }
+        $taskApk = $taskSigned
+    } elseif ($SignDebug) {
         $taskSigned = Join-Path $taskStage ($taskApkStem + '-debug.apk')
         Invoke-AndroidTool (Join-Path $taskTools 'apksigner.bat') @('sign', '--ks', $taskDebugKey, '--ks-key-alias', 'androiddebugkey', '--ks-pass', 'pass:android', '--key-pass', 'pass:android', '--out', $taskSigned, $taskApk)
         Invoke-AndroidTool (Join-Path $taskTools 'apksigner.bat') @('verify', '--verbose', $taskSigned)
@@ -207,6 +251,11 @@ try {
     Invoke-AndroidTool (Join-Path $taskTools 'zipalign.exe') @('-c', '-P', '16', '4', $taskApk)
     $taskSummary = [ordered]@{ apk = $taskApk; sha256 = (Get-FileHash -LiteralPath $taskApk -Algorithm SHA256).Hash.ToLowerInvariant(); signedWithExistingDebugKey = [bool]$SignDebug; abi = $taskAndroidAbi; minimumApi = 26; targetApi = 36; ndk = '30.0.16248370'; sha2DebugOptLevel = 3; cargoBuildEvents = $taskCargoEvents; installed = $false }
     $taskSummary['rustTarget'] = $taskTarget
+    $taskSummary['release'] = [bool]$Release
+    if ($Release) {
+        $taskSummary['versionCode'] = $VersionCode
+        $taskSummary['signerSha256'] = $ExpectedSignerSha256.ToLowerInvariant()
+    }
     $taskSummary['diagnosticX86_64'] = [bool]$DiagnosticX86_64
     $taskSummary['optimizeNativeRequested'] = [bool]$OptimizeNative
     $taskSummary['nativeCargoProfile'] = $taskNativeProfile

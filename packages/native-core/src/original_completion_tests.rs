@@ -343,19 +343,48 @@ fn appending_a_track_preserves_older_writer_bindings_and_seals_the_expanded_take
 
 #[test]
 fn short_track_window_requires_positive_media_overlap() {
-    for (first_sample, complete) in [(0, false), (20, true), (134, true), (135, false), (165, false)] {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../protocol/fixtures/recording-lifecycle-v1.json"
+    ))
+    .unwrap();
+    assert_eq!(vectors["version"], 1);
+    for example in vectors["coverage"].as_array().unwrap() {
+        let first_sample = example["firstSampleMs"].as_u64().unwrap();
+        let complete = example["complete"].as_bool().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let archive = Archive::open(dir.path()).unwrap();
         let (r, mut track) = fixture();
         track.sample_rate = Some(1000);
         let segment = audio(
-            &archive, &r, &track, 0, first_sample, &[0.25, 0.5].repeat(20),
-        ).unwrap();
+            &archive,
+            &r,
+            &track,
+            0,
+            first_sample,
+            &[0.25, 0.5].repeat(example["mediaDurationMs"].as_u64().unwrap() as usize),
+        )
+        .unwrap();
         let end = completion(&r, &track, &[segment], 300.);
-        let window = TrackWindow { track_id: track.track_id, start_ms: 20., stop_ms: 135. };
-        let report = archive.finish_with_track_windows(&r, &end, &[window]).unwrap();
-        assert_eq!(report.complete, complete, "first sample {first_sample}: {:?}", report.issues);
-        assert_eq!(archive.scan(r.recording_id, r.participant_id).unwrap().complete, complete);
+        let window = TrackWindow {
+            track_id: track.track_id,
+            start_ms: example["startMs"].as_f64().unwrap(),
+            stop_ms: example["stopMs"].as_f64().unwrap(),
+        };
+        let report = archive
+            .finish_with_track_windows(&r, &end, &[window])
+            .unwrap();
+        assert_eq!(
+            report.complete, complete,
+            "first sample {first_sample}: {:?}",
+            report.issues
+        );
+        assert_eq!(
+            archive
+                .scan(r.recording_id, r.participant_id)
+                .unwrap()
+                .complete,
+            complete
+        );
     }
 }
 

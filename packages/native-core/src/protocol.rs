@@ -53,6 +53,8 @@ pub struct Peer {
     pub connected: bool,
     #[serde(default)]
     pub connection_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnecting: Option<bool>,
     pub ready: bool,
     #[serde(default)]
     pub archive_ready: bool,

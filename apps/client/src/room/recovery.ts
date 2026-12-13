@@ -46,7 +46,12 @@ export function unreportedAdmittedTake(
   participantId: string,
 ) {
   const { take } = state;
-  if (take?.phase !== "recording" && take?.phase !== "stopping") return null;
+  if (
+    take?.phase !== "recording" &&
+    take?.phase !== "stopping" &&
+    !(take?.phase === "done" && take.stopAt !== undefined)
+  )
+    return null;
   const peer = admittedParticipant(state, participantId);
   return peer && peer.recording?.recordingId !== take.id ? take : null;
 }

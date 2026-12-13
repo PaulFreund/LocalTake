@@ -110,3 +110,42 @@ it("waits for the folder check before deciding", async () => {
   expect(f.room.accept).not.toHaveBeenCalled();
   expect(f.studio.invite).toBe("invitation-token");
 });
+
+it("releases display capture before opening a new room session", async () => {
+  const { studio, room } = opened(true);
+  const stopScreenShare = vi.fn();
+  const create = vi.fn(async () => {});
+  Object.assign(room, { leave: vi.fn(), create });
+  Object.assign(studio, {
+    roomName: "Teststudio",
+    capture: { stopScreenShare },
+    mesh: { close: vi.fn() },
+    transfer: { transfers: new Map() },
+    refreshSync: vi.fn(async () => {}),
+  });
+  Reflect.deleteProperty(studio, "resetRoomContext");
+  await studio.createRoom();
+  expect(stopScreenShare).toHaveBeenCalledBefore(create);
+});
+
+it("releases display capture on confirmed departure and retains it during the confirmation", async () => {
+  const { studio, room } = opened(true);
+  const stopScreenShare = vi.fn();
+  const leave = vi.fn();
+  Object.assign(room, { leave });
+  Object.assign(studio, {
+    capture: { stopScreenShare },
+    mesh: { close: vi.fn() },
+    stopProbe: vi.fn(async () => {}),
+    refreshSync: vi.fn(async () => {}),
+  });
+  Object.defineProperty(studio, "uploadPending", { value: true });
+  vi.stubGlobal("localStorage", { removeItem: vi.fn() });
+  vi.stubGlobal("history", { replaceState: vi.fn() });
+  await studio.leave();
+  expect(leave).not.toHaveBeenCalled();
+  expect(stopScreenShare).not.toHaveBeenCalled();
+  await studio.leave(true);
+  expect(leave).toHaveBeenCalledOnce();
+  expect(stopScreenShare).toHaveBeenCalledOnce();
+});

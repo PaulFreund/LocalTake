@@ -36,13 +36,14 @@ export class PlaybackOutput {
       | undefined;
   }
 
-  attach(player: HTMLMediaElement) {
+  attach(player: HTMLMediaElement, requireSelectedDevice = false) {
     this.players.add(player);
     const ready = this.route(async () => {
       if (!this.device || !this.players.has(player)) return;
       try {
         await player.setSinkId(this.device.deviceId);
       } catch (error) {
+        if (requireSelectedDevice) throw new Error(this.message(error));
         await this.restore(null, error);
       }
     });

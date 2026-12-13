@@ -424,10 +424,16 @@ impl Choices {
             return Err("iOS-Audiowechsel unterbrochen. Eingänge erneut prüfen.".into());
         }
         let (input, output) = if let Some((uid, label)) = &pending.device {
-            (
-                Some((self.owner.room_input(uid.clone())?, label.clone())),
-                None,
-            )
+            let input = self.owner.room_input(uid.clone()).map_err(|error| {
+                if let Some(previous) = &pending.room.previous_label {
+                    format!(
+                        "{error} Mikrofoneingang fehlt. „{previous}“ im Eingangsmenü erneut wählen."
+                    )
+                } else {
+                    error
+                }
+            })?;
+            (Some((input, label.clone())), None)
         } else if pending.room.keep_output {
             (None, Some(self.owner.room_output()?))
         } else {

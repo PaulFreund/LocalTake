@@ -91,9 +91,19 @@ pub fn compact(value: Value, depth: usize) -> Value {
                     .map(|(key, value)| {
                         let filtered = if secret.is_match(&key) {
                             "[redacted]".into()
-                        } else if ["sdp", "chat", "text", "mediaData"]
-                            .iter()
-                            .any(|k| key.eq_ignore_ascii_case(k))
+                        } else if [
+                            "sdp",
+                            "chat",
+                            "text",
+                            "mediaData",
+                            "deviceId",
+                            "groupId",
+                            "deviceLabel",
+                            "deviceName",
+                            "label",
+                        ]
+                        .iter()
+                        .any(|k| key.eq_ignore_ascii_case(k))
                         {
                             "[omitted]".into()
                         } else {

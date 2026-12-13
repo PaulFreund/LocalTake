@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([ValidateSet('Build', 'Test', 'Release')][string]$Action = 'Build')
+param(
+    [ValidateSet('Build', 'Test', 'Release')][string]$Action = 'Build',
+    [string]$SigningThumbprint,
+    [string]$TimestampUrl
+)
 
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Use Cargo and the platform CMake/C toolchain directly on this platform.' }
@@ -56,6 +60,21 @@ try {
     }
     & cargo @taskCargoArgs
     $taskResult = $LASTEXITCODE
+    if ($taskResult -eq 0 -and $Action -eq 'Release' -and $SigningThumbprint) {
+        if ($SigningThumbprint -notmatch '^[a-fA-F0-9]{40}$' -or $TimestampUrl -notmatch '^https://[^\s]+$') {
+            throw 'Set the signature certificate thumbprint and an HTTPS timestamp service.'
+        }
+        $taskSignTool = (Get-Command signtool.exe -CommandType Application -ErrorAction Stop).Source
+        $taskExe = Join-Path $taskRoot 'target\windows-release\release\localtake-native.exe'
+        & $taskSignTool sign /sha1 $SigningThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $taskExe
+        if ($LASTEXITCODE -ne 0) { throw 'Windows signing failed.' }
+        & $taskSignTool verify /pa /tw $taskExe
+        if ($LASTEXITCODE -ne 0) { throw 'Windows signature or timestamp verification failed.' }
+        $taskSignature = Get-AuthenticodeSignature -LiteralPath $taskExe
+        if ($taskSignature.Status -ne 'Valid' -or $taskSignature.SignerCertificate.Thumbprint -ne $SigningThumbprint) {
+            throw 'Windows signer does not match the selected release certificate.'
+        }
+    }
 } finally {
     foreach ($name in $taskOldEnvironment.Keys) {
         $taskPrevious = if ($null -eq $taskOldEnvironment[$name]) { [NullString]::Value } else { $taskOldEnvironment[$name] }

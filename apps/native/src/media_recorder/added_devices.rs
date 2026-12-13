@@ -21,6 +21,8 @@ pub(super) struct Additions {
     pending: Option<Addition>,
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     errors: Vec<(Spec, Option<String>)>,
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    camera_gap: Option<(String, Instant)>,
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -185,6 +187,12 @@ impl Additions {
             .errors
             .iter()
             .filter_map(|(spec, error)| Some(format!("{}: {}", spec.label(), error.as_ref()?)))
+            .chain(self.camera_gap.iter().map(|(label, since)| {
+                format!(
+                    "Kamera fehlt seit {} s. Im Kameramenü „{label}“ erneut wählen.",
+                    since.elapsed().as_secs()
+                )
+            }))
             .chain(self.pending.iter().filter_map(|addition| {
                 (!*addition.cancel.borrow())
                     .then(|| format!("{} wird vorbereitet …", addition.spec.label()))
@@ -315,7 +323,10 @@ impl Take {
         for index in 0..self.slots.len() {
             let slot = &self.slots[index];
             if slot.spec.single_camera_owner() && slot.provider.is_some() {
-                self.request_device_close(index, at);
+                let previous = slot.spec.label().to_owned();
+                if self.request_device_close(index, at) && self.additions.camera_gap.is_none() {
+                    self.additions.camera_gap = Some((previous, at));
+                }
             }
         }
     }
@@ -433,6 +444,17 @@ impl Take {
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         {
             let slot = &self.slots[index];
+            if slot.spec.single_camera_owner()
+                && !slot.retired
+                && !slot.removal_requested
+                && slot
+                    .writer
+                    .as_ref()
+                    .is_some_and(media_take::Updates::recording)
+            {
+                self.close_camera_gap();
+            }
+            let slot = &self.slots[index];
             if slot.replacement.is_none()
                 || !slot
                     .writer
@@ -457,6 +479,18 @@ impl Take {
             }
             let replacement = self.slots[index].replacement.take().unwrap();
             self.activate_replacement(index, replacement, scope);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub(super) fn close_camera_gap(&mut self) {
+        if let Some((_, since)) = self.additions.camera_gap.take()
+            && let Some(worker) = &mut self.worker
+        {
+            worker.record_issue(format!(
+                "Kameraspur beim Quellenwechsel {:.1} s unterbrochen.",
+                since.elapsed().as_secs_f64()
+            ));
         }
     }
 

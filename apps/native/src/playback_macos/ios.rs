@@ -57,6 +57,9 @@ impl Native {
     }
 }
 impl Registration for Native {
+    fn raw_queue(&self) -> *mut ffi::Queue {
+        self.queue
+    }
     fn prepare(&mut self) -> Result<()> {
         status(
             self.created,

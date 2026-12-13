@@ -51,3 +51,17 @@ it("restores the prior choice after denied routing and falls back when a device 
   expect(output.error).toContain("nicht mehr verfügbar");
   expect([first.sinkId, second.sinkId]).toEqual(["", ""]);
 });
+
+it("rejects a lobby test when its selected output cannot be applied", async () => {
+  const output = new PlaybackOutput(() => {});
+  const live = new Player();
+  await live.attach(output).ready;
+  await output.select(headset);
+  const test = new Player();
+  test.denied = headset.deviceId;
+  const attachment = output.attach(test as unknown as HTMLMediaElement, true);
+  await expect(attachment.ready).rejects.toThrow("Denied");
+  attachment.detach();
+  expect(live.sinkId).toBe(headset.deviceId);
+  expect(output.device).toEqual(headset);
+});

@@ -154,6 +154,10 @@ pub struct Snapshot {
     pub quality: Option<Quality>,
     /// Latest validated room take, independent of this process's recorder.
     pub room_take: Option<crate::RecorderTake>,
+    /// Last confirmed take this host can stop while signaling reconnects.
+    #[serde(skip)]
+    pub last_stoppable_take: Option<Uuid>,
+    pub group_stop_pending: bool,
     pub chat: VecDeque<ChatLine>,
     pub links: Vec<LinkState>,
     /// This participant's own live report (sampled every 2 s in a room).
@@ -228,6 +232,34 @@ impl Snapshot {
             .filter(|take| matches!(take.phase.as_str(), "preparing" | "recording"))
             .map(|take| take.id)
     }
+    fn shared_stop_target(&self) -> Option<Uuid> {
+        if self.group_stop_pending {
+            return None;
+        }
+        self.stop_recording_id().or_else(|| {
+            (!self.connected)
+                .then_some(self.last_stoppable_take)
+                .flatten()
+        })
+    }
+    pub fn record_stop_target(&self) -> Option<Uuid> {
+        if !self.session_open
+            || self.lifecycle.suspended
+            || self.lifecycle.dialog
+            || self.lifecycle.reopen_required
+        {
+            return None;
+        }
+        #[cfg(all(feature = "rtc", feature = "originals"))]
+        if matches!(self.recorder.phase, crate::recording::Phase::Recording) {
+            return self.shared_stop_target().or(self.recorder.recording_id);
+        }
+        self.shared_stop_target()
+    }
+    fn observe_room_take(&mut self, take: Option<crate::RecorderTake>) {
+        self.room_take = take;
+        self.last_stoppable_take = self.stop_recording_id();
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -280,6 +312,8 @@ enum Control {
     RecordPrepare(Uuid),
     RecordStop(RecordStop),
     #[cfg(all(feature = "rtc", feature = "originals"))]
+    StopLocal(Uuid, std::time::Instant),
+    #[cfg(all(feature = "rtc", feature = "originals"))]
     RecordResume(Uuid),
     Marker {
         recording_id: Uuid,
@@ -294,6 +328,7 @@ struct RecordStop {
     command_id: Uuid,
     recording_id: Uuid,
     epoch: String,
+    local_cutoff: Option<std::time::Instant>,
 }
 impl RecordStop {
     fn matches(&self, take: Option<&crate::RecorderTake>) -> bool {
@@ -348,6 +383,8 @@ impl Running {
         state.send_modify(|s| {
             s.connected = false;
             s.room_take = None;
+            s.last_stoppable_take = None;
+            s.group_stop_pending = false;
             s.clock.synchronized = false;
             s.busy = true;
             s.status = "Trennung läuft. Laufende Dateiarbeit wird abgewartet …".into();
@@ -719,18 +756,50 @@ async fn run_inner(
                 let result = if command_id.is_nil() || recording_id.is_nil() {
                     Err(Error::Input)
                 } else {
-                    let epoch = state.borrow().server_epoch.clone();
-                    epoch.ok_or(Error::Network).and_then(|epoch| {
-                        record_control(
-                            &running,
-                            &state,
-                            command_id,
-                            Control::RecordStop(RecordStop {
-                                command_id,
-                                recording_id,
-                                epoch,
-                            }),
-                        )
+                    let request = {
+                        let s = state.borrow();
+                        if s.record_stop_target() != Some(recording_id) {
+                            Err(Error::NoActiveTake)
+                        } else if s.shared_stop_target() == Some(recording_id) {
+                            let local_cutoff = (!s.connected).then(std::time::Instant::now);
+                            s.server_epoch
+                                .clone()
+                                .map(|epoch| {
+                                    Control::RecordStop(RecordStop {
+                                        command_id,
+                                        recording_id,
+                                        epoch,
+                                        local_cutoff,
+                                    })
+                                })
+                                .ok_or(Error::Network)
+                        } else {
+                            #[cfg(all(feature = "rtc", feature = "originals"))]
+                            {
+                                Ok(Control::StopLocal(recording_id, std::time::Instant::now()))
+                            }
+                            #[cfg(not(all(feature = "rtc", feature = "originals")))]
+                            {
+                                Err(Error::NoActiveTake)
+                            }
+                        }
+                    };
+                    request.and_then(|request| {
+                        let group_pending = matches!(&request, Control::RecordStop(_));
+                        let running = running.as_ref().ok_or(Error::Network)?;
+                        state.send_modify(|s| {
+                            s.error.clear();
+                            if group_pending {
+                                s.group_stop_pending = true;
+                            }
+                        });
+                        if running.control.try_send(request).is_err() {
+                            if group_pending {
+                                state.send_modify(|s| s.group_stop_pending = false);
+                            }
+                            return Err(Error::Network);
+                        }
+                        Ok(())
                     })
                 };
                 if let Err(e) = result {
@@ -1129,6 +1198,8 @@ async fn run_inner(
             s.active = None;
             s.participant_id = None;
             s.server_epoch = None;
+            s.last_stoppable_take = None;
+            s.group_stop_pending = false;
             s.participants.clear();
             s.links.clear();
             s.chat.clear();
@@ -1354,6 +1425,28 @@ async fn open_room(
         .as_ref()
         .map(|port| port.screen.clone())
         .unwrap_or_default();
+    #[cfg(feature = "rtc")]
+    let signaling_session = Uuid::new_v4();
+    #[cfg(feature = "rtc")]
+    let mut mesh = {
+        let mut mesh = crate::mesh::Mesh::new(
+            room.credentials.participant_id,
+            state.clone(),
+            clock.sender_clock,
+        );
+        mesh.set_camera(camera.clone());
+        mesh.set_screen(screen.clone());
+        mesh.set_audio(audio.clone());
+        mesh.set_playback(received_audio.clone());
+        mesh.set_video(received_video.clone());
+        mesh.set_received_screen(received_screen.clone());
+        #[cfg(feature = "originals")]
+        mesh.set_archive(
+            room.credentials.room_id,
+            archive.clone().filter(|_| state.borrow().archive.available),
+        );
+        mesh
+    };
     #[cfg(all(feature = "rtc", feature = "originals"))]
     let mut recorder = crate::recording::Session::new(factory.map(|factory| {
         let mut scope = crate::recording::Scope::new(
@@ -1368,6 +1461,8 @@ async fn open_room(
         scope.audio = audio.clone();
         factory(scope)
     }));
+    #[cfg(all(feature = "rtc", feature = "originals"))]
+    recorder.set_archive(archive.clone());
     #[cfg(all(feature = "rtc", feature = "originals"))]
     if let Some(status) = remembered_completion {
         recorder.restore_final_status(status);
@@ -1404,17 +1499,15 @@ async fn open_room(
             &mut clock,
             &mut pending_stop,
             #[cfg(feature = "rtc")]
+            signaling_session,
+            #[cfg(feature = "rtc")]
+            &mut mesh,
+            #[cfg(feature = "rtc")]
             &camera,
             #[cfg(feature = "rtc")]
             &screen,
             #[cfg(feature = "rtc")]
             &audio,
-            #[cfg(feature = "rtc")]
-            &received_audio,
-            #[cfg(feature = "rtc")]
-            &received_video,
-            #[cfg(feature = "rtc")]
-            &received_screen,
             #[cfg(all(feature = "rtc", feature = "originals"))]
             archive.clone(),
             #[cfg(all(feature = "rtc", feature = "originals"))]
@@ -1438,9 +1531,9 @@ async fn open_room(
         let seconds = (1u64 << retry.min(4)).min(15);
         retry = retry.saturating_add(1);
         while let Ok(command) = control.try_recv() {
-            if let Control::RecordStop(request) = command {
-                pending_stop.get_or_insert(request);
-            }
+            queue_offline_stop(command, &mut pending_stop, &state,
+                #[cfg(all(feature = "rtc", feature = "originals"))]
+                &mut recorder);
         }
         state.send_modify(|s| {
             s.connected = false;
@@ -1461,6 +1554,15 @@ async fn open_room(
             tokio::select! {
                 _ = stopped(&mut stop) => return Ok(()),
                 _ = &mut delay => break,
+                _ = wait_deadline({
+                    #[cfg(feature = "rtc")]
+                    { mesh.reconnect_deadline() }
+                    #[cfg(not(feature = "rtc"))]
+                    { None }
+                }) => {
+                    #[cfg(feature = "rtc")]
+                    mesh.close().await;
+                }
                 _ = async {
                     #[cfg(all(feature = "rtc", feature = "originals"))]
                     { recorder.changed().await; }
@@ -1472,8 +1574,9 @@ async fn open_room(
                 }
                 command = control.recv() => {
                     match command {
-                        Some(Control::RecordStop(request)) => { pending_stop.get_or_insert(request); }
-                        Some(_) => state.send_modify(|s| s.error = "Offline: Nachricht wurde nicht gesendet und wird nicht automatisch wiederholt.".into()),
+                        Some(command) => queue_offline_stop(command, &mut pending_stop, &state,
+                            #[cfg(all(feature = "rtc", feature = "originals"))]
+                            &mut recorder),
                         None => return Ok(()),
                     }
                 }
@@ -1481,6 +1584,13 @@ async fn open_room(
         }
     }
     }.await;
+    #[cfg(feature = "rtc")]
+    {
+        mesh.close().await;
+        received_audio.clear_sources();
+        received_video.clear_sources();
+        received_screen.clear_sources();
+    }
     #[cfg(feature = "rtc")]
     if let Some(port) = &playback {
         port.request_close();
@@ -1641,6 +1751,49 @@ async fn send(socket: &mut Socket, message: Value) -> Result<(), ConnectionError
     .map_err(|_| ConnectionError::Retry)
 }
 
+fn queue_offline_stop(
+    command: Control,
+    pending: &mut Option<RecordStop>,
+    state: &watch::Sender<Snapshot>,
+    #[cfg(all(feature = "rtc", feature = "originals"))] recorder: &mut crate::recording::Session,
+) {
+    match command {
+        Control::RecordStop(request) => {
+            #[cfg(all(feature = "rtc", feature = "originals"))]
+            recorder.stop_local(
+                request.recording_id,
+                request.local_cutoff.unwrap_or_else(std::time::Instant::now),
+            );
+            pending.get_or_insert(request);
+        }
+        #[cfg(all(feature = "rtc", feature = "originals"))]
+        Control::StopLocal(id, at) => recorder.stop_local(id, at),
+        _ => {
+            state.send_modify(|s| {
+                s.error =
+                    "Offline: Nachricht wurde nicht gesendet und wird nicht automatisch wiederholt."
+                        .into()
+            });
+            return;
+        }
+    }
+    state.send_modify(|s| {
+        s.group_stop_pending = pending.is_some();
+        #[cfg(all(feature = "rtc", feature = "originals"))]
+        {
+            s.recorder = recorder.snapshot();
+        }
+    });
+}
+
+async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn connection(
     room: &SavedRoom,
     control: &mut mpsc::Receiver<Control>,
@@ -1648,12 +1801,11 @@ async fn connection(
     state: &watch::Sender<Snapshot>,
     clock: &mut SessionClock,
     pending_stop: &mut Option<RecordStop>,
+    #[cfg(feature = "rtc")] signaling_session: Uuid,
+    #[cfg(feature = "rtc")] mesh: &mut crate::mesh::Mesh,
     #[cfg(feature = "rtc")] camera: &crate::live::Camera,
     #[cfg(feature = "rtc")] screen: &crate::live::Screen,
     #[cfg(feature = "rtc")] audio: &crate::live_audio::Audio,
-    #[cfg(feature = "rtc")] received_audio: &crate::playback::Audio,
-    #[cfg(feature = "rtc")] received_video: &crate::incoming_video::Video,
-    #[cfg(feature = "rtc")] received_screen: &crate::incoming_screen::Screen,
     #[cfg(all(feature = "rtc", feature = "originals"))] archive: Option<
         Arc<crate::originals::Archive>,
     >,
@@ -1675,13 +1827,31 @@ async fn connection(
         .max_write_buffer_size(65_536)
         .max_message_size(Some(4 * 1024 * 1024))
         .max_frame_size(Some(4 * 1024 * 1024));
-    let connected = tokio::select! {
-        biased;
-        _ = stopped(stop) => return Ok(()),
-        result = timeout(
+    let attempt = timeout(
         Duration::from_secs(15),
         tokio_tungstenite::connect_async_with_config(request, Some(config), false),
-    ) => result,
+    );
+    tokio::pin!(attempt);
+    let connected = loop {
+        tokio::select! {
+            biased;
+            _ = stopped(stop) => return Ok(()),
+            result = &mut attempt => break result,
+            command = control.recv() => {
+                let Some(command) = command else { return Ok(()); };
+                queue_offline_stop(command, pending_stop, state,
+                    #[cfg(all(feature = "rtc", feature = "originals"))] recorder);
+            }
+            _ = wait_deadline({
+                #[cfg(feature = "rtc")]
+                { mesh.reconnect_deadline() }
+                #[cfg(not(feature = "rtc"))]
+                { None }
+            }) => {
+                #[cfg(feature = "rtc")]
+                mesh.close().await;
+            }
+        }
     };
     let (mut socket, _) = connected
         .map_err(|_| ConnectionError::Retry)?
@@ -1693,48 +1863,23 @@ async fn connection(
             }
             _ => ConnectionError::Retry,
         })?;
-    send(
-        &mut socket,
-        json!({"type":"auth","version":1,"token":room.credentials.token,"name":room.name}),
-    )
-    .await?;
+    let mut auth =
+        json!({"type":"auth","version":1,"token":room.credentials.token,"name":room.name});
     #[cfg(feature = "rtc")]
-    let mut mesh = crate::mesh::Mesh::new(
-        room.credentials.participant_id,
-        state.clone(),
-        clock.sender_clock,
-    );
-    #[cfg(feature = "rtc")]
-    mesh.set_camera(camera.clone());
-    #[cfg(feature = "rtc")]
-    mesh.set_screen(screen.clone());
-    #[cfg(feature = "rtc")]
-    mesh.set_audio(audio.clone());
-    #[cfg(feature = "rtc")]
-    mesh.set_playback(received_audio.clone());
-    #[cfg(feature = "rtc")]
-    mesh.set_video(received_video.clone());
-    #[cfg(feature = "rtc")]
-    mesh.set_received_screen(received_screen.clone());
+    {
+        auth["signalingSession"] = json!(signaling_session);
+    }
+    send(&mut socket, auth).await?;
     // Take markers go into this participant's own recording (take_markers).
     #[cfg(all(feature = "rtc", feature = "originals"))]
     let marker_archive = archive.clone().filter(|_| state.borrow().archive.available);
     #[cfg(all(feature = "rtc", feature = "originals"))]
     let markers_written = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-    #[cfg(all(feature = "rtc", feature = "originals"))]
-    mesh.set_archive(
-        room.credentials.room_id,
-        if state.borrow().archive.available {
-            archive
-        } else {
-            None
-        },
-    );
+    let mut welcomed = false;
     let result = async {
     let started = Instant::now();
     let welcome_deadline = started + Duration::from_secs(15);
     let mut last_reply = started;
-    let mut welcomed = false;
     #[cfg(feature = "rtc")]
     let mut camera_updates = camera.updates();
     #[cfg(feature = "rtc")]
@@ -1834,12 +1979,21 @@ async fn connection(
                     mesh.refresh_sender();
                 }
             }
+            _ = wait_deadline({
+                #[cfg(feature = "rtc")]
+                { mesh.reconnect_deadline() }
+                #[cfg(not(feature = "rtc"))]
+                { None }
+            }) => {
+                #[cfg(feature = "rtc")]
+                mesh.close().await;
+            }
             event = async {
                 #[cfg(feature = "rtc")]
                 { mesh.next().await }
                 #[cfg(not(feature = "rtc"))]
                 { std::future::pending::<Result<(), Error>>().await }
-            } => {
+            }, if welcomed => {
                 #[cfg(feature = "rtc")]
                 match event.map_err(|_| ConnectionError::Retry)? {
                     Some(crate::mesh::Action::Signal(signal)) => send(&mut socket, signal).await?,
@@ -1917,7 +2071,12 @@ async fn connection(
                             crate::take_markers::persist(archive, take, room.credentials.participant_id, clock, &markers_written);
                         }
                         #[cfg(feature = "rtc")]
-                        { mesh.configure(ice_servers, &ice_transport_policy)?; mesh.sync(&room_state).await?; }
+                        {
+                            mesh.signaling_restored(&room_state, &server_epoch).await;
+                            mesh.configure(ice_servers, &ice_transport_policy)?;
+                            mesh.sync(&room_state).await?;
+                            mesh.refresh_media().await?;
+                        }
                         #[cfg(not(feature = "rtc"))]
                         let _ = (ice_servers, ice_transport_policy);
                         welcomed = true;
@@ -1954,7 +2113,8 @@ async fn connection(
                             } else { String::new() };
                             s.server_epoch = Some(server_epoch); s.room_name = room_state.name.unwrap_or_default();
                             s.participants = room_state.peers; s.quality = room_state.quality;
-                            s.room_take = room_state.take; s.clock = clock.state(clock.now_ms());
+                            s.observe_room_take(room_state.take); s.clock = clock.state(clock.now_ms());
+                            s.group_stop_pending = pending_stop.is_some();
                         });
                     }
                     ServerMessage::ClockReply { t1, t2, t3, epoch } if welcomed => {
@@ -1988,7 +2148,7 @@ async fn connection(
                         }
                         flush_recorder(&mut socket,clock,state,advertised_archive,&mut advertised_ready,
                             #[cfg(all(feature = "rtc", feature = "originals"))] recorder).await?;
-                        state.send_modify(|s| { s.room_name = room_state.name.unwrap_or_default(); s.participants = room_state.peers; s.quality = room_state.quality; s.room_take = room_state.take; });
+                        state.send_modify(|s| { s.room_name = room_state.name.unwrap_or_default(); s.participants = room_state.peers; s.quality = room_state.quality; s.observe_room_take(room_state.take); s.group_stop_pending = pending_stop.is_some(); });
                     }
                     ServerMessage::PeerDiag { from, diag } if welcomed => {
                         // Hosts only; a malformed or foreign report is ignored.
@@ -2037,6 +2197,7 @@ async fn connection(
                         if recording_id.is_nil() || command_id.is_nil() { return Err(Error::Protocol.into()); }
                         if pending_stop.as_ref().is_some_and(|request| request.recording_id == recording_id) {
                             *pending_stop = None;
+                            state.send_modify(|s| s.group_stop_pending = false);
                         }
                         #[cfg(all(feature = "rtc", feature = "originals"))]
                         {
@@ -2120,6 +2281,14 @@ async fn connection(
             }
             command = control.recv() => {
                 let Some(command) = command else { return Ok(()); };
+                #[cfg(all(feature = "rtc", feature = "originals"))]
+                if let Control::StopLocal(id, at) = command {
+                    recorder.stop_local(id, at);
+                    if welcomed {
+                        flush_recorder(&mut socket, clock, state, advertised_archive, &mut advertised_ready, recorder).await?;
+                    }
+                    continue;
+                }
                 if let Control::RecordStop(request) = command {
                     if welcomed {
                         let current = {
@@ -2127,7 +2296,25 @@ async fn connection(
                             snapshot.server_epoch.as_deref() == Some(request.epoch.as_str())
                                 && request.matches(snapshot.room_take.as_ref())
                         };
-                        if !current { continue; }
+                        if !current {
+                            #[cfg(all(feature = "rtc", feature = "originals"))]
+                            if let Some(at) = request.local_cutoff {
+                                recorder.stop_local(request.recording_id, at);
+                            }
+                            state.send_modify(|s| {
+                                s.group_stop_pending = pending_stop.is_some();
+                                s.error = "Der Stopp für die frühere Aufnahme wurde nicht bestätigt.".into();
+                            });
+                            continue;
+                        }
+                    } else {
+                        queue_offline_stop(Control::RecordStop(request), pending_stop, state,
+                            #[cfg(all(feature = "rtc", feature = "originals"))] recorder);
+                        continue;
+                    }
+                    #[cfg(all(feature = "rtc", feature = "originals"))]
+                    if let Some(at) = request.local_cutoff {
+                        recorder.stop_local(request.recording_id, at);
                     }
                     let stop = pending_stop.get_or_insert(request);
                     if welcomed {
@@ -2166,6 +2353,8 @@ async fn connection(
                     Control::RecordPrepare(command_id) => json!({"type":"record.prepare","commandId":command_id}),
                     Control::RecordStop(_) => unreachable!(),
                     #[cfg(all(feature = "rtc", feature = "originals"))]
+                    Control::StopLocal(..) => unreachable!(),
+                    #[cfg(all(feature = "rtc", feature = "originals"))]
                     Control::RecordResume(_) => unreachable!(),
                     Control::Marker {..} if !marker_supported => continue,
                     Control::Marker {recording_id,kind,name,pressed} => {
@@ -2187,14 +2376,24 @@ async fn connection(
     }.await;
     clock.disconnected();
     publish_clock(state, clock);
+    let retrying = matches!(result, Err(ConnectionError::Retry));
     #[cfg(feature = "rtc")]
-    {
-        received_audio.clear_sources();
-        received_video.clear_sources();
-        received_screen.clear_sources();
+    if retrying {
+        if welcomed {
+            mesh.signaling_lost();
+        }
+    } else {
         mesh.close().await;
     }
-    let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
+    let close = if retrying {
+        Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4000),
+            reason: "Signaling reconnect".into(),
+        })
+    } else {
+        None
+    };
+    let _ = timeout(Duration::from_secs(1), socket.close(close)).await;
     result
 }
 

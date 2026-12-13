@@ -8,6 +8,7 @@ import {
 } from "../../../../packages/protocol/src/index.js";
 import {
   auxiliaryPath,
+  fileSha256,
   sha256,
   holdOriginals,
   type StoredInventory,
@@ -34,11 +35,13 @@ export const fileEntrySchema = z
     message: "Nur unvollständige Zusatzmetadaten dürfen leer sein.",
   });
 type Entry = z.infer<typeof fileEntrySchema>;
+const MAX_OFFER_FILES = 300_000;
+const MAX_ACTIVE_FILES = 2 * MAX_OFFER_FILES;
 const offerSchema = z.object({
   type: z.literal("offer"),
   id: idSchema,
   recording: recordingMetaSchema,
-  count: z.number().int().min(1).max(300_000),
+  count: z.number().int().min(1).max(MAX_OFFER_FILES),
   total: z
     .number()
     .int()
@@ -105,7 +108,9 @@ export class TransferManager extends EventTarget {
     {
       id: string;
       index: number;
-      parts: ArrayBuffer[];
+      writer: WritableStreamDefaultWriter<ArrayBuffer>;
+      committed: Promise<void>;
+      abort: (reason: unknown) => void;
       bytes: number;
       remote: Remote;
     }
@@ -113,10 +118,14 @@ export class TransferManager extends EventTarget {
   private chains = new WeakMap<RTCDataChannel, Promise<void>>();
   private serving = new Set<Remote>();
   private receipts = new Map<string, Set<number>>();
+  private preparingFiles = 0;
+  private nextSendAt = 0;
+  private queuedFileBytes = new WeakMap<RTCDataChannel, number>();
+  private discardedFiles = new WeakSet<Remote>();
   constructor(
     readonly mesh: LiveMesh,
     readonly canTransfer: (peerId: string) => boolean,
-    readonly bytesPerSecond: () => number = () => 0,
+    readonly bytesPerSecond: (peerId: string) => number = () => 0,
   ) {
     super();
     mesh.addEventListener("channel", (event) => {
@@ -151,16 +160,29 @@ export class TransferManager extends EventTarget {
     if (this.transfers.size >= 100)
       throw new Error("Zu viele laufende Übertragungen.");
   }
+  private canHoldManifest(count: number) {
+    let reserved = this.preparingFiles;
+    for (const transfer of this.transfers.values()) {
+      if (transfer.state !== "done" && transfer.state !== "error")
+        reserved += transfer.count;
+    }
+    return count <= MAX_OFFER_FILES && reserved + count <= MAX_ACTIVE_FILES;
+  }
   private error(id: string, error: unknown, notify = true) {
     const transfer = this.transfers.get(id);
     if (transfer && transfer.state !== "error" && transfer.state !== "done") {
       transfer.state = "error";
       transfer.error = error instanceof Error ? error.message : String(error);
-      if (this.incoming.get(transfer.peerId)?.id === id)
+      const incoming = this.incoming.get(transfer.peerId);
+      if (incoming?.id === id) {
         this.incoming.delete(transfer.peerId);
+        this.discardedFiles.add(incoming.remote);
+        incoming.abort(error);
+      }
       this.receivingStore.delete(id);
       this.sendingStore.delete(id);
       this.receipts.delete(id);
+      transfer.files = [];
       transfer.releaseOriginals?.();
       const remote = this.connections.get(id);
       this.connections.delete(id);
@@ -207,6 +229,21 @@ export class TransferManager extends EventTarget {
     });
     channel.addEventListener("message", ({ data }) => {
       if (this.mesh.remotes.get(remote.id) !== remote) return;
+      const bytes = data instanceof ArrayBuffer ? data.byteLength : 0;
+      const queued = this.queuedFileBytes.get(channel) ?? 0;
+      if (bytes && queued + bytes > 8 * 1024 * 1024) {
+        for (const transfer of this.transfers.values())
+          if (
+            this.connections.get(transfer.id) === remote &&
+            transfer.direction === "receive"
+          )
+            this.error(
+              transfer.id,
+              "Empfangsspeicher zu langsam. Übertragung erneut freigeben.",
+            );
+        return;
+      }
+      if (bytes) this.queuedFileBytes.set(channel, queued + bytes);
       // Keep control and file processing separate; a sender waiting for backpressure must not block receipts.
       const next = (this.chains.get(channel) ?? Promise.resolve())
         .then(() => {
@@ -224,6 +261,13 @@ export class TransferManager extends EventTarget {
               this.error(transfer.id, error);
           if (this.incoming.get(remote.id)?.remote === remote)
             this.incoming.delete(remote.id);
+        })
+        .finally(() => {
+          if (bytes)
+            this.queuedFileBytes.set(
+              channel,
+              (this.queuedFileBytes.get(channel) ?? 0) - bytes,
+            );
         });
       this.chains.set(channel, next);
     });
@@ -252,6 +296,7 @@ export class TransferManager extends EventTarget {
       storageActivity(store.root)?.signal,
     );
     let offeredId: string | undefined;
+    let reserved = 0;
     try {
       // A guest may keep a local editing export before its host is available.
       // That archive is not a host receipt; retained raw originals remain sendable.
@@ -259,25 +304,38 @@ export class TransferManager extends EventTarget {
         inventory.recording.recordingId,
         inventory.recording.participantId,
       );
+      const auxiliary = await store.auxiliary(inventory.recording);
+      const tracks = new Set(inventory.tracks.map((track) => track.trackId));
+      const count =
+        2 +
+        tracks.size +
+        inventory.tracks.length +
+        auxiliary.length +
+        2 * inventory.segments.length;
+      if (!this.canHoldManifest(count))
+        throw new Error(
+          "Dateiinventar zu groß oder zu viele laufende Übertragungen.",
+        );
+      this.preparingFiles += count;
+      reserved = count;
       const files: Entry[] = [];
       const add = async (path: string) => {
-        const bytes = await store.fileBytes(inventory.recording, path);
+        const file = await store.file(inventory.recording, path);
         files.push(
           fileEntrySchema.parse({
             path,
-            bytes: bytes.byteLength,
-            hash: await sha256(bytes),
+            bytes: file.size,
+            hash: await fileSha256(file),
           }),
         );
       };
       await add("recording.json");
       for (const track of inventory.tracks) {
         const path = `tracks/${track.trackId}`;
-        if (!files.some((f) => f.path === `${path}/track.json`))
-          await add(`${path}/track.json`);
+        if (tracks.delete(track.trackId)) await add(`${path}/track.json`);
         await add(`${path}/${track.epochId}/epoch.json`);
       }
-      for (const file of await store.auxiliary(inventory.recording)) {
+      for (const file of auxiliary) {
         if (file.issue && !inventory.issues.includes(file.issue))
           throw new Error(
             "Zusatzmetadaten haben sich verändert. Bestand erneut prüfen.",
@@ -313,7 +371,13 @@ export class TransferManager extends EventTarget {
           complete.data.recordingId === inventory.recording.recordingId &&
           complete.data.participantId === inventory.recording.participantId
         ) {
-          await add("completion.json");
+          files.push(
+            fileEntrySchema.parse({
+              path: "completion.json",
+              bytes: bytes.byteLength,
+              hash: await sha256(bytes),
+            }),
+          );
         } else if (inventory.complete)
           throw new Error(
             "Aufnahmeabschluss wurde nach der Prüfung verändert. Originale bleiben erhalten.",
@@ -347,6 +411,8 @@ export class TransferManager extends EventTarget {
         );
       offeredId = transfer.id;
       this.transfers.set(transfer.id, transfer);
+      this.preparingFiles -= reserved;
+      reserved = 0;
       this.connections.set(transfer.id, remote);
       this.sendingStore.set(transfer.id, store);
       this.changed();
@@ -362,6 +428,7 @@ export class TransferManager extends EventTarget {
         await storageActivity(store.root)!.step("Dateiinventar senden", () =>
           this.drain(remote.control!),
         );
+        if (transfer.state === "error") throw new Error("Angebot abgebrochen.");
         this.control(remote, {
           type: "page",
           id: transfer.id,
@@ -374,6 +441,8 @@ export class TransferManager extends EventTarget {
       if (offeredId) this.error(offeredId, error);
       releaseOriginals();
       throw error;
+    } finally {
+      this.preparingFiles -= reserved;
     }
   }
   private async onControl(remote: Remote, data: unknown) {
@@ -391,6 +460,7 @@ export class TransferManager extends EventTarget {
       if (this.transfers.has(message.id))
         throw new Error("Doppelte Transferidentität.");
       this.reserveTransfer();
+      const fits = this.canHoldManifest(message.count);
       this.transfers.set(message.id, {
         ...message,
         peerId: remote.id,
@@ -402,12 +472,18 @@ export class TransferManager extends EventTarget {
         index: 0,
       });
       this.connections.set(message.id, remote);
-      this.changed();
+      if (fits) this.changed();
+      else
+        this.error(
+          message.id,
+          "Zu viele große Dateiinventare. Angebot später erneut freigeben.",
+        );
       return;
     }
     const transfer = this.transfers.get(message.id);
     if (!transfer || transfer.peerId !== remote.id)
       throw new Error("Transfer ist nicht freigegeben.");
+    if (transfer.state === "done" || transfer.state === "error") return;
     if (message.type === "page") {
       if (
         transfer.direction !== "receive" ||
@@ -436,12 +512,10 @@ export class TransferManager extends EventTarget {
       this.error(transfer.id, message.reason, false);
       return;
     }
-    if (transfer.state === "error") return;
     if (message.type === "get") {
       if (
         transfer.direction !== "send" ||
-        message.index >= transfer.files.length ||
-        transfer.state === "done"
+        message.index >= transfer.files.length
       )
         throw new Error("Dateianfrage nicht erlaubt.");
       if (this.serving.has(remote))
@@ -461,11 +535,11 @@ export class TransferManager extends EventTarget {
         throw new Error("Ungültige Empfangsbestätigung.");
       if (!this.receipts.has(transfer.id))
         this.receipts.set(transfer.id, new Set());
-      this.receipts.get(transfer.id)!.add(message.index);
+      const receipts = this.receipts.get(transfer.id)!;
+      if (receipts.has(message.index)) return;
+      receipts.add(message.index);
       transfer.index = Math.max(transfer.index, message.index + 1);
-      transfer.bytes = transfer.files
-        .slice(0, transfer.index)
-        .reduce((n, f) => n + f.bytes, 0);
+      transfer.bytes += file.bytes;
       this.changed();
       return;
     }
@@ -477,6 +551,7 @@ export class TransferManager extends EventTarget {
         throw new Error("Abschluss ohne vollständige Speicherbestätigungen.");
       transfer.state = "done";
       transfer.bytes = transfer.total;
+      transfer.files = [];
       this.sendingStore.delete(transfer.id);
       this.receipts.delete(transfer.id);
       this.connections.delete(transfer.id);
@@ -516,23 +591,28 @@ export class TransferManager extends EventTarget {
           );
           await store.preflight();
           const archived = await store.catalogFor(transfer.recording);
+          const archivedByPath =
+            archived?.type === "archive"
+              ? new Map(archived.originals.map((file) => [file.path, file]))
+              : undefined;
           if (
             archived?.type === "archive" &&
             archived.inventory.complete &&
             transfer.completeRecording &&
             transfer.files.length === archived.originals.length &&
-            transfer.files.every((f) =>
-              archived.originals.some(
-                (o) =>
-                  o.path === f.path && o.bytes === f.bytes && o.hash === f.hash,
-              ),
-            )
+            transfer.files.every((file) => {
+              const original = archivedByPath?.get(file.path);
+              return (
+                original?.bytes === file.bytes && original.hash === file.hash
+              );
+            })
           ) {
             const remote = this.mesh.remotes.get(transfer.peerId)!;
             // Retry after the guest missed the final ACK: verified cutter files
             // prove the originals without recreating already-cleared staging data.
             for (let index = 0; index < transfer.files.length; index++) {
               await this.drain(remote.control!);
+              if ((transfer.state as Transfer["state"]) === "error") return;
               this.control(remote, {
                 type: "stored",
                 id,
@@ -543,6 +623,7 @@ export class TransferManager extends EventTarget {
             this.control(remote, { type: "complete", id });
             transfer.state = "done";
             transfer.bytes = transfer.total;
+            transfer.files = [];
             this.receivingStore.delete(id);
             this.connections.delete(id);
             transfer.releaseOriginals?.();
@@ -572,16 +653,13 @@ export class TransferManager extends EventTarget {
     ) {
       const item = transfer.files[transfer.index];
       try {
-        const bytes = await store.fileBytes(transfer.recording, item.path);
-        if (bytes.byteLength === 0 && item.bytes !== 0)
+        const file = await store.file(transfer.recording, item.path);
+        if (file.size === 0 && item.bytes !== 0)
           throw new DOMException(
             "Uncommitted empty placeholder",
             "NotFoundError",
           );
-        if (
-          bytes.byteLength !== item.bytes ||
-          (await sha256(bytes)) !== item.hash
-        )
+        if (file.size !== item.bytes || (await fileSha256(file)) !== item.hash)
           throw new Error(
             `Dateikonflikt: ${item.path}. Bitte anderen Empfangsordner wählen; Original bleibt erhalten.`,
           );
@@ -624,6 +702,7 @@ export class TransferManager extends EventTarget {
     if ((transfer.state as Transfer["state"]) === "error") return;
     this.control(remote, { type: "complete", id: transfer.id });
     transfer.state = "done";
+    transfer.files = [];
     this.receivingStore.delete(transfer.id);
     this.connections.delete(transfer.id);
     transfer.releaseOriginals?.();
@@ -679,28 +758,41 @@ export class TransferManager extends EventTarget {
       throw new Error("Dateikanal nicht bereit.");
     await this.allowed(transfer, remote);
     const item = transfer.files[index],
-      bytes = await this.withStore(
+      file = await this.withStore(
         this.sendingStore.get(transfer.id)!,
         transfer.recording,
         "Originaldatei lesen",
-        (store) => store.fileBytes(transfer.recording, item.path),
+        async (store) => {
+          const file = await store.file(transfer.recording, item.path);
+          if (
+            file.size !== item.bytes ||
+            (await fileSha256(file)) !== item.hash
+          )
+            throw new Error("Quelldatei hat sich geändert.");
+          return file;
+        },
       );
-    if (bytes.byteLength !== item.bytes || (await sha256(bytes)) !== item.hash)
-      throw new Error("Quelldatei hat sich geändert.");
     await this.drain(channel);
+    await this.allowed(transfer, remote);
     channel.send(JSON.stringify({ type: "begin", id: transfer.id, index }));
     const limit = Math.min(16_384, remote.pc.sctp?.maxMessageSize || 16_384);
-    for (let offset = 0; offset < bytes.byteLength; offset += limit) {
+    for (let offset = 0; offset < file.size; offset += limit) {
       await this.allowed(transfer, remote);
       await this.drain(channel);
-      channel.send(bytes.slice(offset, offset + limit));
-      const rate = this.bytesPerSecond();
-      if (rate > 0)
-        await new Promise((resolve) =>
-          setTimeout(resolve, (limit / rate) * 1000),
-        );
+      const chunk = await file.slice(offset, offset + limit).arrayBuffer();
+      const rate = this.bytesPerSecond(remote.id);
+      if (rate > 0) {
+        const now = performance.now();
+        const at = Math.max(now, this.nextSendAt);
+        this.nextSendAt = at + (chunk.byteLength / rate) * 1000;
+        if (at > now)
+          await new Promise((resolve) => setTimeout(resolve, at - now));
+      }
+      await this.allowed(transfer, remote);
+      channel.send(chunk);
     }
     await this.drain(channel);
+    await this.allowed(transfer, remote);
     channel.send(JSON.stringify({ type: "end", id: transfer.id, index }));
   }
   private async onFile(remote: Remote, data: unknown) {
@@ -714,6 +806,8 @@ export class TransferManager extends EventTarget {
         })
         .parse(JSON.parse(data));
       const transfer = this.transfers.get(marker.id);
+      if (transfer?.state === "error" && this.discardedFiles.has(remote))
+        return;
       if (
         !transfer ||
         transfer.direction !== "receive" ||
@@ -723,20 +817,46 @@ export class TransferManager extends EventTarget {
         transfer.state === "error"
       )
         throw new Error("Dateiübernahme nicht freigegeben.");
+      const entry = transfer.files[marker.index];
+      if (!entry)
+        throw new Error("Datei gehört nicht zum vereinbarten Inventar.");
       if (marker.type === "begin") {
         if (this.incoming.has(remote.id))
           throw new Error("Überlappende Dateiübertragung.");
+        const stream = new TransformStream<ArrayBuffer, ArrayBuffer>();
+        const writer = stream.writable.getWriter();
+        const cancel = new AbortController();
+        this.discardedFiles.delete(remote);
+        const committed = this.withStore(
+          this.receivingStore.get(marker.id)!,
+          transfer.recording,
+          "Originaldatei speichern",
+          (store) =>
+            store.receiveStream(
+              transfer.recording,
+              entry,
+              stream.readable,
+              cancel.signal,
+            ),
+        );
+        void committed.catch((error) => this.error(transfer.id, error));
         this.incoming.set(remote.id, {
           remote,
           id: marker.id,
           index: marker.index,
-          parts: [],
+          writer,
+          committed,
+          abort: (reason) => {
+            cancel.abort(reason);
+            if (!stream.readable.locked)
+              void stream.readable.cancel(reason).catch(() => undefined);
+            void writer.abort(reason).catch(() => undefined);
+          },
           bytes: 0,
         });
         return;
       }
-      const incoming = this.incoming.get(remote.id),
-        entry = transfer.files[marker.index];
+      const incoming = this.incoming.get(remote.id);
       if (
         !incoming ||
         incoming.id !== marker.id ||
@@ -744,48 +864,41 @@ export class TransferManager extends EventTarget {
         incoming.bytes !== entry.bytes
       )
         throw new Error("Datei ist unvollständig.");
-      const buffer = new Uint8Array(incoming.bytes);
-      let offset = 0;
-      for (const part of incoming.parts) {
-        buffer.set(new Uint8Array(part), offset);
-        offset += part.byteLength;
-      }
-      this.incoming.delete(remote.id);
       transfer.state = "verifying";
       this.changed();
+      await incoming.writer.close();
+      await incoming.committed;
+      this.incoming.delete(remote.id);
+      if ((transfer.state as Transfer["state"]) === "error") return;
+      this.control(remote, {
+        type: "stored",
+        id: marker.id,
+        index: marker.index,
+        hash: entry.hash,
+      });
+      transfer.bytes += entry.bytes;
+      transfer.index++;
       await this.withStore(
         this.receivingStore.get(marker.id)!,
         transfer.recording,
-        "Originaldatei speichern",
-        async (store) => {
-          await store.receive(
-            transfer.recording,
-            entry.path,
-            buffer.buffer,
-            entry.hash,
-          );
-          if ((transfer.state as Transfer["state"]) === "error") return;
-          this.control(remote, {
-            type: "stored",
-            id: marker.id,
-            index: marker.index,
-            hash: entry.hash,
-          });
-          transfer.bytes += entry.bytes;
-          transfer.index++;
-          await this.next(transfer, store);
-        },
+        "Empfang prüfen",
+        (store) => this.next(transfer, store),
       );
       return;
     }
     if (!(data instanceof ArrayBuffer) || data.byteLength > 16_384)
       throw new Error("Ungültiger Dateiblock.");
     const incoming = this.incoming.get(remote.id);
+    if (!incoming && this.discardedFiles.has(remote)) return;
     if (!incoming) throw new Error("Dateiblock ohne Anfang.");
     const transfer = this.transfers.get(incoming.id)!;
     incoming.bytes += data.byteLength;
     if (incoming.bytes > transfer.files[incoming.index].bytes)
       throw new Error("Datei überschreitet die freigegebene Größe.");
-    incoming.parts.push(data);
+    try {
+      await incoming.writer.write(data);
+    } catch (error) {
+      this.error(transfer.id, error);
+    }
   }
 }

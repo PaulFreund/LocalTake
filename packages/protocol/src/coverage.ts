@@ -2,13 +2,26 @@
 // spent closing files. Small capture/stop scheduling delays are tolerated.
 import type { Inventory, RecordingMeta } from "./index.js";
 export type CaptureWindow = { startMs: number; stopMs: number };
+export type MediaInterval = { startMs: number; endMs: number };
 export type MediaCoverage = {
   label: string;
   startMs?: number;
   endMs?: number;
   savedMs: number;
   frameRate?: number;
+  intervals?: MediaInterval[];
 };
+function union(intervals: MediaInterval[]) {
+  const merged: MediaInterval[] = [];
+  for (const interval of [...intervals].sort((a, b) => a.startMs - b.startMs)) {
+    if (!(interval.endMs > interval.startMs)) continue;
+    const previous = merged.at(-1);
+    if (previous && interval.startMs <= previous.endMs)
+      previous.endMs = Math.max(previous.endMs, interval.endMs);
+    else merged.push({ ...interval });
+  }
+  return merged;
+}
 export function trackWindow(
   recording: RecordingMeta,
   trackId: string,
@@ -18,7 +31,15 @@ export function trackWindow(
 export function inventoryCoverage(
   inventory: Inventory,
 ): (MediaCoverage & { trackId: string })[] {
-  const result = new Map<string, MediaCoverage & { trackId: string }>();
+  const intervals = new Map<
+    string,
+    {
+      trackId: string;
+      label: string;
+      frameRate?: number;
+      intervals: MediaInterval[];
+    }
+  >();
   const tracks = new Map(
     inventory.tracks.map((track) => [
       `${track.trackId}/${track.epochId}`,
@@ -26,43 +47,68 @@ export function inventoryCoverage(
     ]),
   );
   for (const track of inventory.tracks) {
-    if (!result.has(track.trackId))
-      result.set(track.trackId, {
+    const media = intervals.get(track.trackId);
+    if (!media)
+      intervals.set(track.trackId, {
         trackId: track.trackId,
         label: track.label,
         frameRate: track.frameRate,
-        savedMs: 0,
+        intervals: [],
       });
+    else if (
+      track.frameRate &&
+      (!media.frameRate || track.frameRate < media.frameRate)
+    )
+      media.frameRate = track.frameRate;
   }
   for (const segment of inventory.segments) {
     const track = tracks.get(`${segment.trackId}/${segment.epochId}`);
     if (!track) continue;
-    const media = result.get(track.trackId)!;
-    media.startMs = Math.min(
-      media.startMs ?? Infinity,
-      track.localStartMs + segment.mediaStartUs / 1000,
-    );
-    media.endMs = Math.max(
-      media.endMs ?? -Infinity,
-      track.localStartMs +
-        (segment.mediaStartUs + segment.mediaDurationUs) / 1000,
-    );
-    media.savedMs += segment.mediaDurationUs / 1000;
+    const startMs = track.localStartMs + segment.mediaStartUs / 1000;
+    intervals.get(track.trackId)!.intervals.push({
+      startMs,
+      endMs: startMs + segment.mediaDurationUs / 1000,
+    });
   }
-  return [...result.values()];
+  return Array.from(intervals.values(), (media) => {
+    const merged = union(media.intervals);
+    return {
+      ...media,
+      startMs: merged[0]?.startMs,
+      endMs: merged.at(-1)?.endMs,
+      savedMs: merged.reduce((sum, span) => sum + span.endMs - span.startMs, 0),
+    };
+  });
 }
 export function coverageIssue(
   media: MediaCoverage,
   window: CaptureWindow,
 ): string | undefined {
   const tolerance = Math.max(250, media.frameRate ? 2000 / media.frameRate : 0);
-  if (media.startMs === undefined || media.endMs === undefined)
+  const intervals =
+    media.intervals ??
+    (media.startMs === undefined || media.endMs === undefined
+      ? []
+      : [{ startMs: media.startMs, endMs: media.endMs }]);
+  const retained = union(
+    intervals.map((span) => ({
+      startMs: Math.max(span.startMs, window.startMs),
+      endMs: Math.min(span.endMs, window.stopMs),
+    })),
+  );
+  const first = retained[0],
+    last = retained.at(-1);
+  if (!first || !last || !(media.savedMs > 0))
     return `${media.label}: Aufnahmezeitraum ist nicht nachgewiesen.`;
-  const missingStart = Math.max(0, media.startMs - window.startMs);
-  const missingEnd = Math.max(0, window.stopMs - media.endMs);
+  const coveredMs = retained.reduce(
+    (sum, span) => sum + span.endMs - span.startMs,
+    0,
+  );
+  const missingStart = first.startMs - window.startMs;
+  const missingEnd = window.stopMs - last.endMs;
   const missingMedia = Math.max(
     0,
-    window.stopMs - window.startMs - media.savedMs,
+    window.stopMs - window.startMs - Math.min(coveredMs, media.savedMs),
   );
   if (
     missingStart > tolerance ||
@@ -70,6 +116,19 @@ export function coverageIssue(
     missingMedia > tolerance
   )
     return `${media.label}: Aufnahme unvollständig (Anfang fehlt: ${(missingStart / 1000).toFixed(2)} s; Ende fehlt: ${(missingEnd / 1000).toFixed(2)} s; fehlende Mediendauer: ${(missingMedia / 1000).toFixed(2)} s).`;
+  if (media.intervals) {
+    let coveredUntil = window.startMs;
+    for (const span of [...media.intervals].sort(
+      (a, b) => a.startMs - b.startMs,
+    )) {
+      const start = Math.max(span.startMs, window.startMs);
+      const end = Math.min(span.endMs, window.stopMs);
+      if (end <= start) continue;
+      if (start < coveredUntil - tolerance)
+        return `${media.label}: Überlappende Medienepochen.`;
+      coveredUntil = Math.max(coveredUntil, end);
+    }
+  }
 }
 
 // Old recordings have no requested time window. Compare available sources of

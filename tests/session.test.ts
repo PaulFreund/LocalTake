@@ -532,6 +532,9 @@ it.each(["io", "segments"])(
   "allows slow but progressing %s to finish after the old 30-second cutoff",
   async (mode) => {
     const f = await finalizationFixture();
+    const startMs = performance.now();
+    f.worker.emit({ type: "media-start", localStartMs: startMs });
+    await vi.advanceTimersByTimeAsync(6000);
     const stopped = f.session.stop();
     for (let step = 1; step <= 3; step++) {
       await vi.advanceTimersByTimeAsync(20_000);
@@ -549,6 +552,13 @@ it.each(["io", "segments"])(
       else f.worker.emit({ type: "progress", status: f.status(step) });
       expect(f.worker.terminated).toBe(false);
       expect(f.store.finish).not.toHaveBeenCalled();
+      f.worker.emit({
+        type: "committed-media",
+        interval: {
+          startMs: startMs + (step - 1) * 2000,
+          endMs: startMs + step * 2000,
+        },
+      });
     }
     f.worker.emit({ type: "finished", status: f.status(3, "saved") });
     await stopped;
@@ -596,7 +606,14 @@ it("prepares once and captures only after activation, without repeating storage 
   await f.session.start();
   expect(f.worker.messages).toEqual(["init", "capture"]);
   expect(f.store.initialize).toHaveBeenCalledOnce();
+  const startMs = performance.now();
+  f.worker.emit({ type: "media-start", localStartMs: startMs });
+  await vi.advanceTimersByTimeAsync(2000);
   const stopped = f.session.stop();
+  f.worker.emit({
+    type: "committed-media",
+    interval: { startMs, endMs: startMs + 2000 },
+  });
   f.worker.emit({
     type: "finished",
     status: { ...f.status(1, "saved"), capturedSeconds: 2 },

@@ -2,7 +2,13 @@
 use crate::live_audio::{Audio, SAMPLES};
 use ::rtc::rtp::{header::Header, packet::Packet};
 use bytes::Bytes;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use webrtc::{media_stream::track_local::TrackLocal, rtp_transceiver::RtpTransceiver};
 
 /// Longest a ready packet is held to even out the 20 ms cadence. A microphone
@@ -29,6 +35,7 @@ pub(crate) async fn send(
     slot: Arc<dyn RtpTransceiver>,
     output: Arc<dyn TrackLocal>,
     timing: crate::outgoing_timing::Track,
+    admitted: Arc<AtomicBool>,
 ) -> Result<(), ()> {
     let sender = slot.sender().await.map_err(|_| ())?.ok_or(())?;
     let params = sender.get_parameters().await.map_err(|_| ())?;
@@ -63,6 +70,10 @@ pub(crate) async fn send(
         let marker = previous != Some((frame.at, frame.generation));
         let due = deadline(sent, tokio::time::Instant::now(), !marker);
         tokio::time::sleep_until(due).await;
+        if !admitted.load(Ordering::Acquire) {
+            previous = None;
+            continue;
+        }
         let late = tokio::time::Instant::now()
             .saturating_duration_since(due)
             .as_micros() as u64;

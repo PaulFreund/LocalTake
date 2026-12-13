@@ -363,6 +363,10 @@ pub(crate) struct Timing {
     pub frames: Option<u32>,
 }
 impl Archive {
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     /// Prevent an external completion from overtaking an active capture even
     /// when no individual segment writer is currently open. Drop only after
     /// draining/sealing every writer and before this owner's own `finish`.
@@ -594,6 +598,34 @@ impl Archive {
     /// Register fresh tracks under the same authenticated take after all
     /// predecessor capture owners have gone. Preserve every committed file
     /// and publish the expanded manifest only after writing the new headers.
+    pub(crate) fn interrupted_capture(
+        &self,
+        room_id: Uuid,
+        participant_id: Uuid,
+        take: &crate::RecorderTake,
+    ) -> Option<bool> {
+        let Ok(base) = self.participant(take.id, participant_id, false) else {
+            return None;
+        };
+        let Ok(recording) = read_json::<Recording>(&base.join("recording.json")) else {
+            return None;
+        };
+        let matches = recording.validate().is_ok()
+            && recording.recording_id == take.id
+            && recording.participant_id == participant_id
+            && recording.room_id == Some(room_id)
+            && recording.created_at == take.created_at
+            && recording.purpose.as_deref() == Some("recording")
+            && !recording.track_ids.is_empty();
+        matches.then(|| {
+            recording.track_windows.is_empty()
+                && matches!(
+                    CompletionMetadata::read(&base, &recording),
+                    CompletionMetadata::Missing
+                )
+        })
+    }
+
     pub fn resume_capture(&self, request: &Recording, tracks: &[Track]) -> Result<Recording> {
         self.prepare_resume_capture(request, tracks)?
             .start()

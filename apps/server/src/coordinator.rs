@@ -20,6 +20,9 @@ use uuid::Uuid;
 
 // Stay inside the native prepared plan's 15-second validity window.
 const PREPARE_TIMEOUT_SECS: u64 = 12;
+const SIGNALING_GRACE: Duration = Duration::from_secs(3);
+const STOP_TIMEOUT_MS: f64 = 120_000.0;
+const ARCHIVE_PENDING: &str = "Abschluss freigegeben. Originale einzelner Teilnehmer stehen aus.";
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -39,6 +42,242 @@ pub struct Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn take_snapshot(app: &Coordinator, id: &str) -> Take {
+        app.with_room(id, None, |room| room.take.clone().unwrap())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_state_uses_the_shared_lifecycle_vectors() {
+        let app =
+            Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into())).unwrap();
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../packages/protocol/fixtures/recording-lifecycle-v1.json"
+        ))
+        .unwrap();
+        for case in vectors["settle"].as_array().unwrap() {
+            let room_id = Uuid::new_v4().to_string();
+            let participant = Uuid::new_v4().to_string();
+            let take_id = Uuid::new_v4().to_string();
+            let token = auth::sign(
+                &app.claims(
+                    "session",
+                    room_id.clone(),
+                    "Test".into(),
+                    Some(participant.clone()),
+                    "host",
+                ),
+                &app.config.secret,
+            );
+            app.authenticate(
+                &SocketHandle::test_handle(),
+                &json!({"type":"auth", "token":token, "name":"Test"}),
+            )
+            .unwrap();
+            app.with_room(&room_id, None, |room| {
+                room.take = Some(Take {
+                    id: take_id.clone(),
+                    command_id: Uuid::new_v4().to_string(),
+                    phase: serde_json::from_value(case["phase"].clone()).unwrap(),
+                    created_at: timestamp(),
+                    participants: vec![participant.clone()],
+                    ready: vec![participant.clone()],
+                    excluded: Default::default(),
+                    start_at: Some(0.),
+                    stop_at: Some(1.),
+                    reason: None,
+                    markers: Vec::new(),
+                });
+                let member = &mut room.members[0];
+                if case["recordersOnline"] == false {
+                    member.socket = None;
+                }
+                if case["allFinal"] == true {
+                    member.peer.recording = Some(json!({"recordingId":take_id, "state":"saved"}));
+                }
+                room.settle(case["deadlineElapsed"] == true);
+                let take = room.take.as_ref().unwrap();
+                assert_eq!(take.phase == TakePhase::Done, case["released"] == true);
+                assert_eq!(
+                    take.reason.as_deref() == Some(ARCHIVE_PENDING),
+                    case["archivePending"] == true
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn signaling_reuses_only_the_live_session_generation() {
+        let app =
+            Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into())).unwrap();
+        let room_id = Uuid::new_v4().to_string();
+        let participant = Uuid::new_v4().to_string();
+        let token = auth::sign(
+            &app.claims(
+                "session",
+                room_id.clone(),
+                "Test".into(),
+                Some(participant),
+                "host",
+            ),
+            &app.config.secret,
+        );
+        let attach = |session: Uuid| {
+            app.authenticate(
+                &SocketHandle::test_handle(),
+                &json!({"type":"auth", "token":token, "name":"Test", "signalingSession":session.to_string()}),
+            )
+            .unwrap()
+        };
+        let session = Uuid::new_v4();
+        let first = attach(session);
+        app.disconnect_transport(&first, true);
+        let resumed = attach(session);
+        assert_eq!(resumed.connection_id, first.connection_id);
+        assert_ne!(resumed.socket_id, first.socket_id);
+        app.disconnect(&first);
+        assert_eq!(
+            app.with_room(&room_id, None, |room| room.connected())
+                .unwrap(),
+            1
+        );
+        let different = attach(Uuid::new_v4());
+        assert_ne!(resumed.connection_id, different.connection_id);
+        app.disconnect(&different);
+        assert_ne!(attach(session).connection_id, first.connection_id);
+    }
+
+    #[tokio::test]
+    async fn an_occupied_room_writer_does_not_block_another_room() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::new("a".repeat(64), "https://test.invalid".into());
+        config.take_state_dir = Some(temp.path().to_owned());
+        let app = Coordinator::new(config).unwrap();
+        let room_a = Uuid::new_v4().to_string();
+        let room_b = Uuid::new_v4().to_string();
+        app.with_room(&room_a, None, |_| ()).unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = tokio::sync::oneshot::channel::<()>();
+        let slow = app.clone();
+        let stalled = tokio::spawn(async move {
+            let lane = room_a.clone();
+            slow.room_work(Some(&lane), move |app| {
+                app.with_room(&room_a, None, |_room| {
+                    let _ = entered.send(());
+                    let _ = blocked.blocking_recv();
+                })
+            })
+            .await
+        });
+        waiting.await.unwrap();
+        let lane = room_b.clone();
+        let other = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.room_work(Some(&lane), move |app| {
+                app.with_room(&room_b, Some("B"), |room| room.name.clone())
+            }),
+        )
+        .await;
+        let _ = resume.send(());
+        stalled.await.unwrap().unwrap().unwrap();
+        assert_eq!(other.unwrap().unwrap().unwrap(), "B");
+    }
+
+    #[tokio::test]
+    async fn restored_stop_releases_the_room_and_tracks_pending_originals() {
+        for recorder_returns_first in [false, true] {
+            let app = Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into()))
+                .unwrap();
+            let room_id = Uuid::new_v4().to_string();
+            let take_id = Uuid::new_v4().to_string();
+            let host_id = Uuid::new_v4().to_string();
+            let recorder_id = Uuid::new_v4().to_string();
+            let join = |id: &str, role: &str| {
+                let claims = app.claims(
+                    "session",
+                    room_id.clone(),
+                    "Test".into(),
+                    Some(id.into()),
+                    role,
+                );
+                let token = auth::sign(&claims, &app.config.secret);
+                app.authenticate(
+                    &SocketHandle::test_handle(),
+                    &json!({"type":"auth", "token":token,"name":role}),
+                )
+                .unwrap()
+            };
+            let checkpoint = Checkpoint::new(
+                room_id.clone(),
+                "Test".into(),
+                "1080".into(),
+                Some(host_id.clone()),
+                vec![
+                    Participant {
+                        id: host_id.clone(),
+                        name: "Archiv".into(),
+                        host: true,
+                        recording: None,
+                    },
+                    Participant {
+                        id: recorder_id.clone(),
+                        name: "Aufnahme".into(),
+                        host: false,
+                        recording: None,
+                    },
+                ],
+                VecDeque::new(),
+                Take {
+                    id: take_id.clone(),
+                    created_at: timestamp(),
+                    command_id: Uuid::new_v4().to_string(),
+                    phase: TakePhase::Stopping,
+                    participants: vec![recorder_id.clone()],
+                    ready: vec![recorder_id.clone()],
+                    excluded: Default::default(),
+                    start_at: Some(0.0),
+                    stop_at: Some(app.clock() - STOP_TIMEOUT_MS),
+                    reason: None,
+                    markers: Vec::new(),
+                },
+            );
+            app.with_room(&room_id, None, |room| room.restore(checkpoint))
+                .unwrap();
+            let recording_member = if recorder_returns_first {
+                let recorder = join(&recorder_id, "guest");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if take_snapshot(&app, &room_id).phase == TakePhase::Done {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                recorder
+            } else {
+                join(&host_id, "host");
+                join(&recorder_id, "guest")
+            };
+            let snapshot = || take_snapshot(&app, &room_id);
+            assert_eq!(snapshot().phase, TakePhase::Done);
+            assert_eq!(snapshot().reason.as_deref(), Some(ARCHIVE_PENDING));
+            app.handle(
+                &recording_member,
+                json!({"type":"record.status","status":{
+                    "recordingId":take_id,"state":"saved","sources":[]
+                }}),
+                app.clock(),
+            )
+            .unwrap();
+            assert_eq!(snapshot().phase, TakePhase::Done);
+            assert!(snapshot().reason.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn markers_attach_to_the_running_take_once_and_reach_room_state() {
         let app =
@@ -61,25 +300,34 @@ mod tests {
         for who in [&host, &guest] {
             app.handle(who, json!({"type": "ready", "ready": true}), 0.0).unwrap();
         }
-        app.handle(&host, msg(json!({"type": "record.prepare", "commandId": Uuid::new_v4().to_string()})), 0.0).unwrap();
-        let take_id = app.rooms.lock().unwrap()[&room_id].take.as_ref().unwrap().id.clone();
+        app.handle(
+            &host,
+            msg(json!({"type": "record.prepare", "commandId": Uuid::new_v4().to_string()})),
+            0.0,
+        )
+        .unwrap();
+        let take_id = take_snapshot(&app, &room_id).id;
         let marker = |id: &str, kind: &str, at: f64| {
             msg(json!({"type": "marker", "recordingId": take_id, "markerId": id, "kind": kind, "name": " Schnitt ", "at": at}))
         };
         // Before the take records: dropped without an error reply.
         let early = Uuid::new_v4().to_string();
         app.handle(&guest, marker(&early, "A", 0.0), 0.0).unwrap();
-        assert!(app.rooms.lock().unwrap()[&room_id].take.as_ref().unwrap().markers.is_empty());
+        assert!(take_snapshot(&app, &room_id).markers.is_empty());
         for who in [&host, &guest] {
             app.handle(who, msg(json!({"type": "record.ready", "recordingId": take_id, "ready": true, "prepared": true})), 0.0).unwrap();
         }
-        let start = app.rooms.lock().unwrap()[&room_id].take.as_ref().unwrap().start_at.unwrap();
+        let start = take_snapshot(&app, &room_id).start_at.unwrap();
         let id = Uuid::new_v4().to_string();
         app.handle(&guest, marker(&id, "A", start), 0.0).unwrap();
         app.handle(&guest, marker(&id, "B", start), 0.0).unwrap(); // same id: once
-        app.handle(&guest, marker(&Uuid::new_v4().to_string(), "B", start - 5.0), 0.0).unwrap(); // before start
-        let rooms = app.rooms.lock().unwrap();
-        let state = rooms[&room_id].state();
+        app.handle(
+            &guest,
+            marker(&Uuid::new_v4().to_string(), "B", start - 5.0),
+            0.0,
+        )
+        .unwrap(); // before start
+        let state = app.with_room(&room_id, None, |room| room.state()).unwrap();
         let markers = state["take"]["markers"].as_array().unwrap();
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0]["kind"], "A");
@@ -130,7 +378,7 @@ mod tests {
         let relayed: Value = serde_json::from_str(&host_texts[0]).unwrap();
         assert_eq!(relayed["type"], "peer.diag");
         assert_eq!(relayed["from"], guest_id);
-        assert_eq!(relayed["diag"]["mic"], "USB-Mikrofon");
+        assert_eq!(relayed["diag"]["mic"], "Mikrofon");
         assert!(relayed["diag"].get("secret").is_none());
         assert_eq!(relayed["diag"]["wallOffsetMs"], -317.0);
         assert!(SocketHandle::test_texts(&mut guest_rx).is_empty());
@@ -183,8 +431,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(PREPARE_TIMEOUT_SECS)).await;
         tokio::task::yield_now().await;
         {
-            let rooms = app.rooms.lock().unwrap();
-            let take = rooms[&room_id].take.as_ref().unwrap();
+            let take = take_snapshot(&app, &room_id);
             assert_eq!(take.phase, TakePhase::Cancelled);
             assert!(take.participants.is_empty());
             assert_eq!(
@@ -198,55 +445,34 @@ mod tests {
             0.0,
         )
         .unwrap();
-        let recording_id = app.rooms.lock().unwrap()[&room_id]
-            .take
-            .as_ref()
-            .unwrap()
-            .id
-            .clone();
+        let recording_id = take_snapshot(&app, &room_id).id;
         app.handle(&identity, json!({"type": "record.ready", "recordingId": recording_id, "ready": false, "reason": "Disk"}), 0.0).unwrap();
         tokio::time::advance(Duration::from_secs(20)).await;
         tokio::task::yield_now().await;
-        let rooms = app.rooms.lock().unwrap();
         assert_eq!(
-            rooms[&room_id].take.as_ref().unwrap().excluded[&identity.participant_id],
+            take_snapshot(&app, &room_id).excluded[&identity.participant_id],
             "Disk"
         );
-        assert!(rooms[&room_id].timer.is_none());
-        drop(rooms);
+        assert!(
+            app.with_room(&room_id, None, |room| room.timer.is_none())
+                .unwrap()
+        );
         app.handle(
             &identity,
             json!({"type":"record.prepare","commandId":Uuid::new_v4().to_string()}),
             0.0,
         )
         .unwrap();
-        let id = app.rooms.lock().unwrap()[&room_id]
-            .take
-            .as_ref()
-            .unwrap()
-            .id
-            .clone();
+        let id = take_snapshot(&app, &room_id).id;
         app.handle(
             &identity,
             json!({"type":"record.ready","recordingId":id,"ready":true}),
             0.0,
         )
         .unwrap();
-        assert_eq!(
-            app.rooms.lock().unwrap()[&room_id]
-                .take
-                .as_ref()
-                .unwrap()
-                .phase,
-            TakePhase::Cancelled
-        );
+        assert_eq!(take_snapshot(&app, &room_id).phase, TakePhase::Cancelled);
         assert!(
-            app.rooms.lock().unwrap()[&room_id]
-                .take
-                .as_ref()
-                .unwrap()
-                .excluded[&identity.participant_id]
-                .contains("neu öffnen")
+            take_snapshot(&app, &room_id).excluded[&identity.participant_id].contains("neu öffnen")
         );
         app.handle(
             &identity,
@@ -257,71 +483,43 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(PREPARE_TIMEOUT_SECS - 1)).await;
         tokio::task::yield_now().await;
-        let id = app.rooms.lock().unwrap()[&room_id]
-            .take
-            .as_ref()
-            .unwrap()
-            .id
-            .clone();
-        assert_eq!(
-            app.rooms.lock().unwrap()[&room_id]
-                .take
-                .as_ref()
-                .unwrap()
-                .phase,
-            TakePhase::Preparing
-        );
+        let id = take_snapshot(&app, &room_id).id;
+        assert_eq!(take_snapshot(&app, &room_id).phase, TakePhase::Preparing);
         app.handle(
             &identity,
             json!({"type":"record.ready","recordingId":id,"ready":true,"prepared":true}),
             0.0,
         )
         .unwrap();
-        assert_eq!(
-            app.rooms.lock().unwrap()[&room_id]
-                .take
-                .as_ref()
-                .unwrap()
-                .phase,
-            TakePhase::Recording
-        );
+        assert_eq!(take_snapshot(&app, &room_id).phase, TakePhase::Recording);
         app.handle(
             &identity,
             json!({"type":"record.stop","recordingId":id,"commandId":Uuid::new_v4().to_string()}),
             0.0,
         )
         .unwrap();
-        assert!(
-            app.rooms.lock().unwrap()[&room_id]
-                .take
-                .as_ref()
-                .unwrap()
-                .stop_at
-                .is_some()
-        );
+        assert!(take_snapshot(&app, &room_id).stop_at.is_some());
     }
     #[tokio::test]
     async fn room_and_command_caps_expire_inactive_state() {
         let app =
             Coordinator::new(Config::new("a".repeat(64), "https://test.invalid".into())).unwrap();
-        {
-            let mut rooms = app.rooms.lock().unwrap();
-            for i in 0..256 {
-                app.room(&mut rooms, &i.to_string(), None).unwrap();
-            }
-            assert!(app.room(&mut rooms, "overflow", None).is_err());
-            let room = rooms.get_mut("0").unwrap();
+        for i in 0..256 {
+            app.with_room(&i.to_string(), None, |_| ()).unwrap();
+        }
+        assert!(app.with_room("overflow", None, |_| ()).is_err());
+        app.with_room("0", None, |room| {
             for i in 0..300 {
                 assert!(room.remember(&i.to_string()));
             }
             assert_eq!(room.commands.len(), 256);
             assert!(!room.remember("299"));
             assert!(room.remember("0"));
-        }
+        })
+        .unwrap();
         app.cleanup(now_ms() + 3_600_001);
         assert!(app.rooms.lock().unwrap().is_empty());
-        app.room(&mut app.rooms.lock().unwrap(), "new", None)
-            .unwrap();
+        app.with_room("new", None, |_| ()).unwrap();
     }
 }
 impl Config {
@@ -359,6 +557,9 @@ impl Config {
 pub struct Member {
     pub peer: Peer,
     pub socket: Option<SocketHandle>,
+    socket_id: Uuid,
+    signaling_session: Option<String>,
+    reconnect_until: Option<Instant>,
     logged_status: String,
     last_status_log: u64,
 }
@@ -398,14 +599,20 @@ impl Room {
                     role: if member.host { "host" } else { "guest" }.into(),
                     connected: false,
                     connection_id: Uuid::new_v4().to_string(),
+                    reconnecting: None,
                     media: protocol::initial_media(),
                     ready: false,
                     ready_reason: None,
                     archive_ready: false,
                     upload: None,
-                    recording: member.recording,
+                    recording: member.recording.and_then(|mut status| {
+                        protocol::recording(&mut status).ok().map(|()| status)
+                    }),
                 },
                 socket: None,
+                socket_id: Uuid::new_v4(),
+                signaling_session: None,
+                reconnect_until: None,
                 logged_status: String::new(),
                 last_status_log: 0,
             })
@@ -483,24 +690,33 @@ impl Room {
         self.clear_timer();
         true
     }
-    fn settle(&mut self) -> bool {
-        if let Some(take) = self
-            .take
-            .as_mut()
-            .filter(|t| t.phase == TakePhase::Stopping)
-            && take.participants.iter().all(|id| {
-                self.members
-                    .iter()
-                    .find(|m| &m.peer.id == id)
-                    .is_none_or(|m| {
-                        m.socket.is_none() || final_status(m.peer.recording.as_ref(), &take.id)
-                    })
-            })
+    fn settle(&mut self, timed_out: bool) -> bool {
+        let Some(take) = self.take.as_mut() else {
+            return false;
+        };
+        if take.phase != TakePhase::Stopping
+            && !(take.phase == TakePhase::Done && take.reason.as_deref() == Some(ARCHIVE_PENDING))
         {
-            take.phase = TakePhase::Done;
-            return true;
+            return false;
         }
-        false
+        let mut pending = false;
+        for id in &take.participants {
+            let member = self.members.iter().find(|m| &m.peer.id == id);
+            if member.is_some_and(|m| final_status(m.peer.recording.as_ref(), &take.id)) {
+                continue;
+            }
+            if !timed_out && member.is_some_and(|m| m.socket.is_some()) {
+                return false;
+            }
+            pending = true;
+        }
+        if take.phase == TakePhase::Done && pending {
+            return false;
+        }
+        take.phase = TakePhase::Done;
+        take.reason = pending.then(|| ARCHIVE_PENDING.to_owned());
+        self.clear_timer();
+        true
     }
     fn remember(&mut self, id: &str) -> bool {
         if self.commands.iter().any(|c| c == id) {
@@ -549,6 +765,7 @@ pub struct Identity {
     pub room_id: String,
     pub participant_id: String,
     pub connection_id: String,
+    socket_id: Uuid,
 }
 
 pub struct Coordinator {
@@ -556,10 +773,16 @@ pub struct Coordinator {
     pub epoch: String,
     started: Instant,
     take_store: Option<TakeStore>,
-    pub rooms: Mutex<HashMap<String, Room>>,
+    rooms: Mutex<HashMap<String, Arc<RoomSlot>>>,
     shutdown: watch::Sender<bool>,
     pub connections: Arc<Semaphore>,
 }
+#[derive(Default)]
+struct RoomSlot {
+    room: std::sync::OnceLock<Mutex<Room>>,
+    queue: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl Coordinator {
     pub fn new(mut config: Config) -> Result<Arc<Self>, &'static str> {
         config.validate()?;
@@ -601,7 +824,7 @@ impl Coordinator {
                 if *app.shutdown.borrow() {
                     break;
                 }
-                app.cleanup(now_ms());
+                let _ = app.room_work(None, |app| app.cleanup(now_ms())).await;
             }
         });
         Ok(app)
@@ -621,45 +844,87 @@ impl Coordinator {
             .as_ref()
             .is_some_and(|t| t.status()["enabled"] == true)
     }
-    pub fn room<'a>(
+    pub(crate) async fn room_work<T: Send + 'static>(
+        self: &Arc<Self>,
+        room_id: Option<&str>,
+        work: impl FnOnce(&Arc<Self>) -> T + Send + 'static,
+    ) -> Result<T, &'static str> {
+        if self.take_store.is_none() {
+            return Ok(work(self));
+        }
+        let slot = room_id.and_then(|id| self.existing_room(id));
+        let queued = match &slot {
+            Some(slot) => Some(slot.queue.clone().lock_owned().await),
+            None => None,
+        };
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _queued = queued;
+            work(&app)
+        })
+        .await
+        .map_err(|_| "Raumaktion konnte nicht abgeschlossen werden.")
+    }
+
+    fn existing_room(&self, id: &str) -> Option<Arc<RoomSlot>> {
+        self.rooms.lock().unwrap().get(id).cloned()
+    }
+
+    pub(crate) fn with_room<T>(
         &self,
-        rooms: &'a mut HashMap<String, Room>,
         id: &str,
         name: Option<&str>,
-    ) -> Result<&'a mut Room, &'static str> {
-        if !rooms.contains_key(id) {
-            if rooms.len() >= 256 {
-                return Err("Der Dienst ist ausgelastet. Bitte später erneut versuchen.");
-            }
-            let mut room = Room {
-                id: id.to_owned(),
-                name: name.unwrap_or("Raum").to_owned(),
-                members: Vec::new(),
-                take: None,
-                touched: now_ms(),
-                commands: VecDeque::new(),
-                archive_destination_id: None,
-                quality: "1080".into(),
-                timer: None,
-                logged_take: None,
-                last_checkpoint: None,
-            };
-            if let Some(store) = &self.take_store {
-                match store.load(id) {
-                    Ok(Some(checkpoint)) => room.restore(checkpoint),
-                    Ok(None) => {}
-                    Err(error) => eprintln!("Aufnahme-Wiederanlaufstatus für Raum {id}: {error}"),
+        work: impl FnOnce(&mut Room) -> T,
+    ) -> Result<T, &'static str> {
+        let slot = {
+            let mut rooms = self.rooms.lock().unwrap();
+            if let Some(slot) = rooms.get(id) {
+                slot.clone()
+            } else {
+                if rooms.len() >= 256 {
+                    return Err("Der Dienst ist ausgelastet. Bitte später erneut versuchen.");
                 }
+                let slot = Arc::new(RoomSlot::default());
+                rooms.insert(id.to_owned(), slot.clone());
+                slot
             }
-            rooms.insert(id.to_owned(), room);
-        }
-        let room = rooms.get_mut(id).unwrap();
+        };
+        let mut room = slot
+            .room
+            .get_or_init(|| {
+                let mut room = Room {
+                    id: id.to_owned(),
+                    name: name.unwrap_or("Raum").to_owned(),
+                    members: Vec::new(),
+                    take: None,
+                    touched: now_ms(),
+                    commands: VecDeque::new(),
+                    archive_destination_id: None,
+                    quality: "1080".into(),
+                    timer: None,
+                    logged_take: None,
+                    last_checkpoint: None,
+                };
+                if let Some(store) = &self.take_store {
+                    match store.load(id) {
+                        Ok(Some(checkpoint)) => room.restore(checkpoint),
+                        Ok(None) => {}
+                        Err(error) => {
+                            eprintln!("Aufnahme-Wiederanlaufstatus für Raum {id}: {error}")
+                        }
+                    }
+                }
+                Mutex::new(room)
+            })
+            .lock()
+            .unwrap();
         room.touched = now_ms();
-        Ok(room)
+        Ok(work(&mut room))
     }
-    fn checkpoint(&self, room: &mut Room, update: CheckpointUpdate) {
+    fn checkpoint(&self, room: &mut Room, update: CheckpointUpdate) -> bool {
         let (Some(store), Some(take)) = (&self.take_store, &room.take) else {
-            return;
+            return true;
         };
         if take.phase == TakePhase::Preparing
             || (update == CheckpointUpdate::Heartbeat
@@ -667,7 +932,7 @@ impl Coordinator {
                     .last_checkpoint
                     .is_some_and(|at| at.elapsed() < CHECKPOINT_INTERVAL))
         {
-            return;
+            return true;
         }
         room.last_checkpoint = Some(Instant::now());
         let participants = room
@@ -712,19 +977,78 @@ impl Coordinator {
                     "message": "Der aktuelle Aufnahmestand konnte für einen Koordinator-Neustart nicht gespeichert werden."
                 }));
             }
+            return false;
         }
+        true
     }
     fn resolve_preparation(&self, room: &mut Room, timed_out: bool) {
         if room.resolve_preparation(self.clock(), timed_out) {
-            self.checkpoint(room, CheckpointUpdate::Supersede);
+            let checkpointed = self.checkpoint(room, CheckpointUpdate::Supersede);
             if room
                 .take
                 .as_ref()
                 .is_some_and(|take| take.phase == TakePhase::Recording)
             {
-                room.send_to_take_participants("record.start", None);
+                let take = room.take.as_mut().unwrap();
+                if checkpointed && take.start_at.is_some_and(|at| at - self.clock() >= 250.0) {
+                    room.send_to_take_participants("record.start", None);
+                } else {
+                    take.phase = TakePhase::Cancelled;
+                    take.start_at = None;
+                    take.reason = Some(
+                        "Aufnahmestart konnte nicht rechtzeitig dauerhaft gespeichert werden."
+                            .into(),
+                    );
+                    self.checkpoint(room, CheckpointUpdate::Supersede);
+                }
             }
         }
+    }
+    fn schedule_stop_deadline(self: &Arc<Self>, room: &mut Room) {
+        let Some(take) = room
+            .take
+            .as_ref()
+            .filter(|t| t.phase == TakePhase::Stopping)
+        else {
+            return;
+        };
+        if room.timer.is_some() {
+            return;
+        }
+        let now = self.clock();
+        let remaining =
+            (take.stop_at.unwrap_or(now) + STOP_TIMEOUT_MS - now).clamp(0.0, STOP_TIMEOUT_MS);
+        let delay = Duration::from_secs_f64(remaining / 1000.0);
+        let take_id = take.id.clone();
+        let room_id = room.id.clone();
+        let weak = Arc::downgrade(self);
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(app) = weak.upgrade() {
+                let lane = room_id.clone();
+                let _ = app
+                    .room_work(Some(&lane), move |app| {
+                        let Some(slot) = app.existing_room(&room_id) else {
+                            return;
+                        };
+                        let Some(room) = slot.room.get() else {
+                            return;
+                        };
+                        let room = &mut *room.lock().unwrap();
+                        if room.take.as_ref().is_some_and(|take| {
+                            take.id == take_id && take.phase == TakePhase::Stopping
+                        }) {
+                            room.timer = None;
+                            if room.settle(true) {
+                                app.checkpoint(room, CheckpointUpdate::Change);
+                                app.publish(room);
+                            }
+                        }
+                    })
+                    .await;
+            }
+        });
+        room.timer = Some(timer.abort_handle());
     }
     fn log(&self, event: &str, detail: Value, room: Option<&Room>, member: Option<&Member>) {
         let Some(sink) = &self.config.telemetry else {
@@ -751,8 +1075,12 @@ impl Coordinator {
         sink.enqueue(record);
     }
     pub fn connection_log(&self, event: &str, detail: Value, identity: Option<&Identity>) {
-        let rooms = self.rooms.lock().unwrap();
-        let room = identity.and_then(|id| rooms.get(&id.room_id));
+        let slot = identity.and_then(|id| self.existing_room(&id.room_id));
+        let guard = slot
+            .as_ref()
+            .and_then(|slot| slot.room.get())
+            .and_then(|room| room.try_lock().ok());
+        let room = guard.as_deref();
         let member = room.and_then(|r| {
             r.members
                 .iter()
@@ -794,7 +1122,7 @@ impl Coordinator {
         Value::Array(result)
     }
     pub fn authenticate(
-        &self,
+        self: &Arc<Self>,
         socket: &SocketHandle,
         message: &Value,
     ) -> Result<Identity, &'static str> {
@@ -808,8 +1136,7 @@ impl Coordinator {
             now_ms(),
         )?;
         let participant_id = claims.participant_id.as_deref().unwrap();
-        let mut rooms = self.rooms.lock().unwrap();
-        let room = self.room(&mut rooms, &claims.room_id, claims.room_name.as_deref())?;
+        self.with_room(&claims.room_id, claims.room_name.as_deref(), |room| {
         let previous_index = room
             .members
             .iter()
@@ -830,6 +1157,7 @@ impl Coordinator {
                 role: claims.role.clone(),
                 connected: true,
                 connection_id: String::new(),
+                reconnecting: None,
                 media: protocol::initial_media(),
                 ready: false,
                 ready_reason: None,
@@ -840,7 +1168,17 @@ impl Coordinator {
         peer.name = message["name"].as_str().unwrap().to_owned();
         peer.role = claims.role;
         peer.connected = true;
-        peer.connection_id = Uuid::new_v4().to_string();
+        let signaling_session = message["signalingSession"].as_str().map(str::to_owned);
+        let resuming = previous_index.is_some_and(|index| {
+            let previous = &room.members[index];
+            signaling_session.is_some() && signaling_session == previous.signaling_session
+                && (previous.socket.is_some()
+                    || previous.reconnect_until.is_some_and(|until| Instant::now() < until))
+        });
+        if !resuming {
+            peer.connection_id = Uuid::new_v4().to_string();
+        }
+        peer.reconnecting = None;
         peer.ready = false;
         peer.archive_ready = false;
         peer.ready_reason = Some("Quellen und Speicher werden geprüft.".into());
@@ -851,10 +1189,14 @@ impl Coordinator {
             room_id: room.id.clone(),
             participant_id: peer.id.clone(),
             connection_id: peer.connection_id.clone(),
+            socket_id: Uuid::new_v4(),
         };
         let member = Member {
             peer,
             socket: Some(socket.clone()),
+            socket_id: identity.socket_id,
+            signaling_session,
+            reconnect_until: None,
             logged_status: String::new(),
             last_status_log: 0,
         };
@@ -874,6 +1216,10 @@ impl Coordinator {
                 "Verbindung während der Vorbereitung ersetzt.",
             );
         }
+        if room.settle(false) {
+            self.checkpoint(room, CheckpointUpdate::Change);
+        }
+        self.schedule_stop_deadline(room);
         socket.json(json!({"type": "welcome", "participantId": participant_id, "iceServers": self.ice_servers(participant_id), "iceTransportPolicy": self.config.ice_transport_policy, "serverEpoch": self.epoch, "telemetry": {"enabled": self.telemetry_enabled()}, "features": ["diag", "marker"], "state": room.state()}));
         if previous_index.is_some() {
             self.resolve_preparation(room, false);
@@ -890,6 +1236,17 @@ impl Coordinator {
         );
         self.publish(room);
         Ok(identity)
+        })?
+    }
+    pub(crate) fn authenticate_lane(&self, message: &Value) -> Option<String> {
+        auth::verify(
+            message["token"].as_str()?,
+            &self.config.secret,
+            "session",
+            now_ms(),
+        )
+        .ok()
+        .map(|claims| claims.room_id)
     }
     pub fn handle(
         self: &Arc<Self>,
@@ -897,12 +1254,15 @@ impl Coordinator {
         message: Value,
         t2: f64,
     ) -> Result<(), &'static str> {
-        let mut rooms = self.rooms.lock().unwrap();
-        let Some(room) = rooms.get_mut(&identity.room_id) else {
+        let Some(slot) = self.existing_room(&identity.room_id) else {
             return Ok(());
         };
+        let Some(room) = slot.room.get() else {
+            return Ok(());
+        };
+        let room = &mut *room.lock().unwrap();
         let Some(index) = room.members.iter().position(|m| {
-            m.peer.id == identity.participant_id && m.peer.connection_id == identity.connection_id
+            m.peer.id == identity.participant_id && m.socket_id == identity.socket_id
         }) else {
             return Ok(());
         };
@@ -1080,16 +1440,25 @@ impl Coordinator {
                 let timer = tokio::spawn(async move {
                     tokio::time::sleep_until(deadline).await;
                     if let Some(app) = weak.upgrade() {
-                        let mut rooms = app.rooms.lock().unwrap();
-                        if let Some(room) = rooms.get_mut(&room_id)
-                            && room.take.as_ref().is_some_and(|take| {
-                                take.id == id && take.phase == TakePhase::Preparing
+                        let lane = room_id.clone();
+                        let _ = app
+                            .room_work(Some(&lane), move |app| {
+                                let Some(slot) = app.existing_room(&room_id) else {
+                                    return;
+                                };
+                                let Some(room) = slot.room.get() else {
+                                    return;
+                                };
+                                let room = &mut *room.lock().unwrap();
+                                if room.take.as_ref().is_some_and(|take| {
+                                    take.id == id && take.phase == TakePhase::Preparing
+                                }) {
+                                    room.timer = None;
+                                    app.resolve_preparation(room, true);
+                                    app.publish(room);
+                                }
                             })
-                        {
-                            room.timer = None;
-                            app.resolve_preparation(room, true);
-                            app.publish(room);
-                        }
+                            .await;
                     }
                 });
                 room.timer = Some(timer.abort_handle());
@@ -1135,7 +1504,6 @@ impl Coordinator {
                 {
                     return Ok(());
                 }
-                room.clear_timer();
                 let take = room.take.as_mut().unwrap();
                 let transition = matches!(take.phase, TakePhase::Preparing | TakePhase::Recording);
                 if take.phase == TakePhase::Preparing {
@@ -1146,8 +1514,12 @@ impl Coordinator {
                     take.stop_at = Some(self.clock().max(take.start_at.unwrap_or(0.0)));
                 }
                 let stop_at = take.stop_at;
-                room.settle();
-                self.checkpoint(
+                if transition {
+                    room.clear_timer();
+                }
+                room.settle(false);
+                self.schedule_stop_deadline(room);
+                let stored = self.checkpoint(
                     room,
                     if transition {
                         CheckpointUpdate::Supersede
@@ -1155,6 +1527,14 @@ impl Coordinator {
                         CheckpointUpdate::Change
                     },
                 );
+                if !stored {
+                    room.commands
+                        .retain(|id| id != message["commandId"].as_str().unwrap());
+                    self.publish(room);
+                    return Err(
+                        "Raumstopp nicht dauerhaft bestätigt. Lokalen Aufnahmestand prüfen.",
+                    );
+                }
                 let mut stopped = json!({"type": "record.stop", "recordingId": message["recordingId"], "commandId": message["commandId"]});
                 if let Some(at) = stop_at {
                     stopped["stopAt"] = json!(at);
@@ -1300,7 +1680,7 @@ impl Coordinator {
                     take.phase = TakePhase::Done;
                     finished_without_stop = true;
                 }
-                let settled = room.settle();
+                let settled = room.settle(false);
                 if finished_without_stop {
                     self.checkpoint(room, CheckpointUpdate::Supersede);
                 } else if durable_update || settled {
@@ -1312,13 +1692,20 @@ impl Coordinator {
         }
         Ok(())
     }
-    pub fn disconnect(&self, identity: &Identity) {
-        let mut rooms = self.rooms.lock().unwrap();
-        let Some(room) = rooms.get_mut(&identity.room_id) else {
+    pub fn disconnect(self: &Arc<Self>, identity: &Identity) {
+        self.disconnect_transport(identity, false);
+    }
+
+    pub fn disconnect_transport(self: &Arc<Self>, identity: &Identity, recoverable: bool) {
+        let Some(slot) = self.existing_room(&identity.room_id) else {
             return;
         };
+        let Some(room) = slot.room.get() else {
+            return;
+        };
+        let room = &mut *room.lock().unwrap();
         let Some(index) = room.members.iter().position(|m| {
-            m.peer.id == identity.participant_id && m.peer.connection_id == identity.connection_id
+            m.peer.id == identity.participant_id && m.socket_id == identity.socket_id
         }) else {
             return;
         };
@@ -1327,7 +1714,26 @@ impl Coordinator {
         member.peer.connected = false;
         member.peer.ready = false;
         member.peer.archive_ready = false;
-        if member.peer.recording.is_none()
+        let keep_generation = recoverable && member.signaling_session.is_some();
+        member.peer.reconnecting = keep_generation.then_some(true);
+        member.reconnect_until = keep_generation.then(|| Instant::now() + SIGNALING_GRACE);
+        if keep_generation {
+            let identity = identity.clone();
+            let app = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(SIGNALING_GRACE).await;
+                if let Some(app) = app.upgrade() {
+                    let lane = identity.room_id.clone();
+                    let _ = app
+                        .room_work(Some(&lane), move |app| app.disconnect(&identity))
+                        .await;
+                }
+            });
+        } else {
+            member.signaling_session = None;
+        }
+        if !keep_generation
+            && member.peer.recording.is_none()
             && room
                 .take
                 .as_ref()
@@ -1340,7 +1746,7 @@ impl Coordinator {
             "Verbindung während der Vorbereitung unterbrochen.",
         );
         self.resolve_preparation(room, false);
-        if room.settle() {
+        if room.settle(false) {
             self.checkpoint(room, CheckpointUpdate::Change);
         }
         self.publish(room);
@@ -1356,24 +1762,40 @@ impl Coordinator {
             None,
             None,
         );
-        let mut rooms = self.rooms.lock().unwrap();
-        rooms.retain(|_, room| {
-            if now.saturating_sub(room.touched) > ROOM_RETENTION_MS && room.connected() == 0 {
-                room.clear_timer();
-                false
-            } else {
-                true
+        self.rooms.lock().unwrap().retain(|_, slot| {
+            // A checked-out room can still accept an operation while the
+            // registry lock is free. Expire only rooms with no such owner.
+            if Arc::strong_count(slot) != 1 {
+                return true;
             }
+            let Some(mut room) = slot.room.get().and_then(|room| room.try_lock().ok()) else {
+                return true;
+            };
+            if now.saturating_sub(room.touched) <= ROOM_RETENTION_MS || room.connected() > 0 {
+                return true;
+            }
+            room.clear_timer();
+            false
         });
         if let Some(store) = &self.take_store
-            && let Err(error) = store.expire(now)
+            && let Err(error) = store.expire(now, |id, path| {
+                let rooms = self.rooms.lock().unwrap();
+                if id.is_none_or(|id| !rooms.contains_key(id)) {
+                    std::fs::remove_file(path)?;
+                }
+                Ok(())
+            })
         {
             eprintln!("Alten Aufnahme-Wiederanlaufstatus löschen: {error}");
         }
     }
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
-        for room in self.rooms.lock().unwrap().values_mut() {
+        let slots: Vec<_> = self.rooms.lock().unwrap().values().cloned().collect();
+        for slot in slots {
+            let Some(mut room) = slot.room.get().map(|room| room.lock().unwrap()) else {
+                continue;
+            };
             room.clear_timer();
             for member in &room.members {
                 if let Some(socket) = &member.socket {

@@ -1072,7 +1072,7 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         .participants
         .iter()
         .any(|p| Some(p.id) == state.participant_id && p.role == "host");
-    let stop_recording_id = state.stop_recording_id();
+    let stop_recording_id = state.record_stop_target();
     let resume_recording_id = state.resume_recording_id();
     app.set_resume_recording_id(
         resume_recording_id
@@ -1184,18 +1184,38 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
     );
     // Display only: one short status line, the take phase and its times.
     let take_phase = state.room_take.as_ref().map(|t| t.phase.as_str());
-    let phase = match (take_phase, state.recorder.phase) {
-        (_, Phase::Finalizing) => 3,
-        (Some("recording"), _) | (_, Phase::Recording) => 2,
-        (Some("preparing"), _) | (_, Phase::Preparing | Phase::Prepared) => 1,
+    let sources = state
+        .recorder
+        .status
+        .as_ref()
+        .map(|s| &s.sources[..])
+        .unwrap_or(&[]);
+    let mut active = sources.iter().filter(|source| {
+        source.state == localtake_native_core::originals::SourceState::Recording
+            && source.error.is_none()
+            && source.captured_seconds > 0.
+    });
+    let has_own_media = active.clone().next().is_some();
+    let phase = match state.recorder.phase {
+        Phase::Finalizing => 3,
+        Phase::Recording => 2,
+        Phase::Preparing | Phase::Prepared => 1,
+        _ => 0,
+    };
+    let shared_phase = match take_phase {
+        Some("preparing") => 1,
+        Some("recording") => 2,
+        Some("stopping") => 3,
         _ => 0,
     };
     app.set_recording_phase(phase);
+    app.set_own_media_recording(phase == 2 && has_own_media);
+    app.set_room_recording_phase(shared_phase);
+    app.set_group_stop_pending(state.group_stop_pending);
     let clock = |seconds: f64| {
         let s = seconds.max(0.) as u64;
         format!("{:02}:{:02}", s / 60, s % 60)
     };
-    let sources = state.recorder.status.as_ref().map(|s| &s.sources[..]).unwrap_or(&[]);
     app.set_recording_time(
         clock(sources.iter().map(|s| s.captured_seconds).fold(0., f64::max)).into(),
     );
@@ -1221,16 +1241,39 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         .participants
         .iter()
         .find(|p| p.connected && !p.ready && Some(p.id) != state.participant_id);
-    let (short, tone) = if let Some(source) = failed {
+    let (short, tone) = if state.group_stop_pending && !state.connected {
+        ("Raumstopp wird bei Verbindung geprüft.".into(), 2)
+    } else if let Some(source) = failed {
         (format!("Spur ausgefallen: {}", source.label), 3)
     } else if resume_recording_id.is_some() {
         ("Lokale Aufnahme unterbrochen".into(), 2)
-    } else if phase == 1 || matches!(state.recorder.phase, Phase::Preparing | Phase::Prepared) {
+    } else if phase == 1 || shared_phase == 1 {
         ("Aufnahme wird vorbereitet …".into(), 0)
-    } else if phase == 2 {
-        ("Aufnahme läuft".into(), 0)
+    } else if phase == 2 && has_own_media {
+        if active.all(|source| source.kind == localtake_native_core::originals::Kind::Audio) {
+            ("Eigene Aufnahme läuft · nur Ton".into(), 0)
+        } else {
+            ("Eigene Aufnahme läuft".into(), 0)
+        }
     } else if phase == 3 {
-        ("Originale werden gesichert …".into(), 0)
+        ("Eigene Originale werden gesichert …".into(), 0)
+    } else if shared_phase == 2 {
+        ("Raum nimmt auf · du nicht".into(), 2)
+    } else if shared_phase == 3 {
+        ("Raum sichert Originale …".into(), 0)
+    } else if state.room_take.as_ref().is_some_and(|take| {
+        take.phase == "done"
+            && take.participants.iter().any(|id| {
+                !state.participants.iter().any(|peer| {
+                    peer.id == *id
+                        && peer.recording.as_ref().is_some_and(|status| {
+                            status.recording_id == Some(take.id)
+                                && matches!(status.state.as_str(), "saved" | "partial" | "failed")
+                        })
+                })
+            })
+    }) {
+        ("Raum freigegeben · Originale stehen aus".into(), 2)
     } else if !state.session_open {
         (String::new(), 0)
     } else if !state.connected {

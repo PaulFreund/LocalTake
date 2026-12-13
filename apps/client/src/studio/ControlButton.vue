@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useId } from "vue";
 // One pattern for the whole control bar, matching the native studio: icon over
 // a short label. "off" marks a muted or paused source in red; the optional
 // menu slot adds the device arrow at the top right.
@@ -10,7 +11,9 @@ defineProps<{
   record?: boolean;
   active?: boolean;
   disabled?: boolean;
+  ariaBusy?: boolean;
 }>();
+const descriptionId = useId();
 // The click event is passed on: as a menu trigger (Ansicht) reka-ui reads
 // event.button; without it the menu never opened (Paul 01.12.).
 defineEmits<{ click: [event: MouseEvent] }>();
@@ -32,7 +35,9 @@ defineEmits<{ click: [event: MouseEvent] }>();
                 ? 'bg-accent text-foreground'
                 : 'text-muted-foreground hover:bg-accent hover:text-foreground'
       "
-      :aria-label="description || label"
+      :aria-label="label"
+      :aria-describedby="description ? descriptionId : undefined"
+      :aria-busy="ariaBusy"
       :title="description || label"
       :aria-pressed="off || active ? true : undefined"
       :disabled="disabled"
@@ -43,6 +48,9 @@ defineEmits<{ click: [event: MouseEvent] }>();
       </span>
       <span class="max-w-full truncate px-0.5">{{ label }}</span>
     </button>
+    <span v-if="description" :id="descriptionId" class="sr-only">{{
+      description
+    }}</span>
     <div class="absolute -top-1 -right-1">
       <slot name="menu" />
     </div>

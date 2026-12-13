@@ -38,13 +38,31 @@ impl Pending {
     pub(super) fn has_room(&self, peer: Uuid) -> bool {
         self.0.get(&peer).is_none_or(|q| q.len() < DEPTH)
     }
+    pub(super) fn conversion_size(
+        &self,
+        peer: Uuid,
+        requested: (u32, u32),
+        sources: usize,
+    ) -> Option<(u32, u32)> {
+        let share = BUDGET / sources.clamp(1, port::PEERS);
+        let pixels = requested.0 as usize * requested.1 as usize;
+        // Share the full hold window fairly, even when another source used
+        // the budget before this one arrived.
+        let scale = ((share / (DEPTH * 3)) as f64 / pixels as f64)
+            .sqrt()
+            .min(1.0);
+        let width = (requested.0 as f64 * scale) as u32;
+        let height = (requested.1 as f64 * scale) as u32;
+        let reservation = width as usize * height as usize * 3;
+        (self.has_room(peer) && self.bytes() + reservation <= BUDGET).then_some((width, height))
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
     pub(super) fn remove(&mut self, peer: Uuid) {
         self.0.remove(&peer);
     }
-    pub(super) fn insert(&mut self, batch: &port::Batch, frame: Frame) {
+    pub(super) fn insert(&mut self, batch: &port::Batch, frame: Frame) -> bool {
         let now = Instant::now();
         let fits = self.has_room(batch.peer)
             && (self.0.contains_key(&batch.peer) || self.0.len() < port::PEERS)
@@ -59,7 +77,9 @@ impl Pending {
                 decoded: now,
                 frame,
             });
+            return true;
         }
+        false
     }
     pub(super) fn present(&mut self, video: &Video, audio: &Audio, revision: u64) {
         let delays = if self.0.values().any(|q| !q.is_empty()) {

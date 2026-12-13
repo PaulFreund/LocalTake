@@ -887,6 +887,87 @@ struct Take {
     recording: bool,
     closing: Option<Finish>,
     audio_release_error: Option<audio_source::Error>,
+    storage_budget: Option<StorageBudget>,
+}
+struct StorageBudget {
+    directory: std::path::PathBuf,
+    checked: std::time::Instant,
+    bytes: u64,
+    text: String,
+}
+impl StorageBudget {
+    fn new(directory: &std::path::Path) -> Option<Self> {
+        let free = available_bytes(directory)?;
+        Some(Self {
+            directory: directory.to_owned(),
+            checked: std::time::Instant::now(),
+            bytes: 0,
+            text: format!("{:.1} GB am Aufnahmeort frei.", free as f64 / 1e9),
+        })
+    }
+    fn refresh(&mut self, sources: &[localtake_native_core::originals::SourceStatus]) {
+        let seconds = self.checked.elapsed().as_secs_f64();
+        if seconds < 10. {
+            return;
+        }
+        let bytes = sources.iter().map(|source| source.bytes).sum::<u64>();
+        let rate = bytes.saturating_sub(self.bytes) as f64 / seconds;
+        self.bytes = bytes;
+        self.checked = std::time::Instant::now();
+        if let Some(free) = available_bytes(&self.directory) {
+            self.text = if rate > 0. {
+                format!(
+                    "{:.1} GB frei · etwa {:.0} Min. bei aktueller Schreibrate.",
+                    free as f64 / 1e9,
+                    free as f64 / rate / 60.
+                )
+            } else {
+                format!("{:.1} GB am Aufnahmeort frei.", free as f64 / 1e9)
+            };
+        } else {
+            self.text.clear();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn available_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    (unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } != 0)
+        .then_some(available)
+}
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn available_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stats = unsafe { stats.assume_init() };
+    (stats.f_bavail as u64).checked_mul(stats.f_frsize as u64)
+}
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "android")))]
+fn available_bytes(_: &std::path::Path) -> Option<u64> {
+    None
 }
 impl Take {
     fn begin(
@@ -981,6 +1062,7 @@ impl Take {
         let Some(tracks) = self.tracks()? else {
             return Ok(());
         };
+        self.storage_budget = StorageBudget::new(archive.root_path());
         self.pending = Some(Box::pin(media_take::Take::prepare(
             archive.clone(),
             self.plan.as_ref().unwrap().clone(),
@@ -1640,7 +1722,7 @@ impl Take {
         }));
         reasons.collect::<Vec<_>>().join(" ")
     }
-    fn recording_snapshot(&self) -> RecorderSnapshot {
+    fn recording_snapshot(&mut self) -> RecorderSnapshot {
         let plan = self.plan.as_ref().unwrap();
         let mut snapshot = current(plan, Phase::Recording);
         let mut active = self.slots.iter().filter(|s| !s.removal_requested);
@@ -1655,14 +1737,24 @@ impl Take {
                 snapshot.reason
             );
         }
+        let sources = self
+            .worker
+            .as_ref()
+            .map(|w| w.statuses())
+            .unwrap_or_default();
+        if let Some(budget) = &mut self.storage_budget {
+            budget.refresh(&sources);
+            if !budget.text.is_empty() {
+                if !snapshot.reason.is_empty() {
+                    snapshot.reason.push(' ');
+                }
+                snapshot.reason.push_str(&budget.text);
+            }
+        }
         snapshot.status = Some(TakeStatus {
             recording_id: plan.recording_id(),
             state: SourceState::Recording,
-            sources: self
-                .worker
-                .as_ref()
-                .map(|w| w.statuses())
-                .unwrap_or_default(),
+            sources,
         });
         snapshot
     }
@@ -1708,6 +1800,8 @@ impl Take {
         let (stop, mut reason, mut available) =
             (end.stop.clone(), end.reason.clone(), end.available);
         self.additions.cancel();
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+        self.close_camera_gap();
         let mut finalizing = current(&plan, Phase::Finalizing);
         finalizing.source_ready = false;
         finalizing.status = Some(TakeStatus {
@@ -2452,6 +2546,12 @@ pub(crate) async fn run_with_sources(
             take.acknowledged = true;
             let mut snapshot = current(take.plan.as_ref().unwrap(), Phase::Prepared);
             snapshot.reason = take.reason();
+            if let Some(budget) = &take.storage_budget {
+                if !snapshot.reason.is_empty() {
+                    snapshot.reason.push(' ');
+                }
+                snapshot.reason.push_str(&budget.text);
+            }
             io.updates.send_replace(snapshot);
         }
     }

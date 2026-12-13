@@ -231,6 +231,7 @@ pub(crate) struct Session {
     pending: Vec<Value>,
     failure: Option<RecorderSnapshot>,
     restored_status: Option<TakeStatus>,
+    archive: Option<Arc<Archive>>,
     missed_take: Option<Uuid>,
     resume_take: Option<Uuid>,
     unstarted_resume: Option<Uuid>,
@@ -248,10 +249,14 @@ impl Session {
             pending: vec![],
             failure: None,
             restored_status: None,
+            archive: None,
             missed_take: None,
             resume_take: None,
             unstarted_resume: None,
         }
+    }
+    pub(crate) fn set_archive(&mut self, archive: Option<Arc<Archive>>) {
+        self.archive = archive;
     }
     /// An actual joined predecessor from this authenticated room/identity. This
     /// restores only its wire completion, never a capture plan or readiness bit.
@@ -474,7 +479,7 @@ impl Session {
             return;
         }
         if active.prepared.resumed() && active.started.is_none() {
-            self.retire_interrupted(id);
+            self.retire_interrupted(id, true);
             self.interrupt("Der gemeinsame Stopp hat die Wiederaufnahme beendet.");
             return;
         }
@@ -483,6 +488,22 @@ impl Session {
             .as_ref()
             .zip(at)
             .and_then(|(s, at)| s.stop(id, at, clock).ok());
+        self.apply_stop(id, plan);
+    }
+    pub(crate) fn stop_local(&mut self, id: Uuid, at: Instant) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        if active.prepared.recording_id() != id || active.stopping || active.retired {
+            return;
+        }
+        let plan = active
+            .started
+            .as_ref()
+            .and_then(|s| s.stop_source_at(at).ok());
+        self.apply_stop(id, plan);
+    }
+    fn apply_stop(&mut self, id: Uuid, plan: Option<StoppedTake>) {
         let Some(plan) = plan else {
             self.interrupt("Vorbereitung abgebrochen oder Aufnahmeende nicht belegt.");
             return;
@@ -495,7 +516,9 @@ impl Session {
             self.interrupt("Aufnahmeende konnte nicht übernommen werden.");
             return;
         }
-        active.stopping = true;
+        if let Some(active) = &mut self.active {
+            active.stopping = true;
+        }
         self.status(TakeStatus {
             recording_id: id,
             state: SourceState::Finalizing,
@@ -541,23 +564,56 @@ impl Session {
                     && take.participants.contains(&participant_id)
                     && self.last_finished.is_none_or(|(id, _)| id != take.id)
             })
+            .filter(|take| !take.excluded.contains_key(&participant_id))
             .and_then(|take| {
-                let previous = state
+                let peer = state
                     .peers
                     .iter()
-                    .find(|peer| peer.id == participant_id && peer.connected)?
+                    .find(|peer| peer.id == participant_id && peer.connected)?;
+                let reported = peer
                     .recording
-                    .as_ref()?;
-                (previous.recording_id == Some(take.id)
-                    && matches!(previous.state.as_str(), "recording" | "finalizing"))
-                .then_some((take, previous.state.as_str()))
+                    .as_ref()
+                    .filter(|previous| previous.recording_id == Some(take.id));
+                match reported {
+                    Some(previous)
+                        if matches!(previous.state.as_str(), "recording" | "finalizing") =>
+                    {
+                        Some((take, Some(previous.state.as_str())))
+                    }
+                    None if (matches!(take.phase.as_str(), "recording" | "stopping")
+                        || (take.phase == "done" && take.stop_at.is_some()))
+                        && take.ready.contains(&participant_id)
+                        && take.start_at.is_some() =>
+                    {
+                        Some((take, None))
+                    }
+                    _ => None,
+                }
             });
+        let local_evidence = interrupted.and_then(|(take, previous)| {
+            if self.active.is_none()
+                && !self.recent.contains(&take.id)
+                && previous != Some("finalizing")
+            {
+                self.archive
+                    .as_ref()?
+                    .interrupted_capture(state.room_id, participant_id, take)
+            } else {
+                None
+            }
+        });
+        let already_resuming = interrupted.is_some_and(|(take, _)| {
+            self.active.as_ref().is_some_and(|active| {
+                active.prepared.resumed() && active.prepared.recording_id() == take.id
+            })
+        });
         self.resume_take = interrupted
             .filter(|(take, previous)| {
                 self.port
                     .as_ref()
                     .is_some_and(|port| port.supports_resume && port.alive())
-                    && *previous == "recording"
+                    && *previous != Some("finalizing")
+                    && (local_evidence == Some(true) || already_resuming)
                     && take.phase == "recording"
                     && take.start_at.is_some()
                     && take.stop_at.is_none()
@@ -579,10 +635,10 @@ impl Session {
                 .cloned()
             {
                 self.status(status);
-            } else if let Some((take, _)) = interrupted
+            } else if let Some((take, previous)) = interrupted
                 && self.resume_take != Some(take.id)
             {
-                self.retire_interrupted(take.id);
+                self.retire_interrupted(take.id, previous.is_some() || local_evidence.is_some());
             }
             if let Some(take) = state
                 .take
@@ -629,18 +685,36 @@ impl Session {
             _ => self.interrupt("Aufnahmeauftrag beendet oder Aufnahmebeginn verpasst."),
         }
     }
-    fn retire_interrupted(&mut self, id: Uuid) {
+    fn retire_interrupted(&mut self, id: Uuid, partial: bool) {
         // A stale wire report proves neither media counts nor a disk completion.
         let status = TakeStatus {
             recording_id: id,
-            state: SourceState::Partial,
+            state: if partial {
+                SourceState::Partial
+            } else {
+                SourceState::Failed
+            },
             sources: vec![],
         };
         self.restore_final_status(status.clone());
         self.missed_take = Some(id);
         self.status(status);
     }
-    fn status(&mut self, status: TakeStatus) {
+    fn status(&mut self, mut status: TakeStatus) {
+        for source in &mut status.sources {
+            source.label = match source.kind {
+                crate::originals::Kind::Audio => "Mikrofon",
+                crate::originals::Kind::Video => "Kamera",
+                crate::originals::Kind::Screen => "Bildschirm",
+            }
+            .into();
+            if source.error.is_some() {
+                source.error = Some("Aufnahmequelle unterbrochen.".into());
+            }
+            if source.warning.is_some() {
+                source.warning = Some("Aufnahmequelle mit Warnung.".into());
+            }
+        }
         let wire = json!({"type":"record.status","status":status});
         let fingerprint = wire.to_string();
         if self.last_wire.as_ref() != Some(&fingerprint) {

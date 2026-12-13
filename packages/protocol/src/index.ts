@@ -35,6 +35,22 @@ export const recordingStatusSchema = z.object({
 });
 export type RecordingStatus = z.infer<typeof recordingStatusSchema>;
 export type SourceStatus = z.infer<typeof sourceStatusSchema>;
+export function sourceKindLabel(kind: SourceStatus["kind"]) {
+  return { audio: "Mikrofon", video: "Kamera", screen: "Bildschirm" }[kind];
+}
+export function sharedRecordingStatus(
+  status: RecordingStatus,
+): RecordingStatus {
+  return {
+    ...status,
+    sources: status.sources.map((source) => ({
+      ...source,
+      label: sourceKindLabel(source.kind),
+      error: source.error ? "Aufnahmequelle unterbrochen." : undefined,
+      warning: source.warning ? "Aufnahmequelle mit Warnung." : undefined,
+    })),
+  };
+}
 export type MediaState = z.infer<typeof mediaSchema>;
 export type Credentials = {
   roomId: string;
@@ -49,6 +65,7 @@ export type Peer = {
   role: "host" | "guest";
   connected: boolean;
   connectionId?: string;
+  reconnecting?: boolean;
   media: MediaState;
   ready: boolean;
   readyReason?: string;
@@ -146,6 +163,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("auth"),
     version: z.literal(PROTOCOL_VERSION),
     token: z.string().max(4096),
+    signalingSession: idSchema.optional(),
     name: nameSchema,
   }),
   z.object({

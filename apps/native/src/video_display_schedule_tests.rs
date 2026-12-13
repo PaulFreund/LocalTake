@@ -33,6 +33,33 @@ fn stamped(timestamp: u32) -> Frame {
     f
 }
 #[test]
+fn conversion_budget_leaves_a_full_wait_window_for_each_peer() {
+    let video = Video::available();
+    let _sources: Vec<_> = (0..3).map(|_| source(&video)).collect();
+    let batches = video.take(0).unwrap();
+    let mut pending = Pending::default();
+    for batch in &batches {
+        for _ in 0..DEPTH {
+            let (width, height) = pending
+                .conversion_size(batch.peer, (1920, 1080), batches.len())
+                .unwrap();
+            assert!(width < 1920 && height < 1080);
+            let mut frame = image(Instant::now());
+            frame.width = width;
+            frame.height = height;
+            frame.rgb.resize((width * height * 3) as usize, 0);
+            assert!(pending.insert(batch, frame));
+        }
+        assert!(
+            pending
+                .conversion_size(batch.peer, (1920, 1080), 3)
+                .is_none()
+        );
+    }
+    assert!(pending.bytes() <= BUDGET);
+}
+
+#[test]
 fn early_pictures_queue_per_source_without_copying_or_replacing_then_publish_the_decision() {
     let video = Video::available();
     let _sources: Vec<_> = (0..3).map(|_| source(&video)).collect();

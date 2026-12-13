@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   Check,
   FolderOpen,
@@ -40,13 +40,45 @@ const timer = setInterval(() => {
 }, 50);
 onBeforeUnmount(() => clearInterval(timer));
 const joining = ref(false);
-// Speaker test: a short rising tone on the system output. Opens no input.
 const testing = ref(false);
+const speakerError = ref("");
+const outputName = computed(
+  () => studio.value.output.device?.label || "Systemstandard",
+);
+let stopSpeaker: (() => void) | undefined;
+onBeforeUnmount(() => stopSpeaker?.());
+watch(
+  () => studio.value.output.busy,
+  (busy) => {
+    if (busy) stopSpeaker?.();
+  },
+);
 const testSpeaker = async () => {
   if (testing.value) return;
   testing.value = true;
-  const context = new AudioContext();
+  speakerError.value = "";
+  let context: AudioContext | undefined;
+  const player = document.createElement("audio");
+  const cancelled = new AbortController();
+  const cancel = () => {
+    player.muted = true;
+    player.pause();
+    cancelled.abort(new Error("Ausgabegerät wurde gewechselt."));
+  };
+  stopSpeaker = cancel;
+  navigator.mediaDevices?.addEventListener("devicechange", cancel);
+  const output = studio.value.output;
+  const revision = output.selectionRevision;
+  const route = output.attach(player, true);
   try {
+    context = new AudioContext();
+    const stream = context.createMediaStreamDestination();
+    player.srcObject = stream.stream;
+    const resumed = context.resume();
+    await Promise.all([route.ready, resumed]);
+    cancelled.signal.throwIfAborted();
+    if (revision !== output.selectionRevision)
+      throw new Error("Ausgabegerät wurde gewechselt.");
     const tone = context.createOscillator();
     const gain = context.createGain();
     gain.gain.setValueAtTime(0.0001, context.currentTime);
@@ -55,12 +87,30 @@ const testSpeaker = async () => {
     gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.9);
     tone.frequency.setValueAtTime(440, context.currentTime);
     tone.frequency.setValueAtTime(660, context.currentTime + 0.45);
-    tone.connect(gain).connect(context.destination);
+    tone.connect(gain).connect(stream);
+    const ended = new Promise<void>((resolve) => {
+      tone.onended = () => resolve();
+      cancelled.signal.addEventListener("abort", () => resolve(), {
+        once: true,
+      });
+    });
     tone.start();
     tone.stop(context.currentTime + 0.95);
-    await new Promise((resolve) => (tone.onended = resolve));
+    await player.play();
+    await ended;
+    cancelled.signal.throwIfAborted();
+  } catch (error) {
+    speakerError.value =
+      error instanceof Error
+        ? error.message
+        : "Testton konnte nicht abgespielt werden.";
   } finally {
-    await context.close();
+    stopSpeaker = undefined;
+    navigator.mediaDevices?.removeEventListener("devicechange", cancel);
+    route.detach();
+    player.pause();
+    player.srcObject = null;
+    if (context) await context.close();
     testing.value = false;
   }
 };
@@ -153,8 +203,34 @@ const enter = () =>
       <form class="flex flex-col gap-4" @submit.prevent="enter">
         <div>
           <h1 class="text-xl font-semibold">Geräte prüfen</h1>
-          <p v-if="studio.invite" class="text-sm text-muted-foreground">
-            Du wurdest in einen Raum eingeladen.
+          <dl
+            v-if="studio.invite"
+            class="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-muted-foreground"
+          >
+            <dt>Teilnehmen</dt>
+            <dd>Im Browser möglich</dd>
+            <dt>Lokal aufnehmen</dt>
+            <dd>
+              {{
+                studio.folderSupported
+                  ? "Mit freigegebenem Ordner"
+                  : "In der installierten App"
+              }}
+            </dd>
+            <dt>Originale empfangen</dt>
+            <dd>
+              {{
+                studio.folderSupported
+                  ? "Als Host mit freigegebenem Ordner"
+                  : "Als Host in der installierten App"
+              }}
+            </dd>
+          </dl>
+          <p
+            v-if="studio.browserRecordingBudget"
+            class="mt-1 text-xs text-muted-foreground"
+          >
+            {{ studio.browserRecordingBudget }}
           </p>
         </div>
 
@@ -352,12 +428,17 @@ const enter = () =>
             type="button"
             variant="ghost"
             size="sm"
-            :disabled="testing"
+            :disabled="testing || studio.output.busy"
             @click="testSpeaker"
             ><Volume2 aria-hidden="true" />{{
-              testing ? "Testton läuft …" : "Lautsprecher testen"
+              testing
+                ? "Testton läuft …"
+                : `Lautsprecher testen · ${outputName}`
             }}</Button
           >
+          <p v-if="speakerError" role="status" class="text-sm text-destructive">
+            {{ speakerError }}
+          </p>
           <Button
             v-if="studio.store"
             type="button"

@@ -179,7 +179,12 @@ impl Video {
     pub fn link_target_bps(&self) -> Option<u64> {
         let mut targets = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         targets.retain(|(_, _, at)| at.elapsed() < TARGET_FRESH);
-        targets.iter().map(|(_, bps, _)| *bps).min()
+        let total_video_and_audio_bps = 16_000_000;
+        targets
+            .iter()
+            .map(|(_, bps, _)| *bps)
+            .min()
+            .map(|weakest| weakest.min(total_video_and_audio_bps / targets.len() as u64))
     }
     /// Transport side (one call per link and stats tick). Public so adapter
     /// tests can stand in for a link; it grants or opens nothing.

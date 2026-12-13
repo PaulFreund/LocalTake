@@ -1,5 +1,6 @@
 import {
   CaptureManager,
+  profiles,
   type AdmitSource,
   type Quality,
 } from "../capture/manager.js";
@@ -52,6 +53,7 @@ import { DiagnosticLog, diagnosticBuild } from "./diagnostics.js";
 import { TelemetryUploader } from "./telemetry.js";
 import {
   qualitySchema,
+  sharedRecordingStatus,
   type Inventory,
   type RecordingStatus,
   type RoomState,
@@ -126,7 +128,16 @@ export class StudioRuntime extends EventTarget {
       !["recording", "finalizing"].includes(
         this.mesh.remotes.get(peerId)?.peer.recording?.state || "",
       ),
-    () => (this.mesh.paused ? 0 : 2_000_000),
+    (peerId) => {
+      if (this.mesh.paused) return 0;
+      const peer = this.mesh.remotes.get(peerId);
+      if (
+        (peer?.reception?.audioBufferMs ?? 0) > 160 ||
+        (peer?.stats.rtt ?? 0) > 300
+      )
+        return 96_000;
+      return 2_000_000;
+    },
   );
   readonly sync = new AutomaticSync(this.transfer, () => ({
     roomId: this.room.credentials?.roomId,
@@ -158,6 +169,37 @@ export class StudioRuntime extends EventTarget {
   storageRestoring = true;
   storageChoosing = false;
   browserStorage: BrowserStorageStatus | null = null;
+  private lastQuotaCheck = 0;
+  get browserRecordingBudget() {
+    const storage = this.browserStorage;
+    if (
+      this.storageKind !== "browser" ||
+      storage?.quota == null ||
+      storage.usage == null
+    )
+      return "";
+    const free = Math.max(0, storage.quota - storage.usage);
+    const seconds = this.recording?.elapsedSeconds ?? 0;
+    const committed =
+      this.recording?.status.sources.reduce(
+        (total, source) => total + source.bytes,
+        0,
+      ) ?? 0;
+    const nominal = this.sources.reduce((total, source) => {
+      if (source.kind === "audio")
+        return (
+          total +
+          (source.settings.sampleRate || 48_000) *
+            (source.settings.channelCount || 1) *
+            4
+        );
+      return total + profiles[this.quality].bitrate / 8;
+    }, 0);
+    const rate = seconds >= 10 && committed > 0 ? committed / seconds : nominal;
+    return rate > 0
+      ? `${(free / 1e9).toFixed(1)} GB frei · etwa ${Math.floor(free / rate / 60)} Min. Aufnahme`
+      : "";
+  }
   readonly folderSupported = typeof window.showDirectoryPicker === "function";
   readonly browserStorageSupported =
     BROWSER_STORAGE_ENABLED &&
@@ -227,6 +269,7 @@ export class StudioRuntime extends EventTarget {
     | null = null;
   private pendingGroupStop: {
     roomId: string;
+    serverEpoch: string | null;
     recordingId: string;
     commandId: string;
   } | null = null;
@@ -452,11 +495,6 @@ export class StudioRuntime extends EventTarget {
       )
     )
       return;
-    const label = (value?: string) =>
-      value
-        ?.replace(/\p{Cc}/gu, " ")
-        .trim()
-        .slice(0, 120) || undefined;
     const recent = [...this.mesh.remotes.values()]
       .filter(
         (remote) =>
@@ -488,15 +526,11 @@ export class StudioRuntime extends EventTarget {
         diag: {
           platform: "Web",
           version: diagnosticBuild()?.version.slice(0, 40),
-          mic: label(
-            this.capture.sources.find((source) => source.kind === "audio")
-              ?.label,
-          ),
-          camera: label(
-            this.capture.sources.find((source) => source.track === cameraTrack)
-              ?.label,
-          ),
-          output: label(this.output.device?.label ?? "Systemstandard"),
+          mic: this.capture.sources.some((source) => source.kind === "audio")
+            ? "Mikrofon"
+            : undefined,
+          camera: cameraTrack ? "Kamera" : undefined,
+          output: this.output.device ? "Audioausgabe" : "Systemstandard",
           rttMs: this.room.clock.recentRoundTripMs(now),
           sendKbps,
           peers: recent.flatMap((remote) =>
@@ -551,8 +585,8 @@ export class StudioRuntime extends EventTarget {
         probePassed: this.probePassed,
         probing: this.probing,
         probe: this.probeSnapshot(),
-        readinessError: this.readinessError,
-        sourceErrors: this.sourceErrors,
+        readinessError: Boolean(this.readinessError),
+        sourceErrors: Object.keys(this.sourceErrors),
         storageKind: this.storageKind,
         storageWritable: this.storageWritable,
         storageCleanupError: this.store?.cleanupError || "",
@@ -579,7 +613,7 @@ export class StudioRuntime extends EventTarget {
       },
       recording: recording
         ? {
-            ...recording.status,
+            ...sharedRecordingStatus(recording.status),
             performance: Object.fromEntries(recording.performance),
           }
         : null,
@@ -1863,11 +1897,10 @@ export class StudioRuntime extends EventTarget {
   }
   private resetRoomContext() {
     this.roomAccessRevision++;
-    this.room.leave();
+    this.closeRoomConnections();
     for (const transfer of this.transfer.transfers.values())
       if (!["done", "error"].includes(transfer.state))
         this.transfer.cancel(transfer.id);
-    this.mesh.close();
     this.chat = [];
     this.lastRecording = null;
     this.takeRecovery = null;
@@ -1882,6 +1915,11 @@ export class StudioRuntime extends EventTarget {
     this.showedUpload = false;
     void this.refreshSync().catch((error) => this.report(error));
     this.changed();
+  }
+  private closeRoomConnections() {
+    this.room.leave();
+    this.mesh.close();
+    this.capture.stopScreenShare();
   }
   private async restoreLinkedRoom() {
     const hash = location.hash;
@@ -1972,8 +2010,7 @@ export class StudioRuntime extends EventTarget {
     }
     clearTimeout(this.startTimer);
     this.pendingStart = false;
-    this.room.leave();
-    this.mesh.close();
+    this.closeRoomConnections();
     this.armed = false;
     localStorage.removeItem("localtake-session");
     this.roomLinkPending = false;
@@ -2086,6 +2123,10 @@ export class StudioRuntime extends EventTarget {
     this.changed();
   }
   async screen() {
+    if (!this.room.connected || !this.room.credentials)
+      throw new Error(
+        "Für die Bildschirmfreigabe zuerst einem Raum beitreten.",
+      );
     if (this.recording && this.recordScreen) {
       const current = this.capture.sources.find(
         (source) => source.kind === "screen",
@@ -2105,6 +2146,7 @@ export class StudioRuntime extends EventTarget {
         if (this.pendingGroupStop?.recordingId !== state.take.id) {
           this.pendingGroupStop = {
             roomId: state.roomId,
+            serverEpoch: this.room.serverEpoch,
             commandId: crypto.randomUUID(),
             recordingId: state.take.id,
           };
@@ -2139,7 +2181,7 @@ export class StudioRuntime extends EventTarget {
   }
   private sendGroupStop() {
     const stop = this.pendingGroupStop;
-    return stop
+    return stop && stop.serverEpoch === this.room.serverEpoch
       ? this.room.send({
           type: "record.stop",
           commandId: stop.commandId,
@@ -2382,12 +2424,17 @@ export class StudioRuntime extends EventTarget {
       if (pendingStop) {
         if (
           pendingStop.roomId !== message.state.roomId ||
+          pendingStop.serverEpoch !== this.room.serverEpoch ||
           take?.id !== pendingStop.recordingId ||
           !["preparing", "recording"].includes(take.phase)
         ) {
           this.pendingGroupStop = null;
-          if (take?.id === pendingStop.recordingId)
+          if (
+            take?.id === pendingStop.recordingId &&
+            ["stopping", "done", "cancelled"].includes(take.phase)
+          )
             this.notice = "Der Stopp für den Raum wurde bestätigt.";
+          else this.notice = "Der Stopp für den Raum blieb unbestätigt.";
         } else if (message.type === "welcome") {
           this.sendGroupStop();
         }
@@ -3128,6 +3175,18 @@ export class StudioRuntime extends EventTarget {
     this.maintenanceRunning = true;
     this.maintenanceStartedAt = Date.now();
     try {
+      if (
+        this.storageKind === "browser" &&
+        Date.now() - this.lastQuotaCheck >= 10_000
+      ) {
+        const selected = this.store;
+        this.lastQuotaCheck = Date.now();
+        const status = await browserStorageStatus();
+        if (this.store === selected && this.storageKind === "browser") {
+          this.browserStorage = status;
+          this.changed();
+        }
+      }
       if (this.store && !this.storageChoosing && !this.recording)
         void this.ensureDefaultSources().catch((error) => this.report(error));
       if (

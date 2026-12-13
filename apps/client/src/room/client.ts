@@ -1,6 +1,7 @@
 import {
   PROTOCOL_VERSION,
   liveDiagnosticsSchema,
+  sharedRecordingStatus,
   type ClientMessage,
   type Credentials,
   type LiveDiagnostics,
@@ -33,6 +34,12 @@ export class RoomClient extends EventTarget {
     { report: LiveDiagnostics; at: number; connectionId?: string }
   >();
   private socket: WebSocket | null = null;
+  private socketRevision = 0;
+  get transportRevision() {
+    return this.socketRevision;
+  }
+  private signalingSession = crypto.randomUUID();
+  private disconnectedAt: number | undefined;
   private retry = 0;
   private closed = true;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -214,6 +221,7 @@ export class RoomClient extends EventTarget {
     const socket = new WebSocket(url);
     const credentials = this.credentials;
     this.socket = socket;
+    this.socketRevision++;
     this.lastReplyAt = performance.now();
     this.connectTimer = setTimeout(() => {
       if (this.socket === socket && !this.connected) this.reconnect();
@@ -226,6 +234,7 @@ export class RoomClient extends EventTarget {
         type: "auth",
         version: PROTOCOL_VERSION,
         token: credentials.token,
+        signalingSession: this.signalingSession,
         name: this.name,
       });
     };
@@ -249,7 +258,12 @@ export class RoomClient extends EventTarget {
         this.remoteDiagnostics.clear();
         this.diagnostic("authenticated", {
           participantId: message.participantId,
+          reconnectMs:
+            this.disconnectedAt === undefined
+              ? undefined
+              : Math.round(performance.now() - this.disconnectedAt),
         });
+        this.disconnectedAt = undefined;
         this.connected = true;
         this.serverEpoch = message.serverEpoch;
         this.retry = 0;
@@ -317,7 +331,9 @@ export class RoomClient extends EventTarget {
       if (this.socket !== socket) return;
       this.lastClose = { at: new Date().toISOString(), code, reason, wasClean };
       this.diagnostic("socket.closed", this.lastClose);
+      this.disconnectedAt ??= performance.now();
       this.connected = false;
+      this.socketRevision++;
       clearTimeout(this.connectTimer);
       clearInterval(this.clockTimer);
       this.notify();
@@ -371,7 +387,8 @@ export class RoomClient extends EventTarget {
     const previous = this.socket;
     this.socket = null;
     this.connected = false;
-    previous?.close();
+    this.disconnectedAt ??= performance.now();
+    previous?.close(4000, "Signaling reconnect");
     this.notify();
     this.connect();
   }
@@ -381,7 +398,11 @@ export class RoomClient extends EventTarget {
         this.diagnostic("message.not_sent", { type: message.type });
       return false;
     }
-    this.socket.send(JSON.stringify(message));
+    const shared =
+      message.type === "record.status"
+        ? { ...message, status: sharedRecordingStatus(message.status) }
+        : message;
+    this.socket.send(JSON.stringify(shared));
     return true;
   }
   leave() {
@@ -394,10 +415,12 @@ export class RoomClient extends EventTarget {
     clearTimeout(this.connectTimer);
     const socket = this.socket;
     this.socket = null;
-    socket?.close();
+    socket?.close(1000, "Leave room");
+    this.signalingSession = crypto.randomUUID();
     this.connected = false;
     this.state = null;
     this.serverEpoch = null;
+    this.disconnectedAt = undefined;
     this.credentials = null;
     this.telemetryEnabled = false;
     this.diagnosticsSupported = false;

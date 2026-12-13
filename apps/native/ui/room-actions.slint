@@ -28,7 +28,7 @@ export component RoomActions inherits HorizontalLayout {
         record: root.can-prepare || root.can-stop;
         icon: root.phase == 1 ? @image-url("icons/loader-circle.svg") : root.can-stop ? @image-url("icons/square.svg") : @image-url("icons/circle.svg");
         label: root.phase == 1 ? (root.can-stop ? "Abbrechen" : "Vorbereitung …") : root.can-stop ? "Stoppen" : "Aufnehmen";
-        description: root.phase == 1 ? "Vorbereitung der Aufnahme abbrechen" : root.can-stop ? "Aufnahme für alle stoppen" : "Aufnahme vorbereiten und gemeinsam starten";
+        description: root.phase == 1 ? "Vorbereitung der Aufnahme abbrechen" : root.can-stop ? (root.guest || !root.connected ? "Lokale Aufnahme stoppen" : "Aufnahme für alle stoppen") : "Aufnahme vorbereiten und gemeinsam starten";
         width: root.narrow ? 68px : 88px;
         height: 60px;
         enabled: root.can-stop || root.can-prepare;

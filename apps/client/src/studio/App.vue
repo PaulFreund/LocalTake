@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useMediaQuery } from "@vueuse/core";
 import { Settings, Users, X } from "@lucide/vue";
 import { Button } from "@/ui/components/button";
@@ -51,7 +51,26 @@ const inRoom = computed(() => !!studio.value.room.credentials);
 // In the room the stage gets the full width; settings open on demand.
 // Lobby and studio show what is needed; settings open on demand.
 watch(inRoom, () => (sidebarOpen.value = false), { immediate: true });
-const openSettings = () => (sidebarOpen.value = true);
+let settingsInvoker: HTMLElement | null = null;
+const openSettings = (setOpenMobile: (open: boolean) => void) => {
+  settingsInvoker = document.activeElement as HTMLElement | null;
+  if (window.matchMedia("(max-width: 768px)").matches) setOpenMobile(true);
+  else {
+    sidebarOpen.value = true;
+    void nextTick(() =>
+      document
+        .querySelector<HTMLElement>(
+          "#setup button:enabled, #setup input:enabled",
+        )
+        ?.focus(),
+    );
+  }
+};
+const restoreSettingsFocus = (event: Event) => {
+  if (settingsInvoker?.isConnected) event.preventDefault();
+  settingsInvoker?.focus();
+  settingsInvoker = null;
+};
 // Chat arriving while the room panel is out of view marks the panel button.
 const seen = ref(0);
 watch(
@@ -69,7 +88,18 @@ const locked = computed(() => {
   );
 });
 // The archive is rescanned after every recording and received upload.
-const openLibrary = () => (tab.value = "library");
+function navigateTabs(event: KeyboardEvent) {
+  const views = ["studio", "library"] as const;
+  let next: (typeof views)[number];
+  if (event.key === "Home") next = "studio";
+  else if (event.key === "End") next = "library";
+  else if (event.key === "ArrowLeft" || event.key === "ArrowRight")
+    next = views[1 - views.indexOf(tab.value)]!;
+  else return;
+  event.preventDefault();
+  tab.value = next;
+  document.getElementById(`tab-${next}`)?.focus();
+}
 const sessionCount = () => studio.value.currentSession?.participants.length;
 const dismissNotice = () => {
   studio.value.notice = "";
@@ -81,10 +111,15 @@ const tabClass =
 
 <template>
   <SidebarProvider
+    v-slot="{ openMobile, setOpenMobile, toggleSidebar }"
     v-model:open="sidebarOpen"
     :style="{ '--sidebar-width': '20rem' }"
   >
-    <Sidebar id="setup" aria-label="Einstellungen">
+    <Sidebar
+      id="setup"
+      aria-label="Einstellungen"
+      @close-auto-focus="restoreSettingsFocus"
+    >
       <SetupPanel :locked="locked" />
     </Sidebar>
     <SidebarInset class="h-svh min-w-0 overflow-hidden">
@@ -96,9 +131,17 @@ const tabClass =
           class="px-1 text-sm font-semibold tracking-tight max-sm:hidden"
           >LocalTake</span
         >
-        <nav role="tablist" class="flex h-full items-stretch">
+        <nav
+          role="tablist"
+          aria-label="Ansicht"
+          class="flex h-full items-stretch"
+          @keydown="navigateTabs"
+        >
           <button
+            id="tab-studio"
             role="tab"
+            aria-controls="panel-studio"
+            :tabindex="tab === 'studio' ? 0 : -1"
             :aria-selected="tab === 'studio'"
             :class="tabClass"
             @click="tab = 'studio'"
@@ -106,10 +149,13 @@ const tabClass =
             Studio
           </button>
           <button
+            id="tab-library"
             role="tab"
+            aria-controls="panel-library"
+            :tabindex="tab === 'library' ? 0 : -1"
             :aria-selected="tab === 'library'"
             :class="tabClass"
-            @click="openLibrary"
+            @click="tab = 'library'"
           >
             Aufnahmen
             <span
@@ -132,8 +178,13 @@ const tabClass =
           variant="ghost"
           size="sm"
           aria-controls="setup"
-          :aria-expanded="sidebarOpen"
-          @click="sidebarOpen = !sidebarOpen"
+          aria-label="Einstellungen"
+          :aria-expanded="mobile ? openMobile : sidebarOpen"
+          @click="
+            (mobile ? openMobile : sidebarOpen)
+              ? toggleSidebar()
+              : openSettings(setOpenMobile)
+          "
           ><Settings aria-hidden="true" /><span class="max-sm:hidden"
             >Einstellungen</span
           ></Button
@@ -197,15 +248,31 @@ const tabClass =
       <div class="flex min-h-0 flex-1">
         <div class="flex min-w-0 flex-1 flex-col overflow-y-auto">
           <!-- Stays mounted: remote audio plays through the studio's video elements. -->
-          <LobbyView
-            v-if="tab === 'studio' && !inRoom"
-            @settings="openSettings"
-          />
-          <StudioView
-            v-show="tab === 'studio' && inRoom"
-            @settings="openSettings"
-          />
-          <LibraryView v-if="tab === 'library'" :locked="locked" />
+          <div
+            v-show="tab === 'studio'"
+            id="panel-studio"
+            role="tabpanel"
+            aria-labelledby="tab-studio"
+            class="flex min-h-0 flex-1 flex-col"
+          >
+            <LobbyView
+              v-if="tab === 'studio' && !inRoom"
+              @settings="openSettings(setOpenMobile)"
+            />
+            <StudioView
+              v-show="inRoom"
+              :active-view="tab === 'studio' && inRoom"
+              @settings="openSettings(setOpenMobile)"
+            />
+          </div>
+          <div
+            v-show="tab === 'library'"
+            id="panel-library"
+            role="tabpanel"
+            aria-labelledby="tab-library"
+          >
+            <LibraryView v-if="tab === 'library'" :locked="locked" />
+          </div>
         </div>
         <aside
           v-if="inRoom && wide"

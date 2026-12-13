@@ -428,6 +428,7 @@ impl Worker {
                     }
                     let mut mixer = Mixer::new();
                     let mut position = position::Timeline::default();
+                    let mut last_metrics = Instant::now();
                     audio.ready_on(revision, output.name().map(clean_output_label));
                     while !stopped.stopped() && audio.current(revision) {
                         let capacity = output.capacity();
@@ -457,6 +458,10 @@ impl Worker {
                         let now = Instant::now();
                         mixer.update(&audio, batches, now, count, |_, _, _| {});
                         let values = mixer.render_timed(now, count);
+                        if last_metrics.elapsed() >= Duration::from_secs(2) {
+                            last_metrics = now;
+                            audio.update_buffers(revision, mixer.peers.iter().map(|(id, peer)| peer.buffer.metrics(*id)).collect());
+                        }
                         if !audio.current(revision) || stopped.stopped() {
                             break;
                         }

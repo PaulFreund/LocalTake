@@ -39,15 +39,27 @@ pub struct State {
     pub written: Vec<Written>,
     /// Observed client-buffer read head, not a device/DAC position.
     pub head: Option<OutputHead>,
+    pub buffers: Vec<PlayoutBuffer>,
+}
+#[derive(Clone, Debug)]
+pub struct PlayoutBuffer {
+    pub peer: Uuid,
+    pub target_frames: usize,
+    pub queued_frames: usize,
+    pub underruns: u64,
+    pub concealed_frames: u64,
+    pub last_recovery: Option<std::time::Duration>,
 }
 impl State {
     fn clear_output(&mut self) {
         self.output_name = None;
         self.written.clear();
         self.head = None;
+        self.buffers.clear();
     }
     fn remove_peer_output(&mut self, peer: Uuid) {
         self.written.retain(|w| w.span.peer != peer);
+        self.buffers.retain(|buffer| buffer.peer != peer);
         if let Some(head) = &mut self.head {
             head.sources.retain(|p| p.peer != peer);
             if let Some(device) = &mut head.device {
@@ -110,6 +122,13 @@ pub struct Source {
     id: Uuid,
 }
 impl Audio {
+    pub fn update_buffers(&self, revision: u64, buffers: Vec<PlayoutBuffer>) {
+        let mut inner = self.0.inner.lock().unwrap();
+        if inner.state.revision == revision && inner.state.ready && buffers.len() <= PEERS {
+            inner.state.buffers = buffers;
+            self.0.changed.notify_one();
+        }
+    }
     fn create(offered: bool) -> Self {
         Self(Arc::new(Shared {
             offered,

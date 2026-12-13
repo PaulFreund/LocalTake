@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tungstenite::Error as WebSocketError;
+use tungstenite::{Error as WebSocketError, error::ProtocolError};
 
 pub const SEND_BYTES: usize = 256_000;
 // A room may retain 32 identities with 16 sources each. Its full state can be
@@ -208,9 +208,11 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
                         let code = match cause.downcast_ref::<WebSocketError>() {
                             Some(WebSocketError::Capacity(_)) => 1009,
                             Some(WebSocketError::Utf8(_)) => 1007,
+                            Some(WebSocketError::Io(_) | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => 1006,
                             _ => 1002,
                         };
-                        handle.close(code, ""); close_code = code;
+                        if code != 1006 { handle.close(code, ""); }
+                        close_code = code;
                         break;
                     }
                     None => break,
@@ -234,8 +236,16 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
                             continue;
                         }
                         Ok(message) => {
-                            if let Some(identity) = &identity { app.handle(identity, message, t2) }
-                            else { app.authenticate(&handle, &message).map(|id| { identity = Some(id); }) }
+                            if let Some(known) = identity.clone() {
+                                let lane = known.room_id.clone();
+                                app.room_work(Some(&lane), move |app| app.handle(&known, message, t2))
+                                    .await.and_then(|result| result)
+                            } else {
+                                let socket = handle.clone();
+                                let lane = app.authenticate_lane(&message);
+                                app.room_work(lane.as_deref(), move |app| app.authenticate(&socket, &message))
+                                    .await.and_then(|result| result).map(|id| { identity = Some(id); })
+                            }
                         }
                     }
                 };
@@ -259,7 +269,14 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
         identity.as_ref(),
     );
     if let Some(identity) = &identity {
-        app.disconnect(identity);
+        let identity = identity.clone();
+        let recoverable = matches!(close_code, 1006 | 4000);
+        let lane = identity.room_id.clone();
+        let _ = app
+            .room_work(Some(&lane), move |app| {
+                app.disconnect_transport(&identity, recoverable)
+            })
+            .await;
     }
     // A completed JoinHandle must not be polled twice.
     if !writer.is_finished() {

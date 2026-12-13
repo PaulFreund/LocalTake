@@ -219,6 +219,7 @@ fn failed_local_recorder_keeps_the_shared_host_stop_enabled_with_the_current_tak
                 role: "host".into(),
                 connected: true,
                 connection_id: Some(uuid::Uuid::new_v4()),
+                reconnecting: None,
                 ready: false,
                 archive_ready: false,
                 recording: None,

@@ -245,6 +245,19 @@ export async function sha256(bytes: ArrayBuffer): Promise<string> {
     .map((v) => v.toString(16).padStart(2, "0"))
     .join("");
 }
+export async function fileSha256(file: Blob) {
+  const hash = incrementalSha256.create();
+  const reader = file.stream().getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return bytesToHex(hash.digest());
+      hash.update(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 // Recorder workers own their paths for one take. Cache directory handles only;
 // file snapshots and durability checks always remain fresh. Bound retained IPC handles.
 class WriterDirectories {
@@ -1405,6 +1418,76 @@ export class LocalStore {
     );
     await writeImmutable(dir, name, bytes, undefined, auxiliaryPath.test(path));
   }
+  async receiveStream(
+    recording: RecordingMeta,
+    item: { path: string; bytes: number; hash: string },
+    data: ReadableStream<ArrayBuffer>,
+    signal: AbortSignal,
+  ) {
+    const parts = item.path.split("/");
+    const name = parts.pop()!;
+    if (!/^[a-zA-Z0-9_.-]+$/.test(name) || name === "." || name === "..")
+      throw new Error("Ungültiger Dateiname.");
+    const dir = await directory(
+      await this.participant(
+        recording.recordingId,
+        recording.participantId,
+        true,
+      ),
+      parts,
+      true,
+    );
+    const reader = data.getReader();
+    const cancel = () => {
+      void reader.cancel(signal.reason).catch(() => undefined);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      await withOriginalFileLock(dir, name, async () => {
+        signal.throwIfAborted();
+        const existing = await existingFile(dir, name);
+        if (
+          existing?.size &&
+          (existing.size !== item.bytes ||
+            (await fileSha256(existing)) !== item.hash)
+        )
+          throw new Error(
+            `Dateikonflikt: ${name}. Vorhandene Daten bleiben erhalten.`,
+          );
+        const handle = existing?.size
+          ? null
+          : await dir.getFileHandle(name, { create: true });
+        const writer = await handle?.createWritable();
+        const hash = incrementalSha256.create();
+        let length = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            length += value.byteLength;
+            if (length > item.bytes)
+              throw new Error("Datei ist größer als angekündigt.");
+            hash.update(new Uint8Array(value));
+            await writer?.write(value);
+          }
+          signal.throwIfAborted();
+          if (length !== item.bytes || bytesToHex(hash.digest()) !== item.hash)
+            throw new Error(
+              "Empfangene Datei hat eine falsche Länge oder Prüfsumme.",
+            );
+          await writer?.close();
+        } catch (error) {
+          await writer?.abort().catch(() => undefined);
+          throw error;
+        }
+      });
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+  }
   async auxiliary(recording: RecordingMeta): Promise<AuxiliaryFile[]> {
     const result: AuxiliaryFile[] = [];
     const base = await this.participant(
@@ -2300,3 +2383,5 @@ export class LocalStore {
     return changed;
   }
 }
+import { sha256 as incrementalSha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";

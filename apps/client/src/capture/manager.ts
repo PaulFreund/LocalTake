@@ -35,6 +35,8 @@ export class CaptureManager extends EventTarget {
     string,
     { node: MediaStreamAudioSourceNode; analyser: AnalyserNode }
   >();
+  private displayRequest?: AbortController;
+  private readonly admitting = new Set<CaptureSource>();
   micMuted = false;
   camMuted = false;
   selectedCamera: string | null = null;
@@ -276,32 +278,63 @@ export class CaptureManager extends EventTarget {
       settings: track.getSettings(),
     };
   }
+  stopScreenShare() {
+    this.displayRequest?.abort();
+    this.displayRequest = undefined;
+    for (const source of this.sources)
+      if (source.kind === "screen") this.remove(source.id);
+  }
   async screen(admit?: AdmitSource) {
-    const existing = this.sources.find((s) => s.kind === "screen");
-    if (existing) {
-      this.remove(existing.id);
-      return null;
-    }
+    const sharing = this.sources.some((source) => source.kind === "screen");
+    this.stopScreenShare();
+    if (sharing) return null;
     if (this.sources.length >= 16)
       throw new Error("Maximal 16 Quellen pro Teilnehmer.");
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 15, max: 30 } },
-      audio: false,
-    });
-    const track = stream.getVideoTracks()[0];
-    return this.register(
-      {
-        id: crypto.randomUUID(),
-        label: "Bildschirmfreigabe",
-        kind: "screen",
-        track,
-        stream,
-        settings: track.getSettings(),
-      },
-      undefined,
-      false,
-      admit,
-    );
+    const request = new AbortController();
+    this.displayRequest = request;
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 15, max: 30 } },
+        audio: false,
+      });
+      const stop = () => {
+        for (const track of stream.getTracks())
+          if (track.readyState !== "ended") track.stop();
+      };
+      if (request.signal.aborted) {
+        stop();
+        return null;
+      }
+      const track = stream.getVideoTracks()[0];
+      if (!track) {
+        stop();
+        throw new Error("Die Bildschirmfreigabe liefert kein Bild.");
+      }
+      request.signal.addEventListener("abort", stop, { once: true });
+      try {
+        return await this.register(
+          {
+            id: crypto.randomUUID(),
+            label: "Bildschirmfreigabe",
+            kind: "screen",
+            track,
+            stream,
+            settings: track.getSettings(),
+            cleanup: stop,
+          },
+          undefined,
+          false,
+          admit,
+        );
+      } finally {
+        request.signal.removeEventListener("abort", stop);
+      }
+    } catch (error) {
+      if (!request.signal.aborted) throw error;
+      return null;
+    } finally {
+      if (this.displayRequest === request) this.displayRequest = undefined;
+    }
   }
   updateTrackMute(source: CaptureSource) {
     source.track.enabled =
@@ -318,6 +351,7 @@ export class CaptureManager extends EventTarget {
   ) {
     let node: MediaStreamAudioSourceNode | undefined;
     let analyser: AnalyserNode | undefined;
+    this.admitting.add(source);
     try {
       this.updateTrackMute(source);
       if (source.kind === "audio") {
@@ -328,12 +362,17 @@ export class CaptureManager extends EventTarget {
         analyser.fftSize = 256;
         node.connect(analyser);
       }
+      this.updateTrackMute(source);
       if (admit) await admit(source, previous?.id);
+      if (source.track.readyState === "ended")
+        throw new DOMException("Die Quelle wurde beendet.", "AbortError");
     } catch (error) {
       node?.disconnect();
-      source.track.stop();
+      if (source.track.readyState !== "ended") source.track.stop();
       source.cleanup?.();
       throw error;
+    } finally {
+      this.admitting.delete(source);
     }
     this.updateTrackMute(source);
     if (previous) {
@@ -407,7 +446,7 @@ export class CaptureManager extends EventTarget {
   mute(kind: "audio" | "video", muted: boolean) {
     if (kind === "audio") this.micMuted = muted;
     else this.camMuted = muted;
-    for (const source of this.sources)
+    for (const source of [...this.sources, ...this.admitting])
       if (source.kind === kind) source.track.enabled = !muted;
     this.dispatchEvent(new Event("change"));
   }

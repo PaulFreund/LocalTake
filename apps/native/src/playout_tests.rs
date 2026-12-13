@@ -56,6 +56,24 @@ fn bounded_overflow_keeps_recent_pcm_and_supports_full_backend_quantum() {
     assert_eq!(b.len(), 0);
 }
 #[test]
+fn fine_reserve_keeps_low_jitter_near_the_minimum_and_still_raises_the_floor_on_loss() {
+    let mut timing = Timing {
+        jitter: 12., // 0.25 ms at 48 kHz
+        ..Timing::default()
+    };
+    assert_eq!(timing.target(), MIN_RESERVE);
+    timing.jitter = 48.;
+    assert_eq!(timing.target(), MIN_RESERVE + JITTER_STEP);
+    timing.underrun();
+    assert_eq!(timing.target(), MIN_RESERVE + JITTER_STEP + 2 * STEP);
+    timing.jitter = 0.;
+    for _ in 0..3 {
+        timing.played(MIN_RESERVE as f64, RATE as usize * FLOOR_DECAY_SECONDS);
+    }
+    assert_eq!(timing.target(), MIN_RESERVE);
+}
+
+#[test]
 fn timestamp_wrap_jitter_and_rebuffer_reserve_adapt_both_directions() {
     let now = Instant::now();
     let mut t = Timing::default();

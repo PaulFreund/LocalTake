@@ -22,6 +22,7 @@ pub(crate) fn room() -> RoomState {
             role: if i == 0 { "host" } else { "guest" }.into(),
             connected: true,
             connection_id: Some(Uuid::new_v4()),
+            reconnecting: None,
             ready: false,
             archive_ready: false,
             recording: None,

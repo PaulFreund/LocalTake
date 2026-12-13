@@ -273,10 +273,14 @@ async fn create_room(State(state): State<Arc<HttpState>>, request: Request) -> R
     let app = &state.coordinator;
     let room_id = Uuid::new_v4().to_string();
     let participant_id = Uuid::new_v4().to_string();
-    let created = {
-        let mut rooms = app.rooms.lock().unwrap();
-        app.room(&mut rooms, &room_id, Some(&room_name)).map(|_| ())
-    };
+    let id = room_id.clone();
+    let name = room_name.clone();
+    let created = app
+        .room_work(Some(&room_id), move |app| {
+            app.with_room(&id, Some(&name), |_| ())
+        })
+        .await
+        .and_then(|result| result);
     if let Err(reason) = created {
         app.connection_log(
             "http.error",
@@ -313,16 +317,19 @@ async fn join_room(State(state): State<Arc<HttpState>>, request: Request) -> Res
         Ok(c) => c,
         Err(_) => return error(401, "Einladung ungültig oder abgelaufen."),
     };
-    let room_name = {
-        let mut rooms = app.rooms.lock().unwrap();
-        let room = match app.room(&mut rooms, &claims.room_id, claims.room_name.as_deref()) {
-            Ok(r) => r,
-            Err(_) => return error(401, "Einladung ungültig oder abgelaufen."),
-        };
-        if room.connected() >= app.config.max_participants {
-            return error(409, "Der Raum ist voll (maximal vier Teilnehmer).");
-        }
-        room.name.clone()
+    let id = claims.room_id.clone();
+    let name = claims.room_name.clone();
+    let room_name = match app
+        .room_work(Some(&claims.room_id), move |app| {
+            app.with_room(&id, name.as_deref(), |room| {
+                (room.connected() < app.config.max_participants).then(|| room.name.clone())
+            })
+        })
+        .await
+    {
+        Ok(Ok(Some(name))) => name,
+        Ok(Ok(None)) => return error(409, "Der Raum ist voll (maximal vier Teilnehmer)."),
+        _ => return error(401, "Einladung ungültig oder abgelaufen."),
     };
     let participant_id = Uuid::new_v4().to_string();
     response(

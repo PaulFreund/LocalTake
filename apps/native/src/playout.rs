@@ -21,6 +21,8 @@ const MIN_RESERVE: usize = 1440;
 const JITTER_FACTOR: f64 = 3.;
 const MAX_RESERVE: usize = 5760;
 const STEP: usize = 480;
+const JITTER_STEP: usize = 120;
+const JITTER_DEADBAND: f64 = 48.;
 /// At most 0.2 % (3.5 cents, inaudible for speech): drains 2 ms of surplus
 /// delay per second. 0.1 % left an underrun's extra reserve for minutes (03.12.).
 const MAX_RATIO_DELTA: f64 = 0.002;
@@ -64,7 +66,8 @@ impl Timing {
         self.arrival = Some((timestamp, at));
     }
     fn target(&self) -> usize {
-        (((MIN_RESERVE as f64 + JITTER_FACTOR * self.jitter) / STEP as f64).ceil() as usize * STEP)
+        let jitter_reserve = (JITTER_FACTOR * self.jitter - JITTER_DEADBAND).max(0.);
+        (MIN_RESERVE + (jitter_reserve / JITTER_STEP as f64).ceil() as usize * JITTER_STEP)
             .clamp(MIN_RESERVE, MAX_RESERVE)
             .max(self.floor)
     }
@@ -97,6 +100,10 @@ pub(super) struct Buffer {
     position: f64,
     playing: bool,
     timing: Timing,
+    underruns: u64,
+    concealed: u64,
+    interrupted: Option<Instant>,
+    last_recovery: Option<std::time::Duration>,
 }
 impl Default for Buffer {
     fn default() -> Self {
@@ -106,6 +113,10 @@ impl Default for Buffer {
             position: HISTORY as f64,
             playing: false,
             timing: Timing::default(),
+            underruns: 0,
+            concealed: 0,
+            interrupted: None,
+            last_recovery: None,
         }
     }
 }
@@ -151,7 +162,7 @@ impl Buffer {
             self.discard(expired);
             self.rebuffer();
             if self.values.is_empty() {
-                *self = Self::default();
+                self.timing = Timing::default();
             }
         }
     }
@@ -171,7 +182,9 @@ impl Buffer {
         }
     }
     pub(super) fn push_concealed(&mut self, values: &[f32], timestamp: u32, received: Instant) {
-        self.append(values, timestamp, received, None);
+        if self.append(values, timestamp, received, None) {
+            self.concealed = self.concealed.saturating_add(values.len() as u64);
+        }
     }
     fn append(
         &mut self,
@@ -252,6 +265,9 @@ impl Buffer {
                 return None;
             }
             self.playing = true;
+            if let Some(since) = self.interrupted.take() {
+                self.last_recovery = now.checked_duration_since(since);
+            }
         }
         let ratio = self.timing.ratio;
         let (required, consumed) = self.quantum_frames(count);
@@ -259,6 +275,8 @@ impl Buffer {
             self.playing = false;
             self.position = HISTORY as f64;
             self.timing.underrun();
+            self.underruns = self.underruns.saturating_add(1);
+            self.interrupted = Some(now);
             return None;
         }
         static KERNEL: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
@@ -287,6 +305,17 @@ impl Buffer {
         self.timing
             .played(self.values.len() as f64 - self.position, count);
         window
+    }
+
+    pub(super) fn metrics(&self, peer: uuid::Uuid) -> super::port::PlayoutBuffer {
+        super::port::PlayoutBuffer {
+            peer,
+            target_frames: self.timing.target(),
+            queued_frames: self.values.len().saturating_sub(self.position as usize),
+            underruns: self.underruns,
+            concealed_frames: self.concealed,
+            last_recovery: self.last_recovery,
+        }
     }
 }
 

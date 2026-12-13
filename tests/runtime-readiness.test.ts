@@ -354,7 +354,7 @@ it("keeps the Web output choice made while an older device inventory was pending
   expect([player.sink, newcomer.sink]).toEqual(["", ""]);
 });
 
-it("reports the selected camera label in the host diagnostics", async () => {
+it("reports camera presence in host diagnostics without a hardware label", async () => {
   const f = await groupStart();
   const peers = f.studio.room.state!.peers;
   const self = peers.find((peer) => peer.id === f.own)!;
@@ -387,7 +387,7 @@ it("reports the selected camera label in the host diagnostics", async () => {
   expect(f.send).toHaveBeenCalledWith(
     expect.objectContaining({
       type: "diag",
-      diag: expect.objectContaining({ camera: "Kamera B" }),
+      diag: expect.objectContaining({ camera: "Kamera" }),
     }),
   );
 });

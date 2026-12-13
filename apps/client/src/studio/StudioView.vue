@@ -61,6 +61,21 @@ import {
 } from "./state";
 
 const dev = import.meta.env.DEV;
+const props = defineProps<{ activeView: boolean }>();
+const shortcutStorageKey = "localtake-studio-shortcuts";
+const shortcutsEnabled = ref(true);
+try {
+  shortcutsEnabled.value = localStorage.getItem(shortcutStorageKey) !== "off";
+} catch {
+  // Storage may be disabled in private browsing.
+}
+watch(shortcutsEnabled, (enabled) => {
+  try {
+    localStorage.setItem(shortcutStorageKey, enabled ? "on" : "off");
+  } catch {
+    // Keep the setting for this page.
+  }
+});
 const localCamera = computed(() =>
   studio.value.capture.sources.find(
     (s) => s.id === studio.value.capture.selectedCamera,
@@ -111,10 +126,20 @@ const markerButtons = computed(() =>
 // Desktop shortcuts like the native studio: M microphone, V camera, 1/2 view.
 // Typing in a field or with a modifier never triggers them.
 const shortcut = (event: KeyboardEvent) => {
-  if (event.repeat) return;
+  if (
+    !props.activeView ||
+    !shortcutsEnabled.value ||
+    event.repeat ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    document.querySelector('[role="dialog"][data-state="open"], dialog[open]')
+  )
+    return;
   const target = event.target as HTMLElement | null;
   if (
-    target?.closest("input, textarea, select, [contenteditable], [role=menu]")
+    target?.closest(
+      "input, textarea, select, [contenteditable], [role=menu], [role=tablist]",
+    )
   )
     return;
   // Marker shortcuts (Paul 04.12.) may use Strg/Alt/Umschalt.
@@ -142,7 +167,7 @@ let calmTimer: ReturnType<typeof setTimeout> | undefined;
 const wake = () => {
   calm.value = false;
   clearTimeout(calmTimer);
-  if (studio.value.recording)
+  if (studio.value.recording && !narrow.value)
     calmTimer = setTimeout(
       () => (calm.value = !!studio.value.recording && !failedSources.value.length),
       4000,
@@ -233,8 +258,43 @@ const preparing = computed(
 );
 const active = computed(
   () =>
-    !preparing.value && (!!studio.value.recording || studio.value.groupActive),
+    !preparing.value &&
+    studio.value.room.state?.take?.phase !== "stopping" &&
+    (!!studio.value.recording ||
+      (studio.value.isHost && studio.value.groupActive)),
 );
+const ownTracks = computed(() => {
+  const recording = studio.value.recording;
+  if (recording?.status.state !== "recording") return [];
+  return recording.status.sources.filter(
+    (source) =>
+      source.state === "recording" &&
+      source.capturedSeconds > 0 &&
+      recording.hasSource(source.trackId),
+  );
+});
+const ownRecordingStatus = computed(() => {
+  const s = studio.value;
+  if (s.recording?.status.state === "finalizing")
+    return "Eigene Originale werden gesichert.";
+  if (ownTracks.value.length) {
+    return ownTracks.value.every((source) => source.kind === "audio")
+      ? "Eigene Aufnahme läuft · nur Ton"
+      : "Eigene Aufnahme läuft";
+  }
+  if (s.recording && !preparing.value)
+    return "Keine eigene Aufnahmespur aktiv.";
+  if (takeRecording.value) {
+    const reason =
+      s.room.state?.take?.excluded?.[s.room.credentials?.participantId ?? ""];
+    return reason
+      ? `Raum nimmt auf · du nicht. ${reason}`
+      : "Raum nimmt auf · du nicht.";
+  }
+  if (s.room.state?.take?.phase === "stopping")
+    return "Der Raum sichert Originale.";
+  return "";
+});
 const blocked = computed(() => {
   return studio.value.startBlocked;
 });
@@ -477,15 +537,13 @@ const pill =
     <!-- One status line, then one control bar: record left, leave right. -->
     <p
       class="flex min-h-6 items-center justify-center gap-2 text-center text-sm"
-      role="status"
-      aria-live="polite"
     >
       <span
         class="size-2 shrink-0 rounded-full"
         :class="
           failedSources.length
             ? 'bg-red-500'
-            : studio.recording && !preparing
+            : ownTracks.length
               ? 'animate-pulse bg-red-500'
               : blocked || studio.interruptedTake
                 ? 'bg-amber-500'
@@ -493,7 +551,8 @@ const pill =
         "
         aria-hidden="true"
       />
-      <span v-if="studio.recording && !preparing" class="tabular-nums">
+      <span v-if="studio.recording && ownTracks.length" class="tabular-nums">
+        <span>{{ ownRecordingStatus }} · </span>
         <span class="font-mono">{{
           duration(studio.recording.elapsedSeconds)
         }}</span>
@@ -509,6 +568,9 @@ const pill =
           {{ duration(studio.recording.savedThroughSeconds)
           }}{{ failedSources.length ? " · Spur ausgefallen" : "" }}</span
         >
+      </span>
+      <span v-else-if="ownRecordingStatus && !studio.interruptedTake">
+        {{ ownRecordingStatus }}
       </span>
       <span v-else-if="preparing" class="text-muted-foreground">{{
         studio.room.state?.take?.phase === "preparing"
@@ -577,6 +639,37 @@ const pill =
       />
       <span v-else class="text-muted-foreground">Bereit zur Aufnahme</span>
     </p>
+    <span role="status" class="sr-only">{{ ownRecordingStatus }}</span>
+    <p
+      v-if="
+        ownTracks.length && (studio.capture.micMuted || studio.capture.camMuted)
+      "
+      class="text-center text-xs text-muted-foreground"
+    >
+      {{
+        [
+          studio.capture.micMuted && "Originalton stumm",
+          studio.capture.camMuted && "Originalbild schwarz",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      }}
+    </p>
+    <p
+      v-if="studio.browserRecordingBudget"
+      class="text-center text-xs text-muted-foreground"
+    >
+      {{ studio.browserRecordingBudget }}
+    </p>
+    <p
+      v-if="
+        studio.room.state?.take?.phase === 'done' &&
+        studio.room.state.take.reason
+      "
+      class="mx-auto max-w-4xl px-2 text-center text-xs text-muted-foreground"
+    >
+      {{ studio.room.state.take.reason }}
+    </p>
     <p
       v-if="takeRecording && studio.takeMarkers.length"
       class="mx-auto max-w-4xl truncate px-2 text-center text-xs text-muted-foreground"
@@ -584,12 +677,17 @@ const pill =
       Marker: {{ markerSummary(studio.takeMarkers) }}
     </p>
     <div
-      class="mx-auto flex w-full max-w-4xl items-end justify-center gap-1 pb-[max(0px,env(safe-area-inset-bottom))] transition-opacity duration-300"
-      :class="{ 'pointer-events-none opacity-0': calm }"
+      class="mx-auto flex w-full max-w-4xl flex-wrap items-end justify-center gap-1 pb-[max(0px,env(safe-area-inset-bottom))] transition-opacity duration-300"
+      :class="{ 'pointer-events-none opacity-0': calm && !narrow }"
       role="toolbar"
       aria-label="Steuerleiste"
     >
       <ControlButton
+        v-if="
+          (studio.isHost || !studio.room.credentials || !!studio.recording) &&
+          studio.room.state?.take?.phase !== 'stopping' &&
+          studio.recording?.status.state !== 'finalizing'
+        "
         record
         :label="
           preparing
@@ -625,7 +723,7 @@ const pill =
         <Square v-else-if="active" fill="currentColor" aria-hidden="true" />
         <Circle v-else fill="currentColor" aria-hidden="true" />
       </ControlButton>
-      <span class="w-2 shrink-0 sm:w-4" aria-hidden="true" />
+      <span class="hidden w-4 shrink-0 sm:block" aria-hidden="true" />
       <template v-if="takeRecording">
         <ControlButton
           v-for="marker in markerButtons"
@@ -690,6 +788,11 @@ const pill =
           </DropdownMenu>
         </template>
       </ControlButton>
+      <span class="sr-only">
+        Mikrofon live und im Original
+        {{ studio.capture.micMuted ? "stumm" : "an" }}. Kamera live und im
+        Original {{ studio.capture.camMuted ? "aus" : "an" }}.
+      </span>
       <ControlButton
         :label="studio.capture.camMuted ? 'Kamera aus' : 'Kamera'"
         :description="
@@ -781,13 +884,22 @@ const pill =
             @select="fillTiles = !fillTiles"
             >Kamerabilder füllen</DropdownMenuCheckboxItem
           >
+          <DropdownMenuCheckboxItem
+            :model-value="shortcutsEnabled"
+            @select="shortcutsEnabled = !shortcutsEnabled"
+            >Tastenkürzel im Studio</DropdownMenuCheckboxItem
+          >
           <DropdownMenuSeparator />
           <DropdownMenuLabel>Liveübertragung</DropdownMenuLabel>
           <DropdownMenuCheckboxItem
             :model-value="studio.mesh.paused"
+            :disabled="studio.mesh.pausing"
             @select="act(() => studio.pauseLive())"
-            >Liveübertragung pausieren (Aufnahme läuft
-            weiter)</DropdownMenuCheckboxItem
+            >{{
+              studio.mesh.pausing
+                ? "Liveübertragung wird umgeschaltet …"
+                : "Liveübertragung pausieren (Aufnahme läuft weiter)"
+            }}</DropdownMenuCheckboxItem
           >
           <DropdownMenuCheckboxItem
             :model-value="studio.mesh.economyVideo"
@@ -806,7 +918,7 @@ const pill =
           </template>
         </DropdownMenuContent>
       </DropdownMenu>
-      <span class="w-4 shrink-0 sm:w-8" aria-hidden="true" />
+      <span class="hidden w-8 shrink-0 sm:block" aria-hidden="true" />
       <ControlButton
         v-if="studio.room.credentials"
         danger

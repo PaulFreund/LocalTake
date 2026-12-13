@@ -24,10 +24,17 @@ class Connection {
   constructor(readonly configuration: RTCConfiguration) {}
   signalingState = "stable";
   connectionState = "new";
+  iceConnectionState = "new";
   remoteDescription: RTCSessionDescriptionInit | null = null;
   localDescription: RTCSessionDescriptionInit | null = null;
   restartIce = vi.fn();
-  setConfiguration = vi.fn();
+  getConfiguration() {
+    return this.configuration;
+  }
+  setConfiguration = vi.fn((configuration: RTCConfiguration) => {
+    if (configuration.bundlePolicy !== this.configuration.bundlePolicy)
+      throw new DOMException("Cannot change bundle policy", "InvalidModificationError");
+  });
   private nextSlot = 0;
   slots = ["audio", "video", "video"].map((kind) => ({
     receiver: { track: { kind } },
@@ -53,6 +60,63 @@ class Connection {
     this.connectionState = "closed";
   }
 }
+it("keeps a healthy peer during a short signaling outage in the same generation", async () => {
+  const { room, publish } = connectionFixture();
+  const state = {
+    ...room.state,
+    peers: [peer, { ...peer, id: selfId, connectionId: "self-generation" }],
+  };
+  const welcome = () =>
+    publish({
+      type: "welcome",
+      participantId: selfId,
+      state,
+      iceServers: [],
+      serverEpoch: "unchanged-epoch",
+    });
+  welcome();
+  await vi.waitFor(() => expect(mesh.remotes.has(peer.id)).toBe(true));
+  const original = mesh.remotes.get(peer.id)!;
+  const pc = original.pc as unknown as Connection;
+  pc.iceConnectionState = pc.connectionState = "connected";
+  const audioTrack = {} as MediaStreamTrack;
+  Object.assign(mesh.capture, { audioTrack });
+  const replaceTrack = vi.fn(async (_track: MediaStreamTrack | null) => {});
+  original.senders.audio = { replaceTrack } as unknown as RTCRtpSender;
+
+  room.connected = false;
+  room.dispatchEvent(new Event("change"));
+  await vi.waitFor(() => expect(replaceTrack).toHaveBeenLastCalledWith(null));
+  expect(mesh.remotes.get(peer.id)).toBe(original);
+  room.connected = true;
+  welcome();
+  await vi.waitFor(() => expect(replaceTrack).toHaveBeenLastCalledWith(audioTrack));
+  expect(mesh.remotes.get(peer.id)).toBe(original);
+
+  publish({
+    type: "room.state",
+    state: {
+      ...state,
+      peers: [
+        { ...peer, connected: false, reconnecting: true },
+        state.peers[1],
+      ],
+    },
+  });
+  await vi.waitFor(() => expect(original.peer.connected).toBe(false));
+  expect(mesh.remotes.get(peer.id)).toBe(original);
+  welcome();
+  await vi.waitFor(() => expect(original.peer.connected).toBe(true));
+  expect(mesh.remotes.get(peer.id)).toBe(original);
+  publish({
+    type: "room.state",
+    state: {
+      ...state,
+      peers: [{ ...peer, connectionId: "next-generation" }, state.peers[1]],
+    },
+  });
+  await vi.waitFor(() => expect(mesh.remotes.get(peer.id)).not.toBe(original));
+});
 let mesh: LiveMesh;
 afterEach(() => {
   mesh?.dispose();
@@ -180,6 +244,52 @@ it("applies the chosen live limit when resuming a paused camera", async () => {
       ],
     }),
   );
+});
+
+it("pauses each sender independently and closes a connection whose sender cannot detach", async () => {
+  const { room, publish } = connectionFixture();
+  const second = { ...peer, id: "00000000-0000-4000-a000-000000000002" };
+  const state = { ...room.state, peers: [peer, second] };
+  room.state = state;
+  publish({ type: "room.state", state });
+  await vi.waitFor(() => expect(mesh.remotes.size).toBe(2));
+  const firstRemote = mesh.remotes.get(peer.id)!;
+  const secondRemote = mesh.remotes.get(second.id)!;
+  const broken = vi.fn(async () => {
+    throw new DOMException("Sender closed", "InvalidStateError");
+  });
+  const firstVideo = vi.fn(async () => {}),
+    firstDisplay = vi.fn(async () => {}),
+    secondAudio = vi.fn(async () => {}),
+    secondVideo = vi.fn(async () => {}),
+    secondDisplay = vi.fn(async () => {});
+  firstRemote.senders = {
+    audio: { replaceTrack: broken },
+    video: { replaceTrack: firstVideo },
+    screen: { replaceTrack: firstDisplay },
+  } as unknown as typeof firstRemote.senders;
+  secondRemote.senders = {
+    audio: { replaceTrack: secondAudio },
+    video: { replaceTrack: secondVideo },
+    screen: { replaceTrack: secondDisplay },
+  } as unknown as typeof secondRemote.senders;
+  const pausing = mesh.pause(true);
+  expect(mesh.paused).toBe(false);
+  expect(mesh.pausing).toBe(true);
+  await pausing;
+  for (const replaceTrack of [
+    broken,
+    firstVideo,
+    firstDisplay,
+    secondAudio,
+    secondVideo,
+    secondDisplay,
+  ])
+    expect(replaceTrack).toHaveBeenCalledWith(null);
+  expect(firstRemote.pc.signalingState).toBe("closed");
+  expect(mesh.remotes.get(second.id)).toBe(secondRemote);
+  expect(mesh.paused).toBe(true);
+  expect(mesh.pausing).toBe(false);
 });
 
 // Up to the source on a good link, never above the native receive bound.
@@ -396,6 +506,7 @@ it("forces relay routes from welcome and preserves the policy when rebuilding", 
   expect(mesh.remotes.get(peer.id)!.pc.setConfiguration).toHaveBeenCalledWith({
     iceServers,
     iceTransportPolicy: "relay",
+    bundlePolicy: "max-bundle",
   });
   mesh.retry();
   await vi.waitFor(() =>

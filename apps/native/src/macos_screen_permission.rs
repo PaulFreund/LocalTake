@@ -1,6 +1,4 @@
-//! macOS screen recording permission, asked up front from the lobby together
-//! with camera and microphone. Only the system permission state; no capture
-//! starts here and no screen is chosen or shared.
+//! Permission for the explicit macOS screen capture control.
 use super::StudioWindow;
 use slint::ComponentHandle;
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -38,11 +36,6 @@ pub(crate) fn bind(app: &StudioWindow) -> ScreenPermission {
         if let Some(app) = weak.upgrade() {
             let now = granted();
             app.set_screen_permission_granted(now);
-            // macOS applies a new screen recording grant only to a restarted
-            // app; once asked, it no longer holds up the lobby hint.
-            if !now {
-                app.set_screen_permission_required(false);
-            }
         }
     });
     // The grant is made in the system settings; pick it up without a click.

@@ -169,6 +169,14 @@ pub(crate) mod os {
             descriptions: *const PacketDescription,
         ) -> i32;
         pub fn AudioQueueStart(queue: *mut Queue, at: *const Timestamp) -> i32;
+        pub fn AudioQueueCreateTimeline(queue: *mut Queue, timeline: *mut *mut c_void) -> i32;
+        pub fn AudioQueueGetCurrentTime(
+            queue: *mut Queue,
+            timeline: *mut c_void,
+            timestamp: *mut Timestamp,
+            discontinuity: *mut u8,
+        ) -> i32;
+        pub fn AudioQueueDisposeTimeline(queue: *mut Queue, timeline: *mut c_void) -> i32;
         pub fn AudioQueueStop(queue: *mut Queue, immediate: u8) -> i32;
         pub fn AudioQueueDispose(queue: *mut Queue, immediate: u8) -> i32;
     }

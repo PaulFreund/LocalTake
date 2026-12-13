@@ -156,6 +156,11 @@ async function committed(
   status.segments++;
   status.bytes += receipt.byteLength;
   status.savedSeconds += duration / 1e6;
+  const startMs = init.track.localStartMs + start / 1000;
+  host.postMessage({
+    type: "committed-media",
+    interval: { startMs, endMs: startMs + duration / 1000 },
+  });
   savedThroughSeconds = (start + duration) / 1e6;
   notify();
 }

@@ -14,7 +14,10 @@ use ::rtc::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -78,6 +81,7 @@ struct Remote {
     pending: Vec<(Uuid, RTCIceCandidateInit)>,
     sender: mpsc::Sender<Input>,
     stop: watch::Sender<bool>,
+    media_admitted: Arc<AtomicBool>,
     task: JoinHandle<()>,
     state: String,
     control: bool,
@@ -110,6 +114,8 @@ pub(crate) struct Mesh {
     video: crate::incoming_video::Video,
     received_screen: crate::incoming_screen::Screen,
     clock: crate::outgoing_timing::Clock,
+    local_generation: Option<(String, Uuid)>,
+    reconnect_deadline: Option<tokio::time::Instant>,
     #[cfg(feature = "originals")]
     archive: Option<Arc<crate::originals::Archive>>,
     #[cfg(feature = "originals")]
@@ -120,6 +126,51 @@ pub(crate) struct Mesh {
     send_to: Option<Uuid>,
 }
 impl Mesh {
+    pub(crate) fn signaling_lost(&mut self) {
+        self.reconnect_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(3));
+        for remote in self.peers.values() {
+            remote.media_admitted.store(false, Ordering::Release);
+            #[cfg(feature = "originals")]
+            remote
+                .access
+                .send_replace(crate::archive_session::Access::new(false));
+        }
+    }
+
+    pub(crate) fn reconnect_deadline(&self) -> Option<tokio::time::Instant> {
+        self.reconnect_deadline
+    }
+
+    pub(crate) async fn signaling_restored(&mut self, room: &RoomState, epoch: &str) {
+        let next = room
+            .peers
+            .iter()
+            .find(|peer| peer.id == self.own && peer.connected)
+            .and_then(|peer| peer.connection_id)
+            .map(|connection| (epoch.to_owned(), connection));
+        let valid = next.is_some()
+            && self.local_generation == next
+            && self
+                .reconnect_deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+            && !*self.overflow.borrow();
+        if valid {
+            let failed: Vec<_> = self
+                .peers
+                .iter()
+                .filter(|(_, peer)| peer.state != "connected")
+                .map(|(id, _)| *id)
+                .collect();
+            for id in failed {
+                self.remove(id).await;
+            }
+        } else {
+            self.close().await;
+        }
+        self.local_generation = next;
+        self.reconnect_deadline = None;
+    }
     fn media(&self) -> Capabilities {
         Capabilities {
             camera: self.camera.offered(),
@@ -170,6 +221,8 @@ impl Mesh {
             video: crate::incoming_video::Video::default(),
             received_screen: crate::incoming_screen::Screen::default(),
             clock,
+            local_generation: None,
+            reconnect_deadline: None,
             #[cfg(feature = "originals")]
             archive: None,
             #[cfg(feature = "originals")]
@@ -284,6 +337,12 @@ impl Mesh {
     }
     pub(crate) async fn sync(&mut self, room: &RoomState) -> Result<(), Error> {
         let peers = &room.peers;
+        for (id, remote) in &self.peers {
+            let allowed = peers.iter().any(|peer| {
+                peer.id == *id && peer.connected && peer.connection_id == Some(remote.connection)
+            });
+            remote.media_admitted.store(allowed, Ordering::Release);
+        }
         #[cfg(feature = "originals")]
         {
             self.receive_from = peers
@@ -327,6 +386,20 @@ impl Mesh {
         if wanted.len() > 3 {
             return Err(Error::Protocol);
         }
+        for peer in peers
+            .iter()
+            .filter(|peer| !peer.connected && peer.reconnecting == Some(true))
+        {
+            if wanted.len() == 3 {
+                break;
+            }
+            if let Some(remote) = self.peers.get(&peer.id)
+                && peer.connection_id == Some(remote.connection)
+                && remote.state == "connected"
+            {
+                wanted.insert(peer.id, remote.connection);
+            }
+        }
         let removed: Vec<_> = self
             .peers
             .iter()
@@ -358,6 +431,8 @@ impl Mesh {
         let link = adopted.or_else(|| offerer.then(Uuid::new_v4));
         let (sender, input) = mpsc::channel(16);
         let (stop, stopped) = watch::channel(false);
+        let media_admitted = Arc::new(AtomicBool::new(true));
+        let send_media = media_admitted.clone();
         let lifetime = stop.clone();
         let events = self.sender.clone();
         let overflow = self.overflow_sender.clone();
@@ -415,6 +490,7 @@ impl Mesh {
                 clock,
                 media,
                 peer,
+                send_media,
                 #[cfg(feature = "originals")]
                 archive,
                 #[cfg(feature = "originals")]
@@ -436,6 +512,7 @@ impl Mesh {
                 pending: Vec::new(),
                 sender,
                 stop,
+                media_admitted,
                 task,
                 state: "connecting".into(),
                 control: false,
@@ -457,6 +534,7 @@ impl Mesh {
     }
     async fn remove(&mut self, peer: Uuid) {
         if let Some(remote) = self.peers.remove(&peer) {
+            remote.media_admitted.store(false, Ordering::Release);
             remote.stop.send_replace(true);
             // No abort: the worker owns the driver and all channel workers.
             if remote.task.await.is_err() {
@@ -711,6 +789,7 @@ impl Mesh {
         // Signal all peers first, then await each. No callback from this mesh
         // reaches a later socket generation, and no lease is released early.
         for remote in self.peers.values() {
+            remote.media_admitted.store(false, Ordering::Release);
             remote.stop.send_replace(true);
         }
         let ids: Vec<_> = self.peers.keys().copied().collect();
@@ -718,6 +797,8 @@ impl Mesh {
             self.remove(id).await;
         }
         self.publish();
+        self.reconnect_deadline = None;
+        self.overflow_sender.send_replace(false);
     }
 }
 
@@ -795,6 +876,7 @@ async fn transport(
     clock: crate::outgoing_timing::Clock,
     media: Capabilities,
     peer: Uuid,
+    send_media: Arc<AtomicBool>,
     #[cfg(feature = "originals")] archive: Option<Arc<crate::originals::Archive>>,
     #[cfg(feature = "originals")] context: crate::original_transfer::ReceiveContext,
     #[cfg(feature = "originals")] access: watch::Receiver<crate::archive_session::Access>,
@@ -1013,19 +1095,19 @@ async fn transport(
                             connected = true;
                             if audio_enabled && !audio_started {
                                 let slot = link.slots().map_err(|_| ())?[0].clone();
-                                audio_worker = Some(tokio::spawn(crate::live_audio_rtp::send(audio.clone(), slot, outputs[0].clone(), timing.tracks[0].ok_or(())?)));
+                                audio_worker = Some(tokio::spawn(crate::live_audio_rtp::send(audio.clone(), slot, outputs[0].clone(), timing.tracks[0].ok_or(())?, send_media.clone())));
                                 audio_started = true;
                             }
                             if enabled && !camera_started {
                                 let slot = link.slots().map_err(|_| ())?[1].clone();
                                 let camera = camera.feed();
                                 let output = outputs[1].clone();
-                                camera_worker = Some(tokio::spawn(crate::live_rtp::send(camera,slot,output,timing.tracks[1].ok_or(())?)));
+                                camera_worker = Some(tokio::spawn(crate::live_rtp::send_admitted(camera,slot,output,timing.tracks[1].ok_or(())?, send_media.clone())));
                                 camera_started = true;
                             }
                             if screen_enabled && !screen_started {
                                 let slot = link.slots().map_err(|_| ())?[2].clone();
-                                screen_worker = Some(tokio::spawn(crate::live_rtp::send(screen.feed(),slot,outputs[2].clone(),timing.screen.ok_or(())?)));
+                                screen_worker = Some(tokio::spawn(crate::live_rtp::send_admitted(screen.feed(),slot,outputs[2].clone(),timing.screen.ok_or(())?, send_media.clone())));
                                 screen_started = true;
                             }
                             if opened_channels.len() == 2 { deadline = None; }
@@ -1264,6 +1346,7 @@ mod tests {
                 stop,
                 task,
                 state: "new".into(),
+                media_admitted: Arc::new(AtomicBool::new(true)),
                 control: false,
                 files: false,
                 camera_error: String::new(),
@@ -1283,6 +1366,36 @@ mod tests {
     }
     fn candidate() -> Value {
         json!({"candidate":"candidate:1 1 udp 1 127.0.0.1 5000 typ host","sdpMLineIndex":0})
+    }
+    #[tokio::test]
+    async fn admitted_rtc_generation_survives_signaling_gap_with_media_suspended() {
+        let (mut mesh, peer, connection, _, _, _, release) = fixture();
+        let own = mesh.own;
+        let own_connection = Uuid::new_v4();
+        let remote = mesh.peers.get_mut(&peer).unwrap();
+        remote.state = "connected".into();
+        let original = remote.generation;
+        mesh.local_generation = Some(("same-epoch".into(), own_connection));
+        mesh.signaling_lost();
+        assert!(!mesh.peers[&peer].media_admitted.load(Ordering::Acquire));
+        let mut room: RoomState = serde_json::from_value(json!({
+            "roomId": Uuid::new_v4(),
+            "peers": [
+                {"id": own, "role": "host", "name": "Host", "connected": true, "ready": false, "connectionId": own_connection },
+                {"id": peer, "role": "guest", "name": "Guest", "connected": false, "ready": false, "connectionId": connection, "reconnecting": true }
+            ]
+        })).unwrap();
+        mesh.signaling_restored(&room, "same-epoch").await;
+        mesh.sync(&room).await.unwrap();
+        assert_eq!(mesh.peers[&peer].generation, original);
+        assert!(!mesh.peers[&peer].media_admitted.load(Ordering::Acquire));
+        room.peers[1].connected = true;
+        room.peers[1].reconnecting = None;
+        mesh.sync(&room).await.unwrap();
+        assert_eq!(mesh.peers[&peer].generation, original);
+        assert!(mesh.peers[&peer].media_admitted.load(Ordering::Acquire));
+        release.notify_one();
+        mesh.close().await;
     }
     #[tokio::test]
     async fn retired_link_and_previous_socket_signals_never_reach_a_current_worker() {

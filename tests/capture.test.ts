@@ -30,6 +30,7 @@ function stream(kind: "video" | "audio", deviceId: string) {
     track,
     getTracks: () => [track],
     getAudioTracks: () => (kind === "audio" ? [track] : []),
+    getVideoTracks: () => (kind === "video" ? [track] : []),
   };
 }
 function node() {
@@ -58,6 +59,7 @@ const device = (id: string, kind: MediaDeviceKind = "videoinput") => ({
   toJSON: () => ({}),
 });
 let getUserMedia: ReturnType<typeof vi.fn>;
+let getDisplayMedia: ReturnType<typeof vi.fn>;
 let enumerateDevices: ReturnType<typeof vi.fn>;
 let capture: CaptureManager;
 beforeEach(() => {
@@ -75,12 +77,73 @@ beforeEach(() => {
       (kind === "video" ? "camera-virtual" : "microphone-primary");
     return stream(kind, id);
   });
+  getDisplayMedia = vi.fn(async () => stream("video", "test-display"));
   vi.stubGlobal("navigator", {
-    mediaDevices: { getUserMedia, enumerateDevices },
+    mediaDevices: { getUserMedia, getDisplayMedia, enumerateDevices },
   });
   vi.stubGlobal("AudioContext", Context);
   capture = new CaptureManager();
 });
+
+it("releases the display source with its room session while preserving the microphone", async () => {
+  const microphone = await capture.add("audio", "microphone-primary", "720");
+  const display = await capture.screen();
+  expect(capture.screenTrack).toBe(display?.track);
+  capture.stopScreenShare();
+  expect(display?.track.readyState).toBe("ended");
+  expect(capture.screenTrack).toBeNull();
+  expect(capture.sources).toEqual([microphone]);
+  expect(microphone.track.readyState).toBe("live");
+});
+
+it("discards a display prompt that completes after its room session ends", async () => {
+  let resolve!: (value: ReturnType<typeof stream>) => void;
+  getDisplayMedia.mockImplementationOnce(
+    () => new Promise((done) => (resolve = done)),
+  );
+  const pending = capture.screen();
+  capture.stopScreenShare();
+  const oldDisplay = stream("video", "old-display");
+  resolve(oldDisplay);
+  await expect(pending).resolves.toBeNull();
+  expect(oldDisplay.track.readyState).toBe("ended");
+  expect(capture.sources).toEqual([]);
+});
+
+it("releases a display track immediately if the session closes during admission", async () => {
+  const display = stream("video", "test-display");
+  getDisplayMedia.mockResolvedValueOnce(display);
+  let finish!: () => void;
+  const admit = vi.fn(() => new Promise<void>((done) => (finish = done)));
+  const pending = capture.screen(admit);
+  await Promise.resolve();
+  expect(admit).toHaveBeenCalledOnce();
+  capture.stopScreenShare();
+  expect(display.track.readyState).toBe("ended");
+  finish();
+  await expect(pending).resolves.toBeNull();
+  expect(capture.screenTrack).toBeNull();
+});
+
+it.each(["audio", "video"] as const)(
+  "keeps a pending %s replacement under the live mute control",
+  async (kind) => {
+    const source = await capture.add(kind, "first-input", "720");
+    const pending = stream(kind, "replacement");
+    getUserMedia.mockResolvedValueOnce(pending);
+    let finish!: () => void;
+    const admit = vi.fn(() => new Promise<void>((done) => (finish = done)));
+    const switching = capture.switch(source.id, "replacement", "720", admit);
+    await vi.waitFor(() => expect(admit).toHaveBeenCalledOnce());
+    capture.mute(kind, true);
+    expect(pending.track.enabled).toBe(false);
+    finish();
+    const replacement = await switching;
+    expect(replacement.track.enabled).toBe(false);
+    capture.mute(kind, false);
+    expect(replacement.track.enabled).toBe(true);
+  },
+);
 afterEach(() => {
   vi.unstubAllGlobals();
 });

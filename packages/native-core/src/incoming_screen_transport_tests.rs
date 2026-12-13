@@ -397,6 +397,9 @@ async fn native_pli_recovers_the_lost_video_slot_while_audio_and_other_video_con
                 let dropped_at = Arc::new(Mutex::new(None::<Instant>));
                 let mut warm = [false; 2];
                 let mut ticks = tokio::time::interval(Duration::from_millis(25));
+                // A delayed test worker must not simulate an extra loss by
+                // feeding several pictures at once to the real sender.
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut tick = 0u32;
                 let mut other_delta = false;
                 let mut pre_loss_audio = None;

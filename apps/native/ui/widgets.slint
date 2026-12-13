@@ -161,6 +161,22 @@ export component RoundButton inherits Rectangle {
 // Control bar button: icon over a short label, one pattern for the whole bar.
 // off = paused/muted (red); unavailable = not enabled for this room (dimmed,
 // still clickable to explain); has-menu adds the device arrow at the top right.
+component ButtonFocus inherits FocusScope {
+    callback activate();
+    focus-on-click: false;
+    key-pressed(event) => {
+        if event.text == " " || event.text == Key.Return { return accept; }
+        reject
+    }
+    key-released(event) => {
+        if event.text == " " || event.text == Key.Return {
+            root.activate();
+            return accept;
+        }
+        reject
+    }
+}
+
 export component ControlButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -177,10 +193,14 @@ export component ControlButton inherits Rectangle {
     width: 64px;
     height: 60px;
     border-radius: 12px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    forward-focus: keys;
     background: !root.enabled ? transparent : root.record ? (touch.has-hover ? #f0565b : Theme.record) : root.off ? Theme.record.transparentize(touch.has-hover ? 0.55 : 0.7) : root.active ? Theme.raised : touch.has-hover ? Theme.surface : transparent;
     opacity: root.enabled ? (root.unavailable ? 0.55 : 1) : 0.4;
     accessible-role: button;
-    accessible-label: root.description != "" ? root.description : root.label;
+    accessible-label: root.label;
+    accessible-description: root.description;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     Icon {
@@ -203,20 +223,24 @@ export component ControlButton inherits Rectangle {
     }
     touch := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => { keys.focus(); root.clicked(); }
     }
+    keys := ButtonFocus { enabled: root.enabled; activate => { root.clicked(); } }
     if root.has-menu: Rectangle {
         x: parent.width - 26px;
         y: 0px;
         width: 26px;
         height: 26px;
         border-radius: 8px;
+        border-width: menu-keys.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
         background: arrow.has-hover ? Theme.hover : transparent;
         accessible-role: button;
         accessible-label: root.label + " – Geräte";
         accessible-action-default => { root.menu(); }
         Icon { width: 14px; height: 14px; source: @image-url("icons/chevron-up.svg"); colorize: Theme.muted; }
-        arrow := TouchArea { clicked => { root.menu(); } }
+        arrow := TouchArea { enabled: root.enabled; clicked => { menu-keys.focus(); root.menu(); } }
+        menu-keys := ButtonFocus { enabled: root.enabled; activate => { root.menu(); } }
     }
 }
 
@@ -225,6 +249,9 @@ export component Switch inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> text;
     callback toggled(bool);
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    forward-focus: keys;
     min-height: 44px;
     min-width: row.preferred-width;
     accessible-role: checkbox;
@@ -249,8 +276,9 @@ export component Switch inherits Rectangle {
     }
     TouchArea {
         enabled: root.enabled;
-        clicked => { root.checked = !root.checked; root.toggled(root.checked); }
+        clicked => { keys.focus(); root.checked = !root.checked; root.toggled(root.checked); }
     }
+    keys := ButtonFocus { enabled: root.enabled; activate => { root.checked = !root.checked; root.toggled(root.checked); } }
 }
 
 // One row in a popup menu: optional check mark, text, optional icon.
@@ -265,6 +293,9 @@ export component MenuRow inherits Rectangle {
     callback clicked();
     min-height: 40px;
     border-radius: 8px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    forward-focus: keys;
     background: touch.has-hover && root.enabled ? Theme.raised : transparent;
     opacity: root.enabled ? 1 : 0.45;
     accessible-role: button;
@@ -281,8 +312,9 @@ export component MenuRow inherits Rectangle {
     }
     touch := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => { keys.focus(); root.clicked(); }
     }
+    keys := ButtonFocus { enabled: root.enabled; activate => { root.clicked(); } }
 }
 
 // Square icon button for headers and overlays, optionally with a label.
@@ -301,10 +333,14 @@ export component IconButton inherits Rectangle {
     preferred-width: root.show-label ? row.preferred-width : 44px;
     horizontal-stretch: 0;
     border-radius: 10px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    forward-focus: keys;
     background: root.active ? Theme.raised : touch.has-hover && root.enabled ? Theme.surface : transparent;
     opacity: root.enabled ? 1 : 0.4;
     accessible-role: button;
-    accessible-label: root.description != "" ? root.description : root.label;
+    accessible-label: root.label;
+    accessible-description: root.description;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     row := HorizontalLayout {
@@ -318,8 +354,9 @@ export component IconButton inherits Rectangle {
     if root.badge: Rectangle { x: parent.width - 12px; y: 6px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
     touch := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => { keys.focus(); root.clicked(); }
     }
+    keys := ButtonFocus { enabled: root.enabled; activate => { root.clicked(); } }
 }
 
 // Filled action button with icon; kinds: 0 neutral, 1 primary, 2 record.
@@ -344,10 +381,14 @@ export component ActionButton inherits Rectangle {
     horizontal-stretch: root.share-row ? 1 : 0;
     clip: root.share-row;
     border-radius: 20px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.text;
+    forward-focus: keys;
     background: !root.enabled ? Theme.surface : root.kind == 2 ? (touch.has-hover ? #f0565b : Theme.record) : root.kind == 1 ? (touch.has-hover ? #9d90ff : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.raised);
     opacity: root.enabled ? 1 : 0.5;
     accessible-role: button;
-    accessible-label: root.description != "" ? root.description : root.text;
+    accessible-label: root.text;
+    accessible-description: root.description;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     row := HorizontalLayout {
@@ -358,8 +399,9 @@ export component ActionButton inherits Rectangle {
     }
     touch := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => { keys.focus(); root.clicked(); }
     }
+    keys := ButtonFocus { enabled: root.enabled; activate => { root.clicked(); } }
 }
 
 // Status chip with icon, e.g. sources in the lobby. Optional action.
@@ -397,6 +439,9 @@ export component NavItem inherits Rectangle {
     min-width: root.compact ? 44px : 0px;
     horizontal-stretch: root.compact ? 0 : 1;
     border-radius: 10px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    forward-focus: keys;
     background: root.selected ? Theme.raised : touch.has-hover ? Theme.surface : transparent;
     accessible-role: tab;
     accessible-label: root.text;
@@ -409,7 +454,8 @@ export component NavItem inherits Rectangle {
         VerticalLayout { alignment: center; Icon { source: root.icon; width: 18px; height: 18px; colorize: root.selected ? Theme.text : Theme.muted; } }
         if !root.compact: Text { text: root.text; font-size: 14px; color: root.selected ? Theme.text : Theme.muted; vertical-alignment: center; }
     }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea { clicked => { keys.focus(); root.clicked(); } }
+    keys := ButtonFocus { activate => { root.clicked(); } }
 }
 
 // One media source. Its role stays in the label; notes explain a missing frame.

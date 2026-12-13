@@ -63,14 +63,26 @@ pub(crate) fn render(app: &StudioWindow, controls: &Controls) {
                 .output_name
                 .as_deref()
                 .filter(|name| !name.trim().is_empty());
-            match name {
+            let route = match name {
                 Some(name) => format!(
                     "Audioausgabe aktiv über {name} · {} Audioquellen im Raum.",
                     s.peers
-                )
-                .into(),
-                None => format!("Audioausgabe aktiv · {} Audioquellen im Raum.", s.peers).into(),
-            }
+                ),
+                None => format!("Audioausgabe aktiv · {} Audioquellen im Raum.", s.peers),
+            };
+            let clock = if s.head.as_ref().and_then(|h| h.device.as_ref())
+                .is_some_and(|d| d.continuous && !d.sources.is_empty()) {
+                "Bild und Ton haben einen gemeinsamen Zeitbezug."
+            } else {
+                "Gerätezeit für Bild-Ton-Abgleich fehlt."
+            };
+            let buffers = s.buffers.iter().enumerate().map(|(index, b)| {
+                format!("Quelle {} · {:.0}/{:.0} ms im Puffer · {} Unterläufe · {:.0} ms verdeckt{}",
+                    index + 1, b.queued_frames as f64 / 48., b.target_frames as f64 / 48.,
+                    b.underruns, b.concealed_frames as f64 / 48.,
+                    b.last_recovery.map(|elapsed| format!(" · Erholung {} ms", elapsed.as_millis())).unwrap_or_default())
+            }).collect::<Vec<_>>().join("\n");
+            format!("{route}\n{clock}\n{buffers}").trim().into()
         }
         Some(s) if s.enabled => "Audioausgabe wird geöffnet …".into(),
         _ => "Raumaudio stumm. Ausgabe wird erst nach deinem Einschalten geöffnet.".into(),

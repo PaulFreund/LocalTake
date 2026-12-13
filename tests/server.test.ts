@@ -85,7 +85,7 @@ async function fixture(config: Partial<Config> = {}) {
   return { app, host, connect, join };
 }
 describe("coordinator over real WebSockets", () => {
-  it("reconnects a long-lived room whose retained recording state exceeds the ordinary send budget", async () => {
+  it("reconnects a long-lived room and keeps recording reports free of hardware details", async () => {
     const f = await fixture();
     const host = await f.connect(f.host, "Host");
     const recordingId = randomUUID();
@@ -127,9 +127,10 @@ describe("coordinator over real WebSockets", () => {
       );
     }
     const replacement = await f.connect(f.host, "Host reconnect");
-    expect(
-      Buffer.byteLength(JSON.stringify(replacement.welcome)),
-    ).toBeGreaterThan(256_000);
+    const welcome = JSON.stringify(replacement.welcome);
+    expect(welcome).not.toContain(sources[0].label);
+    expect(welcome).not.toContain(sources[0].error);
+    expect(welcome).not.toContain(sources[0].warning);
     expect(
       replacement.welcome.type === "welcome" && replacement.welcome.state.peers,
     ).toHaveLength(32);

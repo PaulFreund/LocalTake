@@ -36,6 +36,8 @@ export function redactDiagnosticText(value: string): string {
 }
 export const diagnosticSecretKey =
   /^(?:.*token|.*secret|.*password|credential|authorization|cookie|username|usernameFragment|base64Certificate|icePwd|iceUfrag)$/i;
+export const diagnosticDeviceKey =
+  /^(?:deviceId|groupId|deviceLabel|deviceName|label)$/i;
 
 // Bound work and memory independently on both sides, even for a buggy client.
 export function compactDiagnostic(value: unknown, depth = 0): unknown {
@@ -54,7 +56,8 @@ export function compactDiagnostic(value: unknown, depth = 0): unknown {
           key.slice(0, 80),
           diagnosticSecretKey.test(key)
             ? "[redacted]"
-            : /^(?:sdp|chat|text|mediaData)$/i.test(key)
+            : /^(?:sdp|chat|text|mediaData)$/i.test(key) ||
+                diagnosticDeviceKey.test(key)
               ? "[omitted]"
               : compactDiagnostic(item, depth + 1),
         ]),

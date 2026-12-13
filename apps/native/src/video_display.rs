@@ -347,6 +347,7 @@ fn run(video: Video, audio: playback::Audio, backend: Backend, targets: Targets)
         pending.retain(&batches);
         pending.present(&video, &audio, state.revision);
         let mut work = false;
+        let sources = batches.len();
         for batch in batches {
             let unit = batch.unit;
             if unit.is_none()
@@ -358,7 +359,6 @@ fn run(video: Video, audio: playback::Audio, backend: Backend, targets: Targets)
             }
             work |= unit.is_some();
             let target = bounded_target(targets.lock().unwrap().get(&batch.peer).copied());
-            TARGET.with(|t| t.set(target));
             if unit
                 .as_ref()
                 .is_some_and(|u| u.received.elapsed() > Duration::from_millis(250))
@@ -410,34 +410,34 @@ fn run(video: Video, audio: playback::Audio, backend: Backend, targets: Targets)
                 let peer = peers.get_mut(&batch.peer).unwrap();
                 // Up to ~30 pictures/s per source (B42; was 10/s from the
                 // 320x180 thumbnail era), queued for their lip-sync release.
-                let display = pending.has_room(batch.peer)
+                let conversion_size = pending.conversion_size(batch.peer, target, sources);
+                let display = conversion_size.is_some()
                     && displayed
                         .get(&batch.peer)
                         .is_none_or(|(_, next)| Instant::now() + DISPLAY_INTERVAL >= *next);
+                TARGET.with(|t| t.set(conversion_size.unwrap_or(target)));
                 let frame = match unit.as_ref() {
                     Some(unit) => peer.decoder.decode(unit, display)?,
                     None => peer.decoder.poll(display)?,
                 };
                 let produced = frame.is_some();
-                if let Some(frame) = frame {
-                    if display {
-                        // The popped unit is no longer needed; only its source
-                        // identity is used to fence this bounded picture slot.
-                        pending.insert(
-                            &port::Batch {
-                                peer: batch.peer,
-                                stream: batch.stream,
-                                epoch: batch.epoch,
-                                unit: None,
-                            },
-                            frame,
-                        );
-                        let now = Instant::now();
-                        let next = displayed
-                            .get(&batch.peer)
-                            .map_or(now, |(_, next)| (*next).max(now));
-                        displayed.insert(batch.peer, (batch.stream, next + DISPLAY_INTERVAL));
-                    }
+                if display
+                    && let Some(frame) = frame
+                    && pending.insert(
+                        &port::Batch {
+                            peer: batch.peer,
+                            stream: batch.stream,
+                            epoch: batch.epoch,
+                            unit: None,
+                        },
+                        frame,
+                    )
+                {
+                    let now = Instant::now();
+                    let next = displayed
+                        .get(&batch.peer)
+                        .map_or(now, |(_, next)| (*next).max(now));
+                    displayed.insert(batch.peer, (batch.stream, next + DISPLAY_INTERVAL));
                 }
                 Ok(produced)
             })();
