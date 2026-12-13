@@ -1728,6 +1728,7 @@ impl Take {
         let has_active = active.clone().next().is_some();
         snapshot.source_ready = has_active && active.clone().all(|s| !s.retired);
         snapshot.reason = self.reason();
+        snapshot.camera_gap_since = self.additions.camera_gap_since();
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         {
             snapshot.previous_camera_id = self.additions.previous_camera_id();
@@ -1804,7 +1805,12 @@ impl Take {
             (end.stop.clone(), end.reason.clone(), end.available);
         self.additions.cancel();
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
-        self.close_camera_gap();
+        if let Some(camera_issue) = self.finish_camera_gap(stop.as_ref()) {
+            if !reason.is_empty() {
+                reason.push(' ');
+            }
+            reason.push_str(camera_issue);
+        }
         let mut finalizing = current(&plan, Phase::Finalizing);
         finalizing.source_ready = false;
         finalizing.status = Some(TakeStatus {
@@ -2358,6 +2364,9 @@ pub(crate) async fn run_with_sources(
         if let Err(e) = take.advance(&scope) {
             take.finish(&io.updates, None, e, false).await;
         }
+        let camera_status_at = take.additions.camera_gap_since().map(|since| {
+            since + std::time::Duration::from_secs(since.elapsed().as_secs() + 1)
+        });
         tokio::select! {biased;
             _=async{let _=io.shutdown.wait_for(|s|*s).await;}=>{
                 idle_audio.request_close();
@@ -2522,6 +2531,14 @@ pub(crate) async fn run_with_sources(
             outcome=take.additions.changed()=>{
                 take.complete_addition(outcome, Some(&scope));
                 take.queue_addition(&sources.desired, &scope);
+                io.updates.send_replace(take.recording_snapshot());
+            }
+            _=async{
+                match camera_status_at {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            }=>{
                 io.updates.send_replace(take.recording_snapshot());
             }
             (index,source,live)=changed(&mut take.slots)=>{

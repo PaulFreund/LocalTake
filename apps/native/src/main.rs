@@ -1252,6 +1252,8 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         .find(|p| p.connected && !p.ready && Some(p.id) != state.participant_id);
     let (short, tone) = if state.group_stop_pending && !state.connected {
         ("Raumstopp wird bei Verbindung geprüft.".into(), 2)
+    } else if let Some(since) = state.recorder.camera_gap_since {
+        (format!("Kamera fehlt seit {} s", since.elapsed().as_secs()), 2)
     } else if let Some(source) = failed {
         (format!("Spur ausgefallen: {}", source.label), 3)
     } else if resume_recording_id.is_some() {
@@ -1270,6 +1272,12 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
         ("Raum nimmt auf · du nicht".into(), 2)
     } else if shared_phase == 3 {
         ("Raum sichert Originale …".into(), 0)
+    } else if state.recorder.phase == Phase::Finished
+        && state.recorder.status.as_ref().is_some_and(|status| {
+            status.state == localtake_native_core::originals::SourceState::Partial
+        })
+    {
+        ("Aufnahme als Teilbestand gesichert".into(), 2)
     } else if state.room_take.as_ref().is_some_and(|take| {
         take.phase == "done"
             && take.participants.iter().any(|id| {

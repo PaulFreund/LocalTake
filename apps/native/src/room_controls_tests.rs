@@ -266,6 +266,44 @@ fn failed_local_recorder_keeps_the_shared_host_stop_enabled_with_the_current_tak
     });
 }
 
+#[test]
+fn camera_loss_is_visible_in_the_short_recording_status() {
+    headless(|| {
+        use localtake_native_core::{
+            Snapshot,
+            originals::SourceState,
+            recording::{Phase, TakeStatus},
+        };
+        use std::time::{Duration, Instant};
+        let app = super::StudioWindow::new().unwrap();
+        let mut state = Snapshot {
+            session_open: true,
+            connected: true,
+            ..Default::default()
+        };
+        state.recorder.phase = Phase::Recording;
+        state.recorder.camera_gap_since = Some(Instant::now() - Duration::from_secs(3));
+        super::render(&app, state.clone());
+        assert!(
+            app.get_status_short()
+                .as_str()
+                .starts_with("Kamera fehlt seit ")
+        );
+        assert_eq!(app.get_status_tone(), 2);
+
+        state.recorder.phase = Phase::Finished;
+        state.recorder.camera_gap_since = None;
+        state.recorder.status = Some(TakeStatus {
+            recording_id: uuid::Uuid::new_v4(),
+            state: SourceState::Partial,
+            sources: Vec::new(),
+        });
+        super::render(&app, state);
+        assert_eq!(app.get_status_short(), "Aufnahme als Teilbestand gesichert");
+        assert_eq!(app.get_status_tone(), 2);
+    });
+}
+
 /// Paul, 25.11.: past rooms can be taken off "Zuletzt verwendet". Only a
 /// marker is written; the saved room identity is never touched.
 #[test]

@@ -1717,7 +1717,7 @@ export component StudioWindow inherits Window {
                                                 }
                                                 if root.camera-source >= 0: VerticalLayout {
                                                     for label[i] in root.camera-labels: MenuRow {
-                                                        text: i == root.previous-camera-choice ? label + " · Vorige Kamera" : label;
+                                                        text: i == root.previous-camera-choice ? "Vorige Kamera · " + label : label;
                                                         show-check: true;
                                                         checked: i == root.camera-choice;
                                                         enabled: root.room-edit-camera && root.camera-selection-supported && !root.devices-busy;
@@ -1728,7 +1728,7 @@ export component StudioWindow inherits Window {
                                                 if root.camera-source < 0: VerticalLayout {
                                                     spacing: 4px;
                                                     for label[i] in root.camera-add-labels: MenuRow {
-                                                        text: i < root.camera-add-index.length && root.camera-add-index[i] == root.previous-camera-choice ? label + " · Vorige Kamera" : label;
+                                                        text: i < root.camera-add-index.length && root.camera-add-index[i] == root.previous-camera-choice ? "Vorige Kamera · " + label : label;
                                                         enabled: root.room-edit-camera && root.camera-selection-supported && !root.devices-busy;
                                                         clicked => { if i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
                                                     }

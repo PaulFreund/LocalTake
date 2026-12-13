@@ -44,6 +44,8 @@ pub struct RecorderSnapshot {
     /// Local device menu lookup during an exclusive camera handover.
     #[serde(skip)]
     pub previous_camera_id: Option<Arc<str>>,
+    #[serde(skip)]
+    pub camera_gap_since: Option<Instant>,
 }
 
 /// Constructed by the room owner, not deserialized from a saved recording.

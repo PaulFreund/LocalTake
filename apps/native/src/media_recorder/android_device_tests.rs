@@ -184,22 +184,29 @@ async fn until(mut condition: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
+async fn android_camera_handover_preserves_originals_and_reports_unresolved_loss() {
     #[derive(Debug)]
     enum Action {
         Replace,
         Supersede,
         RecoverPrevious,
         Stop,
+        StopWhileOpening,
+        StopAfterFailure { microphone: bool },
     }
     for action in [
         Action::Replace,
         Action::Supersede,
         Action::RecoverPrevious,
         Action::Stop,
+        Action::StopWhileOpening,
+        Action::StopAfterFailure { microphone: false },
+        Action::StopAfterFailure { microphone: true },
     ] {
         let supersede = matches!(action, Action::Supersede);
         let recover = matches!(action, Action::RecoverPrevious);
+        let failed_open = matches!(action, Action::StopAfterFailure { .. });
+        let microphone = !matches!(action, Action::StopAfterFailure { microphone: false });
         let root = tempfile::tempdir().unwrap();
         let archive = Arc::new(Archive::open(root.path().join("archive")).unwrap());
         let (plan, start, _) = video_source::macos::original_tests::plans(800);
@@ -210,7 +217,7 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
             ..Default::default()
         });
         let next = Arc::new(CameraProbe {
-            fail_open: recover,
+            fail_open: recover || failed_open,
             ..Default::default()
         });
         let selection: source_choices::Selection = Default::default();
@@ -223,11 +230,13 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
                     "Old".into(),
                 )
                 .unwrap();
-            selected
-                .add(Kind::Input, "android-input:41".into(), "Microphone".into())
-                .unwrap();
+            if microphone {
+                selected
+                    .add(Kind::Input, "android-input:41".into(), "Microphone".into())
+                    .unwrap();
+                selected.choose_audio(false).unwrap();
+            }
             selected.choose_live(false).unwrap();
-            selected.choose_audio(false).unwrap();
         }
         let (initial, consent) = source_choices::freeze(selection.clone()).unwrap();
         let changes = consent.source_updates();
@@ -285,13 +294,24 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
         let gap = room.wait(|s| s.previous_camera_id.is_some()).await;
         assert_eq!(gap.previous_camera_id.as_deref(), Some("android-camera:30"));
         assert!(gap.reason.contains("Kamera fehlt seit"));
+        assert!(gap.camera_gap_since.is_some());
         assert!(
             !serde_json::to_string(&gap)
                 .unwrap()
                 .contains("android-camera:30")
         );
+        assert!(
+            serde_json::to_value(&gap)
+                .unwrap()
+                .get("cameraGapSince")
+                .is_none()
+        );
         assert_eq!(*registry.attempts.lock().unwrap(), ["android-camera:30"]);
-        if matches!(action, Action::Stop) {
+        if matches!(action, Action::Stop | Action::StopWhileOpening) {
+            let expired = matches!(action, Action::StopWhileOpening);
+            if expired {
+                tokio::time::sleep(Duration::from_millis(330)).await;
+            }
             let stop = start.stop_source_at(Instant::now()).unwrap();
             room.commands
                 .send(recording::Input::Stop(stop))
@@ -299,11 +319,16 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
                 .unwrap();
             let finishing = room.wait(|s| s.phase == Phase::Finalizing).await;
             assert!(finishing.previous_camera_id.is_none());
+            assert!(finishing.camera_gap_since.is_none());
             gate.release();
             let finished = room.wait(|s| s.phase == Phase::Finished).await;
             assert_eq!(
                 finished.status.unwrap().state,
-                SourceState::Saved,
+                if expired {
+                    SourceState::Partial
+                } else {
+                    SourceState::Saved
+                },
                 "{}",
                 finished.reason
             );
@@ -313,12 +338,20 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
                 .scan(plan.recording_id(), plan.participant_id())
                 .unwrap();
             assert!(
-                report.complete && report.coverage_verified,
+                report.complete != expired && report.coverage_verified,
                 "{:?}",
                 report.issues
             );
             assert_eq!(report.tracks.len(), 2);
             assert_eq!(report.recording.track_windows.len(), 1);
+            if expired {
+                assert!(
+                    report
+                        .issues
+                        .iter()
+                        .any(|issue| issue == "Kamera bis zum Stopp ausgefallen.")
+                );
+            }
             continue;
         }
         if supersede {
@@ -340,6 +373,60 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
         assert_eq!(*registry.attempts.lock().unwrap(), ["android-camera:30"]);
         let joined = Instant::now();
         gate.release();
+        if failed_open {
+            let failed = room
+                .wait(|s| s.reason.contains("Kamera 1:") && !s.reason.contains("wird vorbereitet"))
+                .await;
+            let since = failed.camera_gap_since.unwrap();
+            assert_eq!(
+                failed.previous_camera_id.as_deref(),
+                Some("android-camera:30")
+            );
+            let next_second = since.elapsed().as_secs() + 1;
+            room.wait(|s| {
+                s.camera_gap_since == Some(since)
+                    && s.reason
+                        .contains(&format!("Kamera fehlt seit {next_second} s."))
+            })
+            .await;
+            room.commands
+                .send(recording::Input::Stop(
+                    start.stop_source_at(Instant::now()).unwrap(),
+                ))
+                .await
+                .unwrap();
+            let finished = room.wait(|s| s.phase == Phase::Finished).await;
+            assert!(finished.camera_gap_since.is_none());
+            assert!(
+                finished
+                    .reason
+                    .contains("Kamera bis zum Stopp ausgefallen.")
+            );
+            assert_eq!(finished.status.unwrap().state, SourceState::Partial);
+            room.close().await;
+            assert_eq!(
+                *registry.attempts.lock().unwrap(),
+                ["android-camera:30", "android-camera:31"]
+            );
+            let report = archive
+                .scan(plan.recording_id(), plan.participant_id())
+                .unwrap();
+            assert!(!report.complete);
+            assert_eq!(report.tracks.len(), 1 + usize::from(microphone));
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue == "Kamera bis zum Stopp ausgefallen.")
+            );
+            assert!(report.segments.iter().any(|segment| {
+                report.tracks.iter().any(|track| {
+                    track.track_id == segment.track_id
+                        && track.kind == localtake_native_core::originals::Kind::Video
+                })
+            }));
+            continue;
+        }
         let next = if recover {
             let gap = room
                 .wait(|s| s.reason.contains("Kamera 1:") && !s.reason.contains("wird vorbereitet"))

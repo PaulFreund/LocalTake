@@ -2,15 +2,15 @@ use super::{Scope, Spec, Take};
 
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 use super::{
-    CloseError, IdleAudio, PreparedTake, Provider, Quality, RetiringLive, Slot, audio_source,
-    live_audio, live_camera, media_take, preview, video_source,
+    CloseError, IdleAudio, PreparedTake, Provider, Quality, RetiringLive, Slot, StoppedTake,
+    audio_source, live_audio, live_camera, media_take, preview, video_source,
 };
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 use tokio::sync::{oneshot, watch};
@@ -30,6 +30,15 @@ struct CameraGap {
     previous_id: Arc<str>,
     previous_slot: usize,
     since: Instant,
+    failed: bool,
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+fn recording_exclusive_camera(slot: &Slot) -> bool {
+    slot.spec.single_camera_owner()
+        && !slot.retired
+        && !slot.removal_requested
+        && slot.writer.as_ref().is_some_and(media_take::Updates::recording)
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -212,6 +221,23 @@ impl Additions {
     pub(super) fn previous_camera_id(&self) -> Option<Arc<str>> {
         self.camera_gap.as_ref().map(|gap| gap.previous_id.clone())
     }
+
+    pub(super) fn camera_gap_since(&self) -> Option<std::time::Instant> {
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+        return self.camera_gap.as_ref().map(|gap| gap.since);
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
+        None
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    fn remember_error(&mut self, spec: Spec, error: Option<String>) {
+        if spec.single_camera_owner()
+            && let Some(gap) = &mut self.camera_gap
+        {
+            gap.failed = true;
+        }
+        self.errors.push((spec, error));
+    }
 }
 
 impl Take {
@@ -312,7 +338,7 @@ impl Take {
                         return true;
                     }
                     Err(error) => {
-                        self.additions.errors.push((spec.clone(), Some(error)));
+                        self.additions.remember_error(spec.clone(), Some(error));
                         errors_changed = true;
                     }
                 }
@@ -343,6 +369,7 @@ impl Take {
                         previous_id,
                         previous_slot: index,
                         since: at,
+                        failed: false,
                     });
                 }
             }
@@ -391,8 +418,7 @@ impl Take {
                         self.audio_release_error.get_or_insert(blocker);
                     }
                     self.additions
-                        .errors
-                        .push((addition.spec, Some(error.message())));
+                        .remember_error(addition.spec, Some(error.message()));
                 }
                 Outcome::Cancelled => {}
                 Outcome::Registered(provider, track) => {
@@ -452,8 +478,7 @@ impl Take {
         // The adopted slot already reports this error. Keep its exact request
         // here so an explicit retry can proceed after the device joins.
         self.additions
-            .errors
-            .push((self.slots[index].spec.clone(), None));
+            .remember_error(self.slots[index].spec.clone(), None);
     }
 
     pub(super) fn advance_replacement(&mut self, index: usize, desired: &[Spec], scope: &Scope) {
@@ -461,15 +486,7 @@ impl Take {
         let _ = (index, desired, scope);
         #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         {
-            let slot = &self.slots[index];
-            if slot.spec.single_camera_owner()
-                && !slot.retired
-                && !slot.removal_requested
-                && slot
-                    .writer
-                    .as_ref()
-                    .is_some_and(media_take::Updates::recording)
-            {
+            if recording_exclusive_camera(&self.slots[index]) {
                 self.close_camera_gap();
             }
             let slot = &self.slots[index];
@@ -501,12 +518,43 @@ impl Take {
     }
 
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
-    pub(super) fn close_camera_gap(&mut self) {
+    fn close_camera_gap(&mut self) {
         if let Some(gap) = self.additions.camera_gap.take()
             && let Some(worker) = &mut self.worker
         {
             worker.record_camera_gap(gap.previous_slot, gap.since.elapsed());
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub(super) fn finish_camera_gap(&mut self, stop: Option<&StoppedTake>) -> Option<&'static str> {
+        let gap = self.additions.camera_gap.take()?;
+        let worker = self.worker.as_mut()?;
+        let duration = stop.map_or_else(
+            || gap.since.elapsed(),
+            |stop| {
+                let origin = stop.started().prepared().origin();
+                let since_ms = gap.since.saturating_duration_since(origin).as_secs_f64() * 1000.;
+                Duration::from_secs_f64((stop.local_stop_ms() - since_ms).max(0.) / 1000.)
+            },
+        );
+        if duration.is_zero() {
+            return None;
+        }
+        worker.record_camera_gap(gap.previous_slot, duration);
+        // Match the recording-window tolerance for a pending handover. An
+        // opening error is conclusive as soon as the old camera has stopped.
+        let tolerance_ms = worker.tracks[gap.previous_slot]
+            .frame_rate
+            .map_or(250., |fps| (2000. / fps).max(250.));
+        if (gap.failed || duration.as_secs_f64() * 1000. > tolerance_ms)
+            && !self.slots.iter().any(recording_exclusive_camera)
+        {
+            let reason = "Kamera bis zum Stopp ausgefallen.";
+            worker.record_issue(reason.into());
+            return Some(reason);
+        }
+        None
     }
 
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
