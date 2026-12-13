@@ -1159,6 +1159,7 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
                         source
                             .error
                             .as_ref()
+                            .or(source.warning.as_ref())
                             .map(|e| format!("\n{e}"))
                             .unwrap_or_default()
                     )

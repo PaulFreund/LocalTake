@@ -3,7 +3,10 @@ use super::{
     *,
 };
 use crate::{android_camera, devices::Kind, source_choices};
-use localtake_native_core::{Lifecycle, originals::Archive};
+use localtake_native_core::{
+    Lifecycle,
+    originals::{Archive, Completion},
+};
 use std::{
     sync::{
         Condvar, Mutex,
@@ -182,6 +185,7 @@ async fn until(mut condition: impl FnMut() -> bool) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
+    #[derive(Debug)]
     enum Action {
         Replace,
         Supersede,
@@ -381,21 +385,31 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
             .await
             .unwrap();
         let finished = room.wait(|s| s.phase == Phase::Finished).await;
-        assert_eq!(
-            finished.status.unwrap().state,
-            SourceState::Saved,
-            "{}",
-            finished.reason
-        );
         room.close().await;
         let report = archive
             .scan(plan.recording_id(), plan.participant_id())
             .unwrap();
         assert!(
             report.complete && report.coverage_verified,
-            "{:?}",
+            "{action:?}: {:?}",
             report.issues
         );
+        assert_eq!(finished.status.unwrap().state, SourceState::Saved);
+        let completion_path = root
+            .path()
+            .join("archive/local")
+            .join(plan.recording_id().to_string())
+            .join(plan.participant_id().to_string())
+            .join("completion.json");
+        let completion: Completion =
+            serde_json::from_slice(&std::fs::read(completion_path).unwrap()).unwrap();
+        assert!(completion.sources.iter().any(|source| {
+            source.label == "Kamera 1"
+                && source
+                    .warning
+                    .as_deref()
+                    .is_some_and(|warning| warning.contains("Kameraspur beim Quellenwechsel"))
+        }));
         assert_eq!(report.tracks.len(), 3);
         assert_eq!(report.recording.track_windows.len(), 2);
         let window = |label| {

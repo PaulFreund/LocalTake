@@ -22,7 +22,14 @@ pub(super) struct Additions {
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     errors: Vec<(Spec, Option<String>)>,
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
-    camera_gap: Option<(Arc<str>, Instant)>,
+    camera_gap: Option<CameraGap>,
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+struct CameraGap {
+    previous_id: Arc<str>,
+    previous_slot: usize,
+    since: Instant,
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -187,10 +194,10 @@ impl Additions {
             .errors
             .iter()
             .filter_map(|(spec, error)| Some(format!("{}: {}", spec.label(), error.as_ref()?)))
-            .chain(self.camera_gap.iter().map(|(_, since)| {
+            .chain(self.camera_gap.iter().map(|gap| {
                 format!(
                     "Kamera fehlt seit {} s. Vorige Kamera im Kameramenü prüfen.",
-                    since.elapsed().as_secs()
+                    gap.since.elapsed().as_secs()
                 )
             }))
             .chain(self.pending.iter().filter_map(|addition| {
@@ -203,7 +210,7 @@ impl Additions {
 
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     pub(super) fn previous_camera_id(&self) -> Option<Arc<str>> {
-        self.camera_gap.as_ref().map(|(id, _)| id.clone())
+        self.camera_gap.as_ref().map(|gap| gap.previous_id.clone())
     }
 }
 
@@ -330,9 +337,13 @@ impl Take {
             if let Some(camera) = slot.spec.device_id().filter(|device| device.single_camera_owner)
                 && slot.provider.is_some()
             {
-                let previous = camera.id.clone();
+                let previous_id = camera.id.clone();
                 if self.request_device_close(index, at) && self.additions.camera_gap.is_none() {
-                    self.additions.camera_gap = Some((previous, at));
+                    self.additions.camera_gap = Some(CameraGap {
+                        previous_id,
+                        previous_slot: index,
+                        since: at,
+                    });
                 }
             }
         }
@@ -491,13 +502,10 @@ impl Take {
 
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     pub(super) fn close_camera_gap(&mut self) {
-        if let Some((_, since)) = self.additions.camera_gap.take()
+        if let Some(gap) = self.additions.camera_gap.take()
             && let Some(worker) = &mut self.worker
         {
-            worker.record_issue(format!(
-                "Kameraspur beim Quellenwechsel {:.1} s unterbrochen.",
-                since.elapsed().as_secs_f64()
-            ));
+            worker.record_camera_gap(gap.previous_slot, gap.since.elapsed());
         }
     }
 

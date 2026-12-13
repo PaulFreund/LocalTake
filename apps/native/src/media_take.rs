@@ -12,13 +12,22 @@ use localtake_native_core::{
 use std::{
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 pub(crate) const MAX_TRACKS: usize = 8;
 const RESUMED_GAP: &str = "Die lokale Aufnahme wurde durch einen Programmneustart unterbrochen.";
+
+fn bounded_completion_text(text: &str, utf16_limit: usize) -> String {
+    text.chars()
+        .scan(utf16_limit, |remaining, character| {
+            *remaining = remaining.checked_sub(character.len_utf16())?;
+            Some(character)
+        })
+        .collect()
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     Input,
@@ -642,6 +651,7 @@ pub(crate) struct Take {
 struct SourceTiming {
     start: Option<StartedTake>,
     stop_ms: Option<f64>,
+    camera_gap: Option<Duration>,
 }
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) struct PendingTrack {
@@ -1180,15 +1190,11 @@ impl Take {
             .and_then(|reason| reason.as_deref())
     }
     pub(crate) fn record_issue(&mut self, issue: String) {
-        // Completion bounds issues in UTF-16 code units.
-        let issue = issue
-            .chars()
-            .scan(500usize, |remaining, character| {
-                *remaining = remaining.checked_sub(character.len_utf16())?;
-                Some(character)
-            })
-            .collect();
-        self.issues.push(issue);
+        self.issues.push(bounded_completion_text(&issue, 500));
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub(crate) fn record_camera_gap(&mut self, index: usize, duration: Duration) {
+        self.source_timing[index].camera_gap = Some(duration);
     }
     pub(crate) fn source_failed(&mut self, index: usize, reason: String) {
         if self.closing || index >= self.failures.len() {
@@ -1275,6 +1281,19 @@ impl Take {
                 SourceState::Failed
             };
             source.error = Some(reason.clone());
+        }
+        if let Some(duration) = self.source_timing[index].camera_gap {
+            // Each camera must cover its own requested window. The planned
+            // handover between those windows is recorded with the old track.
+            let mut warning = format!(
+                "Kameraspur beim Quellenwechsel {:.1} s unterbrochen.",
+                duration.as_secs_f64()
+            );
+            if let Some(existing) = source.warning.as_deref() {
+                warning.push(' ');
+                warning.push_str(existing);
+            }
+            source.warning = Some(bounded_completion_text(&warning, 300));
         }
         source
     }
