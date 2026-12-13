@@ -235,7 +235,11 @@ pub(crate) enum ServerMessage {
         candidate: Option<serde_json::Value>,
     },
     #[serde(rename = "error")]
-    Error {},
+    Error {
+        code: Option<String>,
+        #[serde(rename = "commandId")]
+        command_id: Option<Uuid>,
+    },
     #[serde(other)]
     Other,
 }

@@ -150,6 +150,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_waits_for_a_durable_checkpoint_and_the_same_command_can_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::new("a".repeat(64), "https://test.invalid".into());
+        config.take_state_dir = Some(directory.path().to_owned());
+        let app = Coordinator::new(config).unwrap();
+        let room_id = Uuid::new_v4().to_string();
+        let participant_id = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4().to_string();
+        let token = auth::sign(
+            &app.claims(
+                "session",
+                room_id.clone(),
+                "Test".into(),
+                Some(participant_id.clone()),
+                "host",
+            ),
+            &app.config.secret,
+        );
+        let identity = app
+            .authenticate(
+                &SocketHandle::test_handle(),
+                &json!({"type":"auth", "token":token, "name":"Test"}),
+            )
+            .unwrap();
+        app.with_room(&room_id, None, |room| {
+            room.take = Some(Take {
+                id: id.clone(),
+                command_id: Uuid::new_v4().to_string(),
+                phase: TakePhase::Recording,
+                created_at: timestamp(),
+                participants: vec![participant_id.clone()],
+                ready: vec![participant_id.clone()],
+                excluded: Default::default(),
+                start_at: Some(app.clock()),
+                stop_at: None,
+                reason: None,
+                markers: Vec::new(),
+            });
+            assert!(app.checkpoint(room, CheckpointUpdate::Change));
+        })
+        .unwrap();
+        let checkpoint = directory.path().join(format!("take-{room_id}.json"));
+        let previous = directory.path().join("previous.json");
+        std::fs::rename(&checkpoint, &previous).unwrap();
+        std::fs::create_dir(&checkpoint).unwrap();
+        let command =
+            json!({"type":"record.stop","recordingId":id,"commandId":Uuid::new_v4().to_string()});
+
+        assert!(app.handle(&identity, command.clone(), 0.0).is_err());
+        assert_eq!(take_snapshot(&app, &room_id).phase, TakePhase::Recording);
+        assert!(take_snapshot(&app, &room_id).stop_at.is_none());
+        assert!(
+            app.with_room(&room_id, None, |room| room.timer.is_none())
+                .unwrap()
+        );
+
+        std::fs::remove_dir(&checkpoint).unwrap();
+        std::fs::rename(previous, checkpoint).unwrap();
+        app.handle(&identity, command, 0.0).unwrap();
+        let persisted = app
+            .take_store
+            .as_ref()
+            .unwrap()
+            .load(&room_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.take.phase, TakePhase::Stopping);
+        assert!(persisted.take.stop_at.is_some());
+    }
+
+    #[tokio::test]
     async fn an_occupied_room_writer_does_not_block_another_room() {
         let temp = tempfile::tempdir().unwrap();
         let mut config = Config::new("a".repeat(64), "https://test.invalid".into());
@@ -934,7 +1005,6 @@ impl Coordinator {
         {
             return true;
         }
-        room.last_checkpoint = Some(Instant::now());
         let participants = room
             .members
             .iter()
@@ -979,6 +1049,7 @@ impl Coordinator {
             }
             return false;
         }
+        room.last_checkpoint = Some(Instant::now());
         true
     }
     fn resolve_preparation(&self, room: &mut Room, timed_out: bool) {
@@ -1494,14 +1565,16 @@ impl Coordinator {
                 if room.members[index].peer.role != "host" {
                     return Err("Nur der Host kann alle Aufnahmen stoppen.");
                 }
-                if !room.remember(message["commandId"].as_str().unwrap()) {
-                    return Ok(());
-                }
-                if room
+                let Some(previous_take) = room
                     .take
                     .as_ref()
-                    .is_none_or(|t| t.id != message["recordingId"])
-                {
+                    .filter(|t| t.id == message["recordingId"])
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                let previous_commands = room.commands.clone();
+                if !room.remember(message["commandId"].as_str().unwrap()) {
                     return Ok(());
                 }
                 let take = room.take.as_mut().unwrap();
@@ -1514,27 +1587,23 @@ impl Coordinator {
                     take.stop_at = Some(self.clock().max(take.start_at.unwrap_or(0.0)));
                 }
                 let stop_at = take.stop_at;
-                if transition {
-                    room.clear_timer();
-                }
-                room.settle(false);
-                self.schedule_stop_deadline(room);
-                let stored = self.checkpoint(
-                    room,
-                    if transition {
-                        CheckpointUpdate::Supersede
-                    } else {
-                        CheckpointUpdate::Change
-                    },
-                );
-                if !stored {
-                    room.commands
-                        .retain(|id| id != message["commandId"].as_str().unwrap());
-                    self.publish(room);
+                // Commit the stop before replacing timers or publishing any
+                // phase change. A failed write preserves the in-memory phase
+                // and allows the host to resubmit the same command.
+                if !self.checkpoint(room, CheckpointUpdate::Change) {
+                    room.take = Some(previous_take);
+                    room.commands = previous_commands;
                     return Err(
                         "Raumstopp nicht dauerhaft bestätigt. Lokalen Aufnahmestand prüfen.",
                     );
                 }
+                if transition {
+                    room.clear_timer();
+                }
+                if room.settle(false) {
+                    self.checkpoint(room, CheckpointUpdate::Change);
+                }
+                self.schedule_stop_deadline(room);
                 let mut stopped = json!({"type": "record.stop", "recordingId": message["recordingId"], "commandId": message["commandId"]});
                 if let Some(at) = stop_at {
                     stopped["stopAt"] = json!(at);

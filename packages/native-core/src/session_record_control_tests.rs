@@ -364,6 +364,29 @@ async fn shared_stop_uses_validated_welcome_and_state_and_clears_on_room_close()
     let received = next_stop(&mut socket).await;
     assert_eq!(received["recordingId"], offline_id.to_string());
     assert_eq!(received["commandId"], offline_command.to_string());
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "error", "code": "record_stop_rejected", "commandId": offline_command,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    wait(&mut state, |s| {
+        s.connected && !s.group_stop_pending && s.record_stop_target() == Some(offline_id)
+    })
+    .await;
+    sender
+        .send(Command::RecordStop {
+            command_id: offline_command,
+            recording_id: offline_id,
+        })
+        .await
+        .unwrap();
+    let retried = next_stop(&mut socket).await;
+    assert_eq!(retried["commandId"], offline_command.to_string());
     sender.send(Command::Disconnect).await.unwrap();
     wait(&mut state, |s| !s.session_open && !s.busy).await;
     assert!(state.borrow().room_take.is_none());

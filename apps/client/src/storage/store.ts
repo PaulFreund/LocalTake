@@ -1477,6 +1477,17 @@ export class LocalStore {
               "Empfangene Datei hat eine falsche Länge oder Prüfsumme.",
             );
           await writer?.close();
+          if (handle) {
+            const written = await handle.getFile();
+            if (
+              written.size !== item.bytes ||
+              (await fileSha256(written)) !== item.hash
+            )
+              throw new Error(
+                "Gespeicherte Datei hat eine falsche Länge oder Prüfsumme.",
+              );
+          }
+          signal.throwIfAborted();
         } catch (error) {
           await writer?.abort().catch(() => undefined);
           throw error;
@@ -1851,10 +1862,13 @@ export class LocalStore {
                   segment.fileName.replace(/\.(mp4|wav)$/, ".segment.json")
               )
                 throw new Error("Segmentidentität stimmt nicht.");
-              const media = await this.segmentBytes(segment);
+              const media = await this.file(
+                recording,
+                `tracks/${trackId}/${track.epochId}/${segment.fileName}`,
+              );
               if (
-                media.byteLength !== segment.byteLength ||
-                (await sha256(media)) !== segment.sha256
+                media.size !== segment.byteLength ||
+                (await fileSha256(media)) !== segment.sha256
               )
                 throw new Error("Prüfsumme oder Dateigröße stimmt nicht.");
               if (firstVerifiedSegment) {

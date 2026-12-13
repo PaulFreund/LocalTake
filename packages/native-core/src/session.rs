@@ -2213,9 +2213,19 @@ async fn connection(
                         #[cfg(not(feature = "rtc"))]
                         let _ = (from, connection_id, link_id, restart, description, candidate);
                     }
-                    ServerMessage::Error {} => {
+                    ServerMessage::Error { code, command_id } => {
                         if !welcomed { return Err(Error::Rejected.into()); }
-                        state.send_modify(|s| s.error = Error::Rejected.to_string());
+                        if code.as_deref() == Some("record_stop_rejected")
+                            && pending_stop.as_ref().is_some_and(|request| Some(request.command_id) == command_id)
+                        {
+                            *pending_stop = None;
+                            state.send_modify(|s| {
+                                s.group_stop_pending = false;
+                                s.error = "Raumstopp unbestätigt. Stopp für den Raum erneut anfordern.".into();
+                            });
+                        } else {
+                            state.send_modify(|s| s.error = Error::Rejected.to_string());
+                        }
                     }
                     ServerMessage::Other => {},
                     _ => return Err(Error::Protocol.into()),

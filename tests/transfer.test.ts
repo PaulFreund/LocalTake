@@ -9,7 +9,7 @@ import {
   LocalStore,
   sha256,
 } from "../apps/client/src/storage/store.js";
-import { MemoryDirectory } from "./helpers/memory-files.js";
+import { MemoryDirectory, MemoryFile } from "./helpers/memory-files.js";
 import { encodeWav } from "../apps/client/src/recorder/wav.js";
 import { AutomaticSync } from "../apps/client/src/transfer/sync.js";
 import { exportSession } from "../apps/client/src/export/exporter.js";
@@ -213,6 +213,82 @@ async function fixture(ageDays = 0) {
   };
 }
 describe("P2P file protocol", () => {
+  function changeStoredEvent(file: MemoryFile) {
+    const event = new TextDecoder().decode(file.bytes);
+    file.bytes = new TextEncoder().encode(
+      event.replace(
+        /("localMs":\s*)42/,
+        (_match, field: string) => `${field}43`,
+      ),
+    );
+  }
+
+  it("keeps sender originals when storage changes an event file on commit", async () => {
+    const f = await fixture();
+    const id = await f.offer();
+    const createWritable = MemoryFile.prototype.createWritable;
+    const storage = vi.spyOn(MemoryFile.prototype, "createWritable");
+    storage.mockImplementation(async function (this: MemoryFile) {
+      const writer = await createWritable.call(this);
+      if (this.parent.name === "events") {
+        const close = writer.close.bind(writer);
+        writer.close = async () => {
+          await close();
+          changeStoredEvent(this);
+        };
+      }
+      return writer;
+    });
+    try {
+      await f.receiver.accept(id, f.target);
+      await waitFor(() =>
+        expect(f.sender.transfers.get(id)?.state).toBe("error"),
+      );
+      expect(f.receiver.transfers.get(id)?.error).toContain("Prüfsumme");
+      expect(
+        (await f.source.scan(f.inventory.recording.recordingId, f.senderId))
+          .complete,
+      ).toBe(true);
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
+  it("rechecks the offered event bytes before confirming final receipt", async () => {
+    const f = await fixture();
+    const id = await f.offer();
+    const scan = f.target.scan.bind(f.target);
+    const readback = vi
+      .spyOn(f.target, "scan")
+      .mockImplementation(async (...args) => {
+        const inventory = await scan(...args);
+        const participant = await f.target.participant(
+          inventory.recording.recordingId,
+          f.senderId,
+        );
+        const events = await participant.getDirectoryHandle("events");
+        for await (const event of events.values())
+          if (event.kind === "file")
+            changeStoredEvent(event as unknown as MemoryFile);
+        return inventory;
+      });
+    try {
+      await f.receiver.accept(id, f.target);
+      await waitFor(() =>
+        expect(f.sender.transfers.get(id)?.state).toBe("error"),
+      );
+      expect(f.receiver.transfers.get(id)?.error).toContain(
+        "Empfangsdatei wurde verändert",
+      );
+      expect(
+        (await f.source.scan(f.inventory.recording.recordingId, f.senderId))
+          .complete,
+      ).toBe(true);
+    } finally {
+      readback.mockRestore();
+    }
+  });
+
   it("counts each stored file once when receipts arrive out of order", async () => {
     const f = await fixture();
     const id = await f.offer();
@@ -240,7 +316,7 @@ describe("P2P file protocol", () => {
     f.bc.send(JSON.stringify({ type: "complete", id }));
     await waitFor(() => expect(transfer.state).toBe("done"));
     expect(transfer.bytes).toBe(transfer.total);
-    expect(transfer.files).toHaveLength(0);
+    expect(transfer.files).toBe(files);
   });
 
   it.each(["", "{unfinished", "null"])(

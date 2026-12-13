@@ -225,6 +225,7 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
                     handle.close(1008, "Rate limit"); close_code = 1008; break;
                 }
                 let parsed = serde_json::from_slice::<Value>(&raw);
+                let mut stop_command = None;
                 let result = match parsed {
                     Err(_) => Err("Ungültige JSON-Nachricht."),
                     Ok(value) => match protocol::client_message(value) {
@@ -237,6 +238,9 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
                         }
                         Ok(message) => {
                             if let Some(known) = identity.clone() {
+                                if message["type"] == "record.stop" {
+                                    stop_command = message["commandId"].as_str().map(str::to_owned);
+                                }
                                 let lane = known.room_id.clone();
                                 app.room_work(Some(&lane), move |app| app.handle(&known, message, t2))
                                     .await.and_then(|result| result)
@@ -253,7 +257,14 @@ pub async fn run(socket: WebSocket, app: Arc<Coordinator>, origin_allowed: bool)
                     if last_failure.is_none_or(|at| now.saturating_sub(at) >= 5000) {
                         app.connection_log("message.rejected", json!({"message": reason}), identity.as_ref()); last_failure = Some(now);
                     }
-                    error(&handle, "rejected", reason);
+                    if let Some(command_id) = stop_command {
+                        handle.json(json!({
+                            "type": "error", "code": "record_stop_rejected",
+                            "message": reason, "commandId": command_id,
+                        }));
+                    } else {
+                        error(&handle, "rejected", reason);
+                    }
                     if identity.is_none() { handle.close(1008, "Authentication rejected"); close_code = 1008; break; }
                 }
             }

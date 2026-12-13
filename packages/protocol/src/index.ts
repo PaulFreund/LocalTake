@@ -249,7 +249,7 @@ export type ServerMessage =
       stopAt?: number;
     }
   | { type: "chat"; from: string; name: string; text: string; id: string }
-  | { type: "error"; message: string; code: string };
+  | { type: "error"; message: string; code: string; commandId?: string };
 
 const trackWindowSchema = z.object({
   trackId: idSchema,

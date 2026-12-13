@@ -160,13 +160,25 @@ export class TransferManager extends EventTarget {
     if (this.transfers.size >= 100)
       throw new Error("Zu viele laufende Übertragungen.");
   }
-  private canHoldManifest(count: number) {
-    let reserved = this.preparingFiles;
+  private makeManifestSpace(count: number) {
+    if (count > MAX_OFFER_FILES) return false;
+    let reserved = this.preparingFiles + count;
     for (const transfer of this.transfers.values()) {
-      if (transfer.state !== "done" && transfer.state !== "error")
-        reserved += transfer.count;
+      reserved +=
+        transfer.state === "done" || transfer.state === "error"
+          ? transfer.files.length
+          : transfer.count;
     }
-    return count <= MAX_OFFER_FILES && reserved + count <= MAX_ACTIVE_FILES;
+    // Keep the manifests in ordinary history for inspection. Retire the
+    // oldest terminal records first when an active offer needs the space.
+    for (const [id, transfer] of this.transfers) {
+      if (reserved <= MAX_ACTIVE_FILES) break;
+      if (transfer.state === "done" || transfer.state === "error") {
+        this.transfers.delete(id);
+        reserved -= transfer.files.length;
+      }
+    }
+    return reserved <= MAX_ACTIVE_FILES;
   }
   private error(id: string, error: unknown, notify = true) {
     const transfer = this.transfers.get(id);
@@ -182,7 +194,6 @@ export class TransferManager extends EventTarget {
       this.receivingStore.delete(id);
       this.sendingStore.delete(id);
       this.receipts.delete(id);
-      transfer.files = [];
       transfer.releaseOriginals?.();
       const remote = this.connections.get(id);
       this.connections.delete(id);
@@ -312,7 +323,7 @@ export class TransferManager extends EventTarget {
         inventory.tracks.length +
         auxiliary.length +
         2 * inventory.segments.length;
-      if (!this.canHoldManifest(count))
+      if (!this.makeManifestSpace(count))
         throw new Error(
           "Dateiinventar zu groß oder zu viele laufende Übertragungen.",
         );
@@ -460,7 +471,7 @@ export class TransferManager extends EventTarget {
       if (this.transfers.has(message.id))
         throw new Error("Doppelte Transferidentität.");
       this.reserveTransfer();
-      const fits = this.canHoldManifest(message.count);
+      const fits = this.makeManifestSpace(message.count);
       this.transfers.set(message.id, {
         ...message,
         peerId: remote.id,
@@ -551,7 +562,6 @@ export class TransferManager extends EventTarget {
         throw new Error("Abschluss ohne vollständige Speicherbestätigungen.");
       transfer.state = "done";
       transfer.bytes = transfer.total;
-      transfer.files = [];
       this.sendingStore.delete(transfer.id);
       this.receipts.delete(transfer.id);
       this.connections.delete(transfer.id);
@@ -623,7 +633,6 @@ export class TransferManager extends EventTarget {
             this.control(remote, { type: "complete", id });
             transfer.state = "done";
             transfer.bytes = transfer.total;
-            transfer.files = [];
             this.receivingStore.delete(id);
             this.connections.delete(id);
             transfer.releaseOriginals?.();
@@ -699,10 +708,17 @@ export class TransferManager extends EventTarget {
       throw new Error(
         `Empfangener Bestand ist noch nicht vollständig: ${inventory.issues.join(" · ")}`,
       );
+    // Files can change between their individual receipts and the final scan.
+    // Prove the offered bytes again before the sender may retire originals.
+    for (const item of transfer.files) {
+      if ((transfer.state as Transfer["state"]) === "error") return;
+      const file = await store.file(transfer.recording, item.path);
+      if (file.size !== item.bytes || (await fileSha256(file)) !== item.hash)
+        throw new Error(`Empfangsdatei wurde verändert: ${item.path}.`);
+    }
     if ((transfer.state as Transfer["state"]) === "error") return;
     this.control(remote, { type: "complete", id: transfer.id });
     transfer.state = "done";
-    transfer.files = [];
     this.receivingStore.delete(transfer.id);
     this.connections.delete(transfer.id);
     transfer.releaseOriginals?.();
