@@ -20,6 +20,9 @@ use uuid::Uuid;
 #[path = "session_archive_refresh_tests.rs"]
 mod archive_refresh_tests;
 #[cfg(test)]
+#[path = "session_diagnostics_tests.rs"]
+mod diagnostics_tests;
+#[cfg(test)]
 #[path = "session_dialog_tests.rs"]
 mod dialog_tests;
 #[cfg(test)]
@@ -2259,7 +2262,7 @@ async fn connection(
                         s.peer_diagnostics.retain(|d| present.contains(&d.id) && d.received.is_some_and(|at| at.elapsed() < stale));
                     });
                     if diag_supported {
-                        send(&mut socket, json!({"type": "diag", "diag": report})).await?;
+                        send(&mut socket, json!({"type": "diag", "diag": report.for_room()})).await?;
                     }
                 }
             }

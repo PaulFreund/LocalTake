@@ -136,7 +136,6 @@ async fn source_replacement_signals_both_owners_and_rereads_latest_after_cancell
     let old_token = uuid::Uuid::new_v4();
     let (availability, old_status) = watch::channel(RecorderSnapshot {
         phase: Phase::Finished,
-        source_ready: false,
         recording_id: Some(old_id),
         token: Some(old_token),
         reason: "Synthetic previous source failure".into(),
@@ -145,6 +144,7 @@ async fn source_replacement_signals_both_owners_and_rereads_latest_after_cancell
             state: SourceState::Partial,
             sources: vec![],
         }),
+        ..Default::default()
     });
     let audio = localtake_native_core::live_audio::Audio::default();
     audio.set_enabled(true);

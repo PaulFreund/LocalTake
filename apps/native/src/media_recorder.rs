@@ -564,8 +564,7 @@ fn current(plan: &PreparedTake, phase: Phase) -> RecorderSnapshot {
         source_ready: true,
         recording_id: Some(plan.recording_id()),
         token: Some(plan.token()),
-        status: None,
-        reason: String::new(),
+        ..Default::default()
     }
 }
 enum Provider {
@@ -1729,6 +1728,10 @@ impl Take {
         let has_active = active.clone().next().is_some();
         snapshot.source_ready = has_active && active.clone().all(|s| !s.retired);
         snapshot.reason = self.reason();
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+        {
+            snapshot.previous_camera_id = self.additions.previous_camera_id();
+        }
         if !has_active {
             snapshot.reason = format!("Keine aktive Aufnahmequelle mehr. {}", snapshot.reason);
         } else if active.all(|s| s.retired) {
@@ -1980,6 +1983,7 @@ impl Take {
                 state,
                 sources,
             }),
+            ..Default::default()
         });
     }
     fn record_unprepared(worker: &mut media_take::Take, slots: &[Slot]) {

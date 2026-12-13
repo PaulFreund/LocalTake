@@ -1065,6 +1065,14 @@ pub(crate) fn render(app: &StudioWindow, state: Snapshot) {
     app.set_lifecycle_reopen_required(state.lifecycle.reopen_required);
     app.set_lifecycle_notice(state.lifecycle.notice().into());
     use localtake_native_core::recording::Phase;
+    app.invoke_update_camera_recovery(
+        state
+            .recorder
+            .previous_camera_id
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+    );
     export_ui::render(app, &state);
     web_archive_check_ui::render(app, &state);
     video_display_ui::participants(app, &state);

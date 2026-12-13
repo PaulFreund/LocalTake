@@ -22,7 +22,7 @@ pub(super) struct Additions {
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
     errors: Vec<(Spec, Option<String>)>,
     #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
-    camera_gap: Option<(String, Instant)>,
+    camera_gap: Option<(Arc<str>, Instant)>,
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -187,9 +187,9 @@ impl Additions {
             .errors
             .iter()
             .filter_map(|(spec, error)| Some(format!("{}: {}", spec.label(), error.as_ref()?)))
-            .chain(self.camera_gap.iter().map(|(label, since)| {
+            .chain(self.camera_gap.iter().map(|(_, since)| {
                 format!(
-                    "Kamera fehlt seit {} s. Im Kameramenü „{label}“ erneut wählen.",
+                    "Kamera fehlt seit {} s. Vorige Kamera im Kameramenü prüfen.",
                     since.elapsed().as_secs()
                 )
             }))
@@ -199,6 +199,11 @@ impl Additions {
             }));
         #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
         std::iter::empty::<String>()
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub(super) fn previous_camera_id(&self) -> Option<Arc<str>> {
+        self.camera_gap.as_ref().map(|(id, _)| id.clone())
     }
 }
 
@@ -322,8 +327,10 @@ impl Take {
         let at = Instant::now();
         for index in 0..self.slots.len() {
             let slot = &self.slots[index];
-            if slot.spec.single_camera_owner() && slot.provider.is_some() {
-                let previous = slot.spec.label().to_owned();
+            if let Some(camera) = slot.spec.device_id().filter(|device| device.single_camera_owner)
+                && slot.provider.is_some()
+            {
+                let previous = camera.id.clone();
                 if self.request_device_close(index, at) && self.additions.camera_gap.is_none() {
                     self.additions.camera_gap = Some((previous, at));
                 }

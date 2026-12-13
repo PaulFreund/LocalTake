@@ -48,6 +48,7 @@ pub(crate) struct DeviceUi {
     timer: slint::Timer,
     closing: Cell<bool>,
     cameras: RefCell<Vec<(String, String)>>,
+    previous_camera: RefCell<slint::SharedString>,
     microphones: RefCell<Vec<(String, String)>>,
     #[cfg(any(target_os = "android", windows, target_os = "macos"))]
     outputs: RefCell<Vec<(String, String)>>,
@@ -237,6 +238,7 @@ impl DeviceUi {
         let (microphone_row, microphone_choice) = find(devices::Kind::Input, &self.microphones);
         app.set_camera_source(camera_row);
         app.set_camera_choice(camera_choice);
+        self.render_camera_recovery(app);
         app.set_microphone_source(microphone_row);
         app.set_microphone_choice(microphone_choice);
         // Per chosen source row: its position in the device list (-1: not
@@ -303,6 +305,16 @@ impl DeviceUi {
             app.set_microphone_add_labels(ModelRc::new(VecModel::from(labels)));
             app.set_microphone_add_index(ModelRc::new(VecModel::from(index)));
         }
+    }
+    fn render_camera_recovery(&self, app: &StudioWindow) {
+        let previous = self.previous_camera.borrow();
+        let choice = self
+            .cameras
+            .borrow()
+            .iter()
+            .position(|(id, _)| id == previous.as_str());
+        app.set_camera_recovery_active(!previous.is_empty());
+        app.set_previous_camera_choice(choice.map_or(-1, |index| index as i32));
     }
     /// Camera and microphone admission and removal in an open room.
     pub(crate) fn room_devices(&self, app: &StudioWindow) -> bool {
@@ -591,6 +603,7 @@ pub(crate) fn bind_with_playback(
         timer: slint::Timer::default(),
         closing: Cell::new(false),
         cameras: RefCell::new(Vec::new()),
+        previous_camera: RefCell::default(),
         microphones: RefCell::new(Vec::new()),
         #[cfg(any(target_os = "android", windows, target_os = "macos"))]
         outputs: RefCell::new(Vec::new()),
@@ -744,6 +757,16 @@ pub(crate) fn bind_with_playback(
             return;
         };
         state.authorize(&app, devices::Kind::Input, index);
+    });
+    let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
+    app.on_update_camera_recovery(move |previous| {
+        let (Some(state), Some(app)) = (weak_state.upgrade(), weak_app.upgrade()) else {
+            return;
+        };
+        if *state.previous_camera.borrow() != previous {
+            state.previous_camera.replace(previous);
+            state.render_camera_recovery(&app);
+        }
     });
     let (weak_state, weak_app) = (Rc::downgrade(&state), app.as_weak());
     app.on_replace_camera(move |source, device| {

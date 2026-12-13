@@ -41,6 +41,9 @@ pub struct RecorderSnapshot {
     pub token: Option<Uuid>,
     pub status: Option<TakeStatus>,
     pub reason: String,
+    /// Local device menu lookup during an exclusive camera handover.
+    #[serde(skip)]
+    pub previous_camera_id: Option<Arc<str>>,
 }
 
 /// Constructed by the room owner, not deserialized from a saved recording.
@@ -731,7 +734,6 @@ impl Session {
             if let Some(active) = &self.active {
                 self.failure = Some(RecorderSnapshot {
                     phase: Phase::Finished,
-                    source_ready: false,
                     recording_id: Some(active.prepared.recording_id()),
                     token: Some(active.prepared.token()),
                     reason: "Recorder ohne bestätigten Abschluss beendet.".into(),
@@ -740,6 +742,7 @@ impl Session {
                         state: SourceState::Failed,
                         sources: vec![],
                     }),
+                    ..Default::default()
                 });
             }
         }

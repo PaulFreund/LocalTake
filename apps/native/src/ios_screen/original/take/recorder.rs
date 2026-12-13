@@ -67,6 +67,7 @@ impl Shared {
                     }
                 }),
                 reason: source.error.unwrap_or_default(),
+                ..Default::default()
             },
             report,
         };
@@ -93,8 +94,8 @@ impl Recorder {
                 source_ready: false,
                 recording_id: Some(prepared.recording_id()),
                 token: Some(prepared.token()),
-                status: None,
                 reason: take.status().error.unwrap_or_default(),
+                ..Default::default()
             },
             report: None,
         };

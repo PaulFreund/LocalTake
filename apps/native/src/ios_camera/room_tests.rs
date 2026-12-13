@@ -56,6 +56,40 @@ fn staged_binding_and_camera_query_preserve_the_existing_audio_choice() {
     });
 }
 #[test]
+fn camera_recovery_maps_previous_device_by_id_after_catalog_changes() {
+    headless(|_| {
+        let (app, ui, _, _, choices, devices) = staged();
+        *ui.devices.borrow_mut() = Some(devices.clone());
+        app.invoke_query_ios_cameras();
+        app.invoke_authorize_camera(1);
+        assert_eq!(app.get_camera_choice(), 1);
+        let old = ("private-camera-a".into(), "Kamera".into());
+        let current = ("private-camera-b".into(), "Kamera".into());
+        devices.present_ios_cameras(&app, vec![old.clone(), current.clone()]);
+
+        app.invoke_update_camera_recovery("private-camera-a".into());
+        assert!(app.get_camera_recovery_active());
+        assert_eq!(app.get_previous_camera_choice(), 0);
+        assert_eq!(app.get_camera_choice(), 1);
+        devices.present_ios_cameras(&app, vec![current.clone(), old.clone()]);
+        assert_eq!(app.get_previous_camera_choice(), 1);
+        assert_eq!(app.get_camera_choice(), 0);
+        devices.present_ios_cameras(&app, vec![current.clone()]);
+        assert!(app.get_camera_recovery_active());
+        assert_eq!(app.get_previous_camera_choice(), -1);
+        assert_eq!(
+            choices.lock().unwrap().device_ids()[1].1,
+            "private-camera-b"
+        );
+        devices.present_ios_cameras(&app, vec![old, current]);
+        assert_eq!(app.get_previous_camera_choice(), 0);
+        app.invoke_update_camera_recovery("".into());
+        assert!(!app.get_camera_recovery_active());
+        assert_eq!(app.get_previous_camera_choice(), -1);
+        devices.join();
+    });
+}
+#[test]
 fn one_room_consumes_camera_choice_and_same_uid_requires_new_explicit_consent() {
     headless(|_| {
         let (app, _ui, _fake, _, choices, devices) = staged();

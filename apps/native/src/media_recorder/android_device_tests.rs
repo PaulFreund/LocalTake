@@ -27,6 +27,7 @@ impl Drop for Owner {
 struct CameraProbe {
     frames: AtomicUsize,
     gate: Option<Arc<JoinGate>>,
+    fail_open: bool,
 }
 #[derive(Default)]
 struct JoinGate {
@@ -70,6 +71,9 @@ fn camera(
             android_camera::Routes {
                 original: Arc::new(move |plan, settings, input| {
                     registry.attempts.lock().unwrap().push(id);
+                    if probe.fail_open {
+                        return Err(video_source::Error::Unavailable);
+                    }
                     registry
                         .occupied
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -181,10 +185,17 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
     enum Action {
         Replace,
         Supersede,
+        RecoverPrevious,
         Stop,
     }
-    for action in [Action::Replace, Action::Supersede, Action::Stop] {
+    for action in [
+        Action::Replace,
+        Action::Supersede,
+        Action::RecoverPrevious,
+        Action::Stop,
+    ] {
         let supersede = matches!(action, Action::Supersede);
+        let recover = matches!(action, Action::RecoverPrevious);
         let root = tempfile::tempdir().unwrap();
         let archive = Arc::new(Archive::open(root.path().join("archive")).unwrap());
         let (plan, start, _) = video_source::macos::original_tests::plans(800);
@@ -194,7 +205,10 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
             gate: Some(gate.clone()),
             ..Default::default()
         });
-        let next = Arc::new(CameraProbe::default());
+        let next = Arc::new(CameraProbe {
+            fail_open: recover,
+            ..Default::default()
+        });
         let selection: source_choices::Selection = Default::default();
         {
             let mut selected = selection.lock().unwrap();
@@ -264,6 +278,14 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
             .unwrap();
         publish.send_replace(Arc::new(fixture_specs(&changes.borrow(), camera_settings)));
         until(|| gate.closing.load(Ordering::Acquire)).await;
+        let gap = room.wait(|s| s.previous_camera_id.is_some()).await;
+        assert_eq!(gap.previous_camera_id.as_deref(), Some("android-camera:30"));
+        assert!(gap.reason.contains("Kamera fehlt seit"));
+        assert!(
+            !serde_json::to_string(&gap)
+                .unwrap()
+                .contains("android-camera:30")
+        );
         assert_eq!(*registry.attempts.lock().unwrap(), ["android-camera:30"]);
         if matches!(action, Action::Stop) {
             let stop = start.stop_source_at(Instant::now()).unwrap();
@@ -271,7 +293,8 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
                 .send(recording::Input::Stop(stop))
                 .await
                 .unwrap();
-            room.wait(|s| s.phase == Phase::Finalizing).await;
+            let finishing = room.wait(|s| s.phase == Phase::Finalizing).await;
+            assert!(finishing.previous_camera_id.is_none());
             gate.release();
             let finished = room.wait(|s| s.phase == Phase::Finished).await;
             assert_eq!(
@@ -313,16 +336,44 @@ async fn android_camera_waits_for_the_actual_join_and_keeps_a_verified_take() {
         assert_eq!(*registry.attempts.lock().unwrap(), ["android-camera:30"]);
         let joined = Instant::now();
         gate.release();
-        until(|| next.frames.load(Ordering::Acquire) >= 8).await;
-        let expected = if supersede {
-            "android-camera:32"
+        let next = if recover {
+            let gap = room
+                .wait(|s| s.reason.contains("Kamera 1:") && !s.reason.contains("wird vorbereitet"))
+                .await;
+            assert_eq!(gap.previous_camera_id.as_deref(), Some("android-camera:30"));
+            assert_eq!(
+                *registry.attempts.lock().unwrap(),
+                ["android-camera:30", "android-camera:31"]
+            );
+            let previous = Arc::new(CameraProbe::default());
+            selection
+                .lock()
+                .unwrap()
+                .set_android_camera(
+                    Some(0),
+                    camera("android-camera:30", &registry, &previous),
+                    "Old".into(),
+                )
+                .unwrap();
+            publish.send_replace(Arc::new(fixture_specs(&changes.borrow(), camera_settings)));
+            previous
         } else {
-            "android-camera:31"
+            next
         };
-        assert_eq!(
-            *registry.attempts.lock().unwrap(),
-            ["android-camera:30", expected]
-        );
+        until(|| next.frames.load(Ordering::Acquire) >= 8).await;
+        room.wait(|s| s.previous_camera_id.is_none()).await;
+        let expected = if recover {
+            vec![
+                "android-camera:30",
+                "android-camera:31",
+                "android-camera:30",
+            ]
+        } else if supersede {
+            vec!["android-camera:30", "android-camera:32"]
+        } else {
+            vec!["android-camera:30", "android-camera:31"]
+        };
+        assert_eq!(*registry.attempts.lock().unwrap(), expected);
         room.commands
             .send(recording::Input::Stop(
                 start.stop_source_at(Instant::now()).unwrap(),

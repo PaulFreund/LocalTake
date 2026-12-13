@@ -628,6 +628,7 @@ export component StudioWindow inherits Window {
     callback authorize-camera(int);
     callback authorize-microphone(int);
     callback replace-camera(int,int);
+    callback update-camera-recovery(string);
     callback replace-microphone(int,int);
     callback remove-source(int);
     callback remove-ios-room-camera(int);
@@ -660,6 +661,8 @@ export component StudioWindow inherits Window {
     // Chosen camera/microphone: row in the selection and position in the list.
     in property <int> camera-choice: -1;
     in property <int> camera-source: -1;
+    in property <bool> camera-recovery-active;
+    in property <int> previous-camera-choice: -1;
     // Per chosen source row: sent live (else recorded only); counts per kind.
     in property <[bool]> source-live;
     in property <int> camera-count;
@@ -1714,7 +1717,7 @@ export component StudioWindow inherits Window {
                                                 }
                                                 if root.camera-source >= 0: VerticalLayout {
                                                     for label[i] in root.camera-labels: MenuRow {
-                                                        text: label;
+                                                        text: i == root.previous-camera-choice ? label + " · Vorige Kamera" : label;
                                                         show-check: true;
                                                         checked: i == root.camera-choice;
                                                         enabled: root.room-edit-camera && root.camera-selection-supported && !root.devices-busy;
@@ -1725,12 +1728,13 @@ export component StudioWindow inherits Window {
                                                 if root.camera-source < 0: VerticalLayout {
                                                     spacing: 4px;
                                                     for label[i] in root.camera-add-labels: MenuRow {
-                                                        text: label;
+                                                        text: i < root.camera-add-index.length && root.camera-add-index[i] == root.previous-camera-choice ? label + " · Vorige Kamera" : label;
                                                         enabled: root.room-edit-camera && root.camera-selection-supported && !root.devices-busy;
                                                         clicked => { if i < root.camera-add-index.length { root.authorize-camera(root.camera-add-index[i]); } }
                                                     }
                                                     if root.camera-add-labels.length == 0: Hint { text: "Für diesen Raum ist keine Kamera ausgewählt."; }
                                                 }
+                                                if root.camera-recovery-active && root.previous-camera-choice < 0: Hint { text: "Die vorige Kamera ist in der aktuellen Liste nicht verfügbar."; }
                                                 if root.source-error != "": Hint { text: root.source-error; color: Tone.danger; }
                                                 Rectangle { height: 1px; background: Theme.border; }
                                                 MenuRow { has-icon: true; icon: @image-url("icons/settings.svg"); text: "Alle Videoeinstellungen"; clicked => { root.open-setup(2); } }

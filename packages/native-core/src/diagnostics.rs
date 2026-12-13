@@ -1,8 +1,6 @@
-//! Live diagnostics for the host view (Paul, 04.12.): which devices each
-//! participant chose, its app version, coordinator round trip, send rate and
-//! what it receives from every peer. Receivers count RTP packets here; the
-//! session samples every few seconds, keeps its own view in the snapshot and
-//! reports it to the coordinator, which relays it to hosts only.
+//! Live diagnostics include the app version, coordinator round trip, send rate
+//! and reception from every peer. The session keeps device names in its local
+//! snapshot and sends source types and measurements to the coordinator.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -36,6 +34,15 @@ pub struct Diagnostics {
     pub wall_offset_ms: Option<f64>,
     #[serde(default)]
     pub peers: Vec<Reception>,
+}
+
+impl Diagnostics {
+    pub(crate) fn for_room(mut self) -> Self {
+        self.mic = self.mic.map(|_| "Mikrofon".into());
+        self.camera = self.camera.map(|_| "Kamera".into());
+        self.output = self.output.map(|_| "Audioausgabe".into());
+        self
+    }
 }
 
 /// What one participant receives from one peer over the last sample window.
